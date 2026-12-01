@@ -1,10 +1,20 @@
 name: Build and Upload Release PKG
 
-# Automatically builds, Developer-ID signs, Apple-notarizes, verifies, and uploads
-# the unified macOS installer (`RecognizeMe-<version>.pkg` + `.sha256`) whenever
-# a GitHub Release is published (or manually dispatched for an existing Release tag).
+# Automatically builds, signs, verifies, and uploads the unified macOS installer
+# (`RecognizeMe-<version>.pkg` + `.sha256`) whenever a GitHub Release is published
+# (or manually dispatched for an existing Release tag).
 #
-# Required Repository Secrets (strict — job fails fast if any are missing):
+# Signing & Notarization Behavior:
+#   - When Developer ID + Notarization secrets are configured: performs full
+#     Developer ID signing, Apple notarization, stapling, and Gatekeeper checks.
+#   - Temporarily (while `REQUIRE_SIGNED_RELEASE` is "false" and NO signing/notary
+#     secrets are configured): falls back to `--allow-adhoc` (unsigned PKG) so you
+#     can test the release pipeline before Developer ID certificates are ready.
+#   - Partially configured secrets still fail fast to prevent silent misconfiguration.
+#   - Once your Developer ID & Notary secrets are in place, set
+#     `REQUIRE_SIGNED_RELEASE: "true"` below to enforce signed releases strictly.
+#
+# Repository Secrets for Official Signed + Notarized Releases:
 #   1. Code Signing Certificates (base64-encoded .p12 exported from Keychain Access):
 #      - DEVELOPER_ID_APP_P12_BASE64
 #      - DEVELOPER_ID_APP_P12_PASSWORD
@@ -29,6 +39,10 @@ on:
         description: "Existing GitHub Release tag to build and upload PKG for (e.g. v1.0.0)"
         required: true
         type: string
+
+env:
+  # Set to "true" once Developer ID & Notarization secrets are configured to forbid unsigned fallback.
+  REQUIRE_SIGNED_RELEASE: "false"
 
 permissions:
   contents: write
@@ -91,7 +105,8 @@ jobs:
           echo "  CFBundleVersion   : $BUILD_NUMBER"
           echo "  PKG asset name    : $PKG_NAME"
 
-      - name: Validate required signing and notarization secrets
+      - name: Resolve signing and notarization mode
+        id: signing_config
         env:
           DEVELOPER_ID_APP_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
           DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_P12_PASSWORD }}
@@ -105,6 +120,24 @@ jobs:
           NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
+
+          ANY_SECRET_SET=0
+          for val in \
+            "$DEVELOPER_ID_APP_P12_BASE64" \
+            "$DEVELOPER_ID_APP_P12_PASSWORD" \
+            "$DEVELOPER_ID_INSTALLER_P12_BASE64" \
+            "$DEVELOPER_ID_INSTALLER_P12_PASSWORD" \
+            "$NOTARY_API_KEY_P8_BASE64" \
+            "$NOTARY_API_KEY_ID" \
+            "$NOTARY_API_ISSUER_ID" \
+            "$NOTARY_APPLE_ID" \
+            "$NOTARY_APPLE_PASSWORD" \
+            "$NOTARY_TEAM_ID"; do
+            if [ -n "$val" ]; then
+              ANY_SECRET_SET=1
+              break
+            fi
+          done
 
           MISSING=()
           [ -n "$DEVELOPER_ID_APP_P12_BASE64" ] || MISSING+=("DEVELOPER_ID_APP_P12_BASE64")
@@ -126,18 +159,27 @@ jobs:
             MISSING+=("Notarization secrets: set (NOTARY_API_KEY_P8_BASE64 + NOTARY_API_KEY_ID [+ NOTARY_API_ISSUER_ID for Team keys]) OR (NOTARY_APPLE_ID + NOTARY_APPLE_PASSWORD + NOTARY_TEAM_ID)")
           fi
 
-          if [ "${#MISSING[@]}" -gt 0 ]; then
-            echo "::error::Strict release signing & notarization enabled, but required GitHub Secrets are missing:"
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "signing_mode=developer-id" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: Developer ID + Apple Notarization"
+            if [ "$HAS_API_KEY" -eq 1 ]; then
+              echo "Notarization auth method: App Store Connect API Key"
+            else
+              echo "Notarization auth method: Apple ID + App-Specific Password"
+            fi
+          elif [ "${REQUIRE_SIGNED_RELEASE:-false}" = "true" ] || [ "$ANY_SECRET_SET" -eq 1 ]; then
+            if [ "$ANY_SECRET_SET" -eq 1 ] && [ "${REQUIRE_SIGNED_RELEASE:-false}" != "true" ]; then
+              echo "::error::Partially configured signing/notarization secrets detected; refusing silent fallback to ad-hoc. Missing:"
+            else
+              echo "::error::Strict release signing & notarization enabled, but required GitHub Secrets are missing:"
+            fi
             for item in "${MISSING[@]}"; do
               echo "  - $item" >&2
             done
             exit 1
-          fi
-
-          if [ "$HAS_API_KEY" -eq 1 ]; then
-            echo "Notarization auth method: App Store Connect API Key"
           else
-            echo "Notarization auth method: Apple ID + App-Specific Password"
+            echo "signing_mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Developer ID / Notarization secrets configured. Temporarily building ad-hoc signed, unnotarized PKG (--allow-adhoc)."
           fi
 
       - name: Checkout release tag
@@ -159,6 +201,7 @@ jobs:
 
       - name: Import Developer ID certificates and configure Notary profile
         id: signing
+        if: steps.signing_config.outputs.signing_mode == 'developer-id'
         env:
           DEVELOPER_ID_APP_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
           DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_P12_PASSWORD }}
@@ -297,13 +340,19 @@ jobs:
           MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
           BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
           PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+          SIGNING_MODE: ${{ steps.signing_config.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          bash Packaging/build_pkg.sh \
-            --version "$MARKETING_VERSION" \
-            --build "$BUILD_NUMBER" \
-            --pkg-name "$PKG_NAME" \
+          BUILD_ARGS=(
+            --version "$MARKETING_VERSION"
+            --build "$BUILD_NUMBER"
+            --pkg-name "$PKG_NAME"
             --no-xcode-signing
+          )
+          if [ "$SIGNING_MODE" = "adhoc" ]; then
+            BUILD_ARGS+=(--allow-adhoc)
+          fi
+          bash Packaging/build_pkg.sh "${BUILD_ARGS[@]}"
 
       - name: Generate SHA-256 checksum
         id: checksum
@@ -344,9 +393,20 @@ jobs:
           PKG_NAME: ${{ steps.release.outputs.pkg_name }}
           PKG_SIZE: ${{ steps.checksum.outputs.pkg_size }}
           SHA256: ${{ steps.checksum.outputs.sha256 }}
+          SIGNING_MODE: ${{ steps.signing_config.outputs.signing_mode }}
           APP_IDENTITY: ${{ steps.signing.outputs.app_identity }}
           INSTALLER_IDENTITY: ${{ steps.signing.outputs.installer_identity }}
         run: |
+          if [ "$SIGNING_MODE" = "developer-id" ]; then
+            APP_SIGN_DISPLAY="\`$APP_IDENTITY\`"
+            PKG_SIGN_DISPLAY="\`$INSTALLER_IDENTITY\`"
+            NOTARY_DISPLAY="Accepted, stapled & Gatekeeper (\`spctl\`) verified"
+          else
+            APP_SIGN_DISPLAY="ad-hoc (\`--allow-adhoc\`, temporary fallback)"
+            PKG_SIGN_DISPLAY="Unsigned PKG (no Developer ID Installer configured)"
+            NOTARY_DISPLAY="Skipped (configure Developer ID & Notary secrets to enable)"
+          fi
+
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## RecognizeMe Release PKG Uploaded
 
@@ -356,9 +416,9 @@ jobs:
           | **Version** | \`$MARKETING_VERSION\` (build \`$BUILD_NUMBER\`) |
           | **PKG Asset** | \`$PKG_NAME\` ($PKG_SIZE) |
           | **SHA-256** | \`$SHA256\` |
-          | **App Signing** | \`$APP_IDENTITY\` |
-          | **Installer Signing** | \`$INSTALLER_IDENTITY\` |
-          | **Notarization** | Accepted, stapled & Gatekeeper (\`spctl\`) verified |
+          | **App Signing** | $APP_SIGN_DISPLAY |
+          | **Installer Signing** | $PKG_SIGN_DISPLAY |
+          | **Notarization** | $NOTARY_DISPLAY |
           EOF
 
       - name: Cleanup ephemeral keychain and build artifacts
