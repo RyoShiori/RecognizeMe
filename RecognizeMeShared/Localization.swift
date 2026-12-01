@@ -1,0 +1,122 @@
+//
+//  Localization.swift
+//  RecognizeMeShared
+//
+//  Single-source-of-truth String Catalog lookup shared by BOTH `RecognizeMe.app`
+//  and `RecognizeMe.prefPane`.
+//
+//  Bundle discipline:
+//    `Bundle(for: BundleAnchor.self)` resolves to `RecognizeMe.app` inside the app
+//    and to `RecognizeMe.prefPane` inside macOS System Settings (`legacyLoader`),
+//    preventing `Bundle.main` lookups from hitting System Settings' own bundle.
+//
+
+import Foundation
+
+/// Explicit locale override used only by SwiftUI previews and `RECOGNIZEME_LOCALE`
+/// verification scenarios. Normal runtime uses `nil` to follow macOS system language.
+nonisolated struct AppLocaleOverride: Equatable, Hashable, Sendable {
+    let identifier: String
+
+    static let english = AppLocaleOverride(identifier: "en")
+    static let chineseSimplified = AppLocaleOverride(identifier: "zh-Hans")
+
+    init(identifier: String) {
+        self.identifier = identifier
+    }
+
+    init?(environmentValue raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.replacingOccurrences(of: "_", with: "-")
+        switch normalized.lowercased() {
+        case "zh", "zh-cn", "zh-hans":
+            self.identifier = "zh-Hans"
+        case "zh-tw", "zh-hant":
+            self.identifier = "zh-Hant"
+        case "zh-hk":
+            self.identifier = "zh-HK"
+        case "no":
+            self.identifier = "nb"
+        default:
+            self.identifier = normalized
+        }
+    }
+
+    var locale: Locale {
+        Locale(identifier: identifier)
+    }
+}
+
+nonisolated enum L10n {
+    private final class BundleAnchor {}
+
+    /// The bundle owning the compiled `Localizable.loctable` for the current target
+    /// (`RecognizeMe.app` or `RecognizeMe.prefPane`).
+    static let bundle: Bundle = Bundle(for: BundleAnchor.self)
+
+    /// Optional process-wide override from `RECOGNIZEME_LOCALE` (Debug builds only).
+    static let environmentLocaleOverride: AppLocaleOverride? = {
+        #if DEBUG
+        guard let raw = ProcessInfo.processInfo.environment["RECOGNIZEME_LOCALE"], !raw.isEmpty else {
+            return nil
+        }
+        return AppLocaleOverride(environmentValue: raw)
+        #else
+        return nil
+        #endif
+    }()
+
+    private static let supportedLocalizations: [String] = bundle.localizations.filter { $0 != "Base" }
+
+    /// Resolves a String Catalog key from `Localizable.xcstrings`.
+    static func string(
+        _ key: String,
+        localeOverride: AppLocaleOverride? = nil
+    ) -> String {
+        let targetLocale = resolvedTargetLocale(override: localeOverride)
+        return string(key, locale: targetLocale)
+    }
+
+    /// Resolves a format String Catalog key and interpolates positional C-style arguments.
+    static func format(
+        _ key: String,
+        localeOverride: AppLocaleOverride? = nil,
+        _ arguments: CVarArg...
+    ) -> String {
+        let targetLocale = resolvedTargetLocale(override: localeOverride)
+        let template = string(key, locale: targetLocale)
+        return String(format: template, locale: targetLocale, arguments: arguments)
+    }
+
+    private static func string(_ key: String, locale targetLocale: Locale) -> String {
+        let resource = LocalizedStringResource(
+            String.LocalizationValue(stringLiteral: key),
+            table: "Localizable",
+            locale: targetLocale,
+            bundle: .atURL(bundle.bundleURL)
+        )
+        return String(localized: resource)
+    }
+
+    private static func resolvedTargetLocale(override: AppLocaleOverride?) -> Locale {
+        if let effectiveOverride = override ?? environmentLocaleOverride {
+            return effectiveOverride.locale
+        }
+        return preferredTargetLocale()
+    }
+
+    /// Resolves the active user locale via Apple's BCP-47 bundle negotiation so both
+    /// `RecognizeMe.app` and `RecognizeMe.prefPane` (hosted inside System Settings)
+    /// match macOS's preferred UI language cleanly across all supported languages.
+    private static func preferredTargetLocale() -> Locale {
+        if !supportedLocalizations.isEmpty,
+           let matched = Bundle.preferredLocalizations(
+               from: supportedLocalizations,
+               forPreferences: Locale.preferredLanguages
+           ).first {
+            return Locale(identifier: matched)
+        }
+        return Locale.autoupdatingCurrent
+    }
+}

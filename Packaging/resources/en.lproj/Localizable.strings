@@ -1,0 +1,4 @@
+"CHOICE_TITLE" = "RecognizeMe";
+"CHOICE_DESC" = "Installs the RecognizeMe lock-screen face recognition app (/Applications) and System Settings pane (/Library/PreferencePanes) with synchronized versions.";
+"ERR_OS_TITLE" = "RecognizeMe Cannot Be Installed on This macOS Version";
+"ERR_OS_MESSAGE" = "RecognizeMe requires macOS %@ or later (this Mac is running macOS %@). Please update macOS and try again.";

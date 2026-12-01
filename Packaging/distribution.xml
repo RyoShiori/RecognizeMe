@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>RecognizeMe</title>
+    <organization>ryo.RecognizeMe</organization>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+
+    <background file="background-light.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="background-dark.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>
+
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    <license file="license.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+
+    <installation-check script="pm_install_check();"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="__MIN_OS_VERSION__"/>
+        </allowed-os-versions>
+    </volume-check>
+
+    <script><![CDATA[
+    function pm_install_check() {
+        var minOS = "__MIN_OS_VERSION__";
+        if (system.compareVersions(system.version.ProductVersion, minOS) < 0) {
+            my.result.title = system.localizedString("ERR_OS_TITLE");
+            my.result.message = system.localizedStringWithFormat("ERR_OS_MESSAGE", minOS, system.version.ProductVersion);
+            my.result.type = "Fatal";
+            return false;
+        }
+        return true;
+    }
+    ]]></script>
+
+    <choices-outline>
+        <line choice="choice_recognizeme"/>
+    </choices-outline>
+    <choice id="choice_recognizeme" title="CHOICE_TITLE" description="CHOICE_DESC">
+        <pkg-ref id="ryo.RecognizeMe.pkg.app"/>
+        <pkg-ref id="ryo.RecognizeMe.pkg.prefpane"/>
+    </choice>
+    <pkg-ref id="ryo.RecognizeMe.pkg.app" version="__VERSION__" onConclusion="none">RecognizeMeApp.pkg</pkg-ref>
+    <pkg-ref id="ryo.RecognizeMe.pkg.prefpane" version="__VERSION__" onConclusion="none">RecognizeMePrefPane.pkg</pkg-ref>
+</installer-gui-script>

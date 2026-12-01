@@ -1,0 +1,290 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "CFBundleDisplayName" : {
+      "comment" : "Bundle display name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "RecognizeMe"
+          }
+        }
+      },
+      "shouldTranslate" : false
+    },
+    "CFBundleName" : {
+      "comment" : "Bundle name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "RecognizeMe"
+          }
+        }
+      },
+      "shouldTranslate" : false
+    },
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يستخدم RecognizeMe الكاميرا الأمامية لتسجيل وجهك والتحقق من هويتك على شاشة القفل."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe fa servir la càmera frontal per registrar la teva cara i verificar la teva identitat a la pantalla bloquejada."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aplikace RecognizeMe používá přední kameru k registraci vaší tváře a ověření identity na zamknuté obrazovce."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe bruger frontkameraet til at registrere dit ansigt og bekræfte din identitet på låseskærmen."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe verwendet die Frontkamera, um dein Gesicht zu erfassen und deine Identität auf dem Sperrbildschirm zu überprüfen."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Το RecognizeMe χρησιμοποιεί την μπροστινή κάμερα για να εγγράψει το πρόσωπό σας και να επαληθεύσει την ταυτότητά σας στην οθόνη κλειδώματος."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe uses the front camera to enroll your face and verify your identity on the lock screen."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe uses the front camera to enrol your face and verify your identity on the lock screen."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe uses the front camera to enrol your face and verify your identity on the lock screen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe usa la cámara frontal para registrar tu rostro y verificar tu identidad en la pantalla de bloqueo."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe usa la cámara frontal para registrar tu rostro y verificar tu identidad en la pantalla bloqueada."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe käyttää etukameraa kasvojesi rekisteröintiin ja henkilöllisyytesi vahvistamiseen lukitulla näytöllä."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe utilise la caméra avant pour enregistrer votre visage et vérifier votre identité sur l’écran verrouillé."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe utilise la caméra avant pour enregistrer votre visage et vérifier votre identité sur l’écran verrouillé."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "‏RecognizeMe משתמש במצלמה הקדמית כדי לרשום את הפנים שלך ולאמת את זהותך במסך הנעילה."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe आपका चेहरा नामांकित करने और लॉक स्क्रीन पर आपकी पहचान सत्यापित करने के लिए फ्रंट कैमरे का उपयोग करता है।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe koristi prednju kameru za registraciju vašeg lica i provjeru vašeg identiteta na zaključanom zaslonu."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A RecognizeMe az előlapi kamerát használja az arca rögzítéséhez és a személyazonossága ellenőrzéséhez a zárolási képernyőn."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe menggunakan kamera depan untuk mendaftarkan wajah Anda dan memverifikasi identitas Anda di layar terkunci."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe utilizza la fotocamera anteriore per registrare il tuo volto e verificare la tua identità sulla schermata di blocco."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMeは、顔の登録とロック画面での本人確認のために前面カメラを使用します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe는 얼굴을 등록하고 잠금 화면에서 본인 여부를 확인하기 위해 전면 카메라를 사용합니다."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe menggunakan kamera hadapan untuk mendaftarkan wajah anda dan mengesahkan identiti anda pada skrin kunci."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe bruker frontkameraet til å registrere ansiktet ditt og bekrefte identiteten din på låst skjerm."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe gebruikt de camera aan de voorzijde om je gezicht te registreren en je identiteit op het toegangsscherm te verifiëren."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aplikacja RecognizeMe używa przedniej kamery do rejestracji Twojej twarzy i weryfikacji tożsamości na ekranie blokady."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O RecognizeMe usa a câmera frontal para registrar seu rosto e verificar sua identidade na tela bloqueada."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O RecognizeMe usa a câmara frontal para registar o seu rosto e verificar a sua identidade no ecrã bloqueado."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe utilizează camera frontală pentru a vă înregistra chipul și a vă verifica identitatea pe ecranul de blocare."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe использует фронтальную камеру для регистрации вашего лица и подтверждения личности на экране блокировки."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aplikácia RecognizeMe používa prednú kameru na registráciu vašej tváre a overenie identity na zamknutej obrazovke."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe uporablja sprednjo kamero za vpis vašega obraza in preverjanje vaše identitete na zaklenjenem zaslonu."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe använder den främre kameran för att registrera ditt ansikte och verifiera din identitet på låsskärmen."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe ใช้กล้องหน้าเพื่อลงทะเบียนใบหน้าของคุณและตรวจสอบยืนยันตัวตนของคุณบนหน้าจอล็อค"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe, yüzünüzü kaydetmek ve kilitli ekranda kimliğinizi doğrulamak için ön kamerayı kullanır."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe використовує передню камеру для реєстрації вашого обличчя та підтвердження особи на замкненому екрані."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe sử dụng camera trước để đăng ký khuôn mặt và xác minh danh tính của bạn trên màn hình khóa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 使用前置摄像头录入面容，并在锁屏时验证身份。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 使用前置相機登錄你的臉孔，並在鎖定畫面驗證你的身分。"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 使用前置相機登記你的面孔，並在鎖定畫面驗證你的身份。"
+          }
+        }
+      }
+    },
+    "NSHumanReadableCopyright" : {
+      "comment" : "Copyright (human-readable)",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : ""
+          }
+        }
+      },
+      "shouldTranslate" : false
+    }
+  },
+  "version" : "1.0"
+}

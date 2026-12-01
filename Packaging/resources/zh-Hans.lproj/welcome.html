@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    font-size: 13px;
+    line-height: 1.6;
+    color: #1d1d1f;
+    margin: 0;
+    padding: 4px 6px;
+  }
+  h1 {
+    font-size: 17px;
+    font-weight: 600;
+    margin: 0 0 10px 0;
+    letter-spacing: -0.01em;
+  }
+  p { margin: 0 0 10px 0; }
+  .card {
+    background: rgba(128, 128, 128, 0.08);
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin: 12px 0;
+  }
+  .card-title {
+    font-weight: 600;
+    margin-bottom: 6px;
+    font-size: 12.5px;
+  }
+  ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+  li { margin: 4px 0; }
+  code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11.5px;
+    background: rgba(128, 128, 128, 0.12);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .note {
+    font-size: 12px;
+    color: rgba(29, 29, 31, 0.68);
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    .note { color: rgba(245, 245, 247, 0.68); }
+  }
+</style>
+</head>
+<body>
+  <h1>欢迎安装 RecognizeMe</h1>
+  <p>RecognizeMe 为 Apple Silicon Mac 提供原生刘海灵动岛风格的锁屏面容识别解锁体验。全部识别计算与数据存储均在本机离线完成，不连接任何云端服务器。</p>
+
+  <div class="card">
+    <div class="card-title">本次安装将同步部署以下两个组件：</div>
+    <ul>
+      <li><strong>RecognizeMe.app</strong>（<code>/Applications</code>）：常驻菜单栏的锁屏识别服务与首次人脸录入引导。</li>
+      <li><strong>RecognizeMe 系统设置面板</strong>（<code>/Library/PreferencePanes</code>）：在“系统设置”中管理开关、模板渐进更新、防漂移策略与一键卸载。</li>
+    </ul>
+  </div>
+
+  <p class="note">如果你已安装旧版 RecognizeMe，安装程序将自动保留已录入的加密人脸模板与钥匙串配置，并在安装完成后静默重启后台服务。</p>
+</body>
+</html>

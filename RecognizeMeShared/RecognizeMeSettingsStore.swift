@@ -1,0 +1,547 @@
+//
+//  RecognizeMeSettingsStore.swift
+//  RecognizeMeShared
+//
+//  Cross-process configuration & non-secret status store shared between:
+//    - `RecognizeMe.prefPane` (System Settings preference pane — sole settings UI, writes settings)
+//    - `RecognizeMe.app` (resident lock-screen unlock agent — reads settings, publishes status)
+//
+//  Strict security discipline:
+//    - `settings.json` and `agent-status.json` contain ZERO passwords, ZERO embeddings, and ZERO
+//      calibrated floating-point probabilities.
+//    - Passwords NEVER cross `DistributedNotificationCenter`; Keychain escrow writes stay strictly
+//      inside `RecognizeMe.app` so macOS Keychain ACL ownership always belongs to `RecognizeMe.app`.
+//
+
+import AppKit
+import Foundation
+
+// MARK: - Canonical Shared Paths & Identifiers
+
+nonisolated enum RecognizeMeSharedPaths {
+    static let appBundleIdentifier = "ryo.RecognizeMe"
+    static let prefPaneBundleIdentifier = "ryo.RecognizeMe.prefPane"
+    /// Maximum supported enrolled faces for this Mac user (1 Primary Face + 1 Alternate Face).
+    static let maxEnrolledFaces: Int = 2
+    static let pkgReceiptIdentifiers: [String] = [
+        "ryo.RecognizeMe.pkg.app",
+        "ryo.RecognizeMe.pkg.prefpane",
+        "ryo.RecognizeMe.pkg",
+    ]
+
+    static let installedAppURL = URL(fileURLWithPath: "/Applications/RecognizeMe.app", isDirectory: true)
+    static let systemPrefPaneURL = URL(fileURLWithPath: "/Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
+
+    static var userPrefPaneURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
+    }
+
+    static var applicationSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("RecognizeMe", isDirectory: true)
+    }
+
+    static var settingsFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("settings.json")
+    }
+
+    static var statusFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("agent-status.json")
+    }
+
+    static var vaultDirectoryURL: URL {
+        applicationSupportDirectory.appendingPathComponent("Vault", isDirectory: true)
+    }
+
+    static var agentEventLogFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("agent-events.jsonl")
+    }
+
+    static var templateEvolutionAuditLogFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
+    }
+}
+
+// MARK: - Canonical System Settings Deep Links
+
+nonisolated enum RecognizeMeSystemSettingsURLs {
+    static let privacyCamera = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+    static let privacyAccessibility = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    static let loginItems = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    static let prefPane = "x-apple.systempreferences:ryo.RecognizeMe.prefPane"
+
+    @MainActor
+    @discardableResult
+    static func open(_ rawURL: String) -> Bool {
+        guard let url = URL(string: rawURL) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+}
+
+// MARK: - Persisted Settings Schema (Panel Writes, Agent Reads)
+
+nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
+    var schemaVersion: Int = 1
+    /// Master enable/disable switch for the lock-screen recognition agent.
+    var agentEnabled: Bool = true
+    /// Maximum consecutive non-matching attempts before lockout & yield (`1...10`, default `5`).
+    var maxFailedAttempts: Int = 5
+    /// Enables post-unlock asynchronous template continuous evolution (`updateSessionWindow = 15 s`).
+    var templateEvolutionEnabled: Bool = true
+    /// Anti-drift cosine similarity floor against immutable original template (`0.75...0.95`, default `0.85`).
+    var templateEvolutionDriftFloor: Float = 0.85
+    /// Safety idle timeout on unattended awake lock screen in seconds (`30...600`, default `120`).
+    var idleTimeoutSeconds: TimeInterval = 120.0
+    /// Last app version string (`MARKETING_VERSION (CFBundleVersion)`) seen at startup for one-shot upgrade finalization.
+    var lastSeenAppVersion: String? = nil
+    /// ISO-8601 timestamp of last modification.
+    var updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
+
+    mutating func sanitize() {
+        schemaVersion = 1
+        maxFailedAttempts = max(1, min(10, maxFailedAttempts))
+        templateEvolutionDriftFloor = max(0.75, min(0.95, templateEvolutionDriftFloor))
+        idleTimeoutSeconds = max(30.0, min(600.0, idleTimeoutSeconds))
+    }
+}
+
+// MARK: - Enrolled Face Slot Metadata (Non-Secret)
+
+/// Slot role for an enrolled face belonging to this Mac user (`primary` + optional `alternate`).
+nonisolated enum EnrolledFaceRole: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case primary
+    case alternate
+
+    var sortOrder: Int {
+        switch self {
+        case .primary: return 0
+        case .alternate: return 1
+        }
+    }
+}
+
+/// Non-secret per-face runtime status snapshot published by `RecognizeMe.app` for `RecognizeMe.prefPane`.
+/// Contains ZERO passwords, ZERO embeddings, and ZERO calibrated floating-point probabilities.
+nonisolated struct EnrolledFaceSlotSnapshot: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: UUID { userID }
+    let userID: UUID
+    let role: EnrolledFaceRole
+    let createdAtISO8601: String?
+    let hasEvolvedTemplate: Bool
+    let evolutionVersion: Int
+    let globalCosineToOriginal: Float
+    let minBucketCosineToOriginal: Float
+    let driftFloorReached: Bool
+    let driftCosineFloor: Float
+}
+
+// MARK: - Non-Secret Runtime Status Snapshot (Agent Writes, Panel Reads)
+
+nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable {
+    var updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
+    var appVersion: String = ""
+    var appBundlePath: String = RecognizeMeSharedPaths.installedAppURL.path
+    var agentPID: Int32 = 0
+    var isAgentRunning: Bool = false
+    var agentEnabled: Bool = true
+    var phase: String = "stopped"
+
+    var cameraState: String = "notDetermined"
+    var cameraAuthorized: Bool = false
+    var accessibilityTrusted: Bool = false
+    var loginItemState: String = "notRegistered"
+
+    var enrolledUserCount: Int = 0
+    /// Ordered per-face status snapshots (`primary` first, optional `alternate` second).
+    var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
+    var hasEscrowedSecret: Bool = false
+    var readinessState: String = "noEnrolledTemplate"
+
+    var hasEvolvedTemplate: Bool = false
+    var evolutionVersion: Int = 0
+    var globalCosineToOriginal: Float = 1.0
+    var minBucketCosineToOriginal: Float = 1.0
+    var driftFloorReached: Bool = false
+    var driftCosineFloor: Float = 0.85
+
+    var totalUnlocked: UInt64 = 0
+    var totalNoMatch: UInt64 = 0
+    var lastUnlockTotalDurationMs: Double? = nil
+    var activeSpaceID: UInt64? = nil
+    var spaceAbsoluteLevel: Int32 = 401
+
+    init(
+        updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String(),
+        appVersion: String = "",
+        appBundlePath: String = RecognizeMeSharedPaths.installedAppURL.path,
+        agentPID: Int32 = 0,
+        isAgentRunning: Bool = false,
+        agentEnabled: Bool = true,
+        phase: String = "stopped",
+        cameraState: String = "notDetermined",
+        cameraAuthorized: Bool = false,
+        accessibilityTrusted: Bool = false,
+        loginItemState: String = "notRegistered",
+        enrolledUserCount: Int = 0,
+        enrolledFaces: [EnrolledFaceSlotSnapshot] = [],
+        hasEscrowedSecret: Bool = false,
+        readinessState: String = "noEnrolledTemplate",
+        hasEvolvedTemplate: Bool = false,
+        evolutionVersion: Int = 0,
+        globalCosineToOriginal: Float = 1.0,
+        minBucketCosineToOriginal: Float = 1.0,
+        driftFloorReached: Bool = false,
+        driftCosineFloor: Float = 0.85,
+        totalUnlocked: UInt64 = 0,
+        totalNoMatch: UInt64 = 0,
+        lastUnlockTotalDurationMs: Double? = nil,
+        activeSpaceID: UInt64? = nil,
+        spaceAbsoluteLevel: Int32 = 401
+    ) {
+        self.updatedAtISO8601 = updatedAtISO8601
+        self.appVersion = appVersion
+        self.appBundlePath = appBundlePath
+        self.agentPID = agentPID
+        self.isAgentRunning = isAgentRunning
+        self.agentEnabled = agentEnabled
+        self.phase = phase
+        self.cameraState = cameraState
+        self.cameraAuthorized = cameraAuthorized
+        self.accessibilityTrusted = accessibilityTrusted
+        self.loginItemState = loginItemState
+        self.enrolledUserCount = enrolledUserCount
+        self.enrolledFaces = enrolledFaces
+        self.hasEscrowedSecret = hasEscrowedSecret
+        self.readinessState = readinessState
+        self.hasEvolvedTemplate = hasEvolvedTemplate
+        self.evolutionVersion = evolutionVersion
+        self.globalCosineToOriginal = globalCosineToOriginal
+        self.minBucketCosineToOriginal = minBucketCosineToOriginal
+        self.driftFloorReached = driftFloorReached
+        self.driftCosineFloor = driftCosineFloor
+        self.totalUnlocked = totalUnlocked
+        self.totalNoMatch = totalNoMatch
+        self.lastUnlockTotalDurationMs = lastUnlockTotalDurationMs
+        self.activeSpaceID = activeSpaceID
+        self.spaceAbsoluteLevel = spaceAbsoluteLevel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case updatedAtISO8601, appVersion, appBundlePath, agentPID, isAgentRunning, agentEnabled, phase
+        case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState
+        case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
+        case hasEvolvedTemplate, evolutionVersion, globalCosineToOriginal, minBucketCosineToOriginal
+        case driftFloorReached, driftCosineFloor
+        case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? RecognizeMeDateFormatting.iso8601String()
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? ""
+        appBundlePath = try c.decodeIfPresent(String.self, forKey: .appBundlePath) ?? RecognizeMeSharedPaths.installedAppURL.path
+        agentPID = try c.decodeIfPresent(Int32.self, forKey: .agentPID) ?? 0
+        isAgentRunning = try c.decodeIfPresent(Bool.self, forKey: .isAgentRunning) ?? false
+        agentEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentEnabled) ?? true
+        phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? "stopped"
+        cameraState = try c.decodeIfPresent(String.self, forKey: .cameraState) ?? "notDetermined"
+        cameraAuthorized = try c.decodeIfPresent(Bool.self, forKey: .cameraAuthorized) ?? false
+        accessibilityTrusted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityTrusted) ?? false
+        loginItemState = try c.decodeIfPresent(String.self, forKey: .loginItemState) ?? "notRegistered"
+        enrolledUserCount = try c.decodeIfPresent(Int.self, forKey: .enrolledUserCount) ?? 0
+        enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
+        hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
+        readinessState = try c.decodeIfPresent(String.self, forKey: .readinessState) ?? "noEnrolledTemplate"
+        hasEvolvedTemplate = try c.decodeIfPresent(Bool.self, forKey: .hasEvolvedTemplate) ?? false
+        evolutionVersion = try c.decodeIfPresent(Int.self, forKey: .evolutionVersion) ?? 0
+        globalCosineToOriginal = try c.decodeIfPresent(Float.self, forKey: .globalCosineToOriginal) ?? 1.0
+        minBucketCosineToOriginal = try c.decodeIfPresent(Float.self, forKey: .minBucketCosineToOriginal) ?? 1.0
+        driftFloorReached = try c.decodeIfPresent(Bool.self, forKey: .driftFloorReached) ?? false
+        driftCosineFloor = try c.decodeIfPresent(Float.self, forKey: .driftCosineFloor) ?? 0.85
+        totalUnlocked = try c.decodeIfPresent(UInt64.self, forKey: .totalUnlocked) ?? 0
+        totalNoMatch = try c.decodeIfPresent(UInt64.self, forKey: .totalNoMatch) ?? 0
+        lastUnlockTotalDurationMs = try c.decodeIfPresent(Double.self, forKey: .lastUnlockTotalDurationMs)
+        activeSpaceID = try c.decodeIfPresent(UInt64.self, forKey: .activeSpaceID)
+        spaceAbsoluteLevel = try c.decodeIfPresent(Int32.self, forKey: .spaceAbsoluteLevel) ?? 401
+    }
+
+    /// Compares all runtime status fields except `updatedAtISO8601` to avoid redundant disk writes and IPC broadcasts.
+    func isContentEquivalent(to other: RecognizeMeAgentStatusSnapshot) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.updatedAtISO8601 = ""
+        rhs.updatedAtISO8601 = ""
+        return lhs == rhs
+    }
+}
+
+// MARK: - Offline Vault Summary (Fallback when Agent is Stopped)
+
+nonisolated struct VaultOfflineSummary: Equatable, Sendable {
+    let enrolledUserCount: Int
+    let hasEvolvedFile: Bool
+    /// Ordered enrolled template UUIDs discovered in Vault (oldest creation date first).
+    let enrolledUserIDs: [UUID]
+    /// Subset of `enrolledUserIDs` that currently have a `_evolved.enc` artifact on disk.
+    let evolvedUserIDs: Set<UUID>
+
+    init(
+        enrolledUserCount: Int,
+        hasEvolvedFile: Bool,
+        enrolledUserIDs: [UUID] = [],
+        evolvedUserIDs: Set<UUID> = []
+    ) {
+        self.enrolledUserCount = enrolledUserCount
+        self.hasEvolvedFile = hasEvolvedFile
+        self.enrolledUserIDs = enrolledUserIDs
+        self.evolvedUserIDs = evolvedUserIDs
+    }
+}
+
+// MARK: - Cross-Process IPC (Authenticated Socket Commands + Read-Only Change Notifications)
+
+nonisolated enum RecognizeMeIPC {
+    /// Read-only broadcast notifications carrying no commands or secrets.
+    static let settingsDidChangeNotification = Notification.Name("ryo.RecognizeMe.settingsDidChange")
+    static let statusDidUpdateNotification = Notification.Name("ryo.RecognizeMe.statusDidUpdate")
+
+    enum Command: String, Sendable {
+        case openSetup = "openSetup"
+        case openPasscodeSetup = "openPasscodeSetup"
+        case openReenroll = "openReenroll"
+        case openAddAlternateFace = "openAddAlternateFace"
+        case deleteTemplate = "deleteTemplate"
+        case rollbackEvolution = "rollbackEvolution"
+        case clearTemplates = "clearTemplates"
+        case clearEscrowSecret = "clearEscrowSecret"
+        case resetLockout = "resetLockout"
+        case setLoginItem = "setLoginItem"
+        case refreshStatus = "refreshStatus"
+        case prepareUninstall = "prepareUninstall"
+    }
+
+    static func postSettingsDidChange() {
+        DistributedNotificationCenter.default().postNotificationName(
+            settingsDidChangeNotification,
+            object: RecognizeMeSharedPaths.appBundleIdentifier,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    static func postStatusDidUpdate() {
+        DistributedNotificationCenter.default().postNotificationName(
+            statusDidUpdateNotification,
+            object: RecognizeMeSharedPaths.appBundleIdentifier,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    /// Dispatches an authenticated control command to `RecognizeMe.app` over the local Unix socket.
+    static func postCommand(_ command: Command, extra: [String: String] = [:]) {
+        RecognizeMeCommandClient.sendAsync(command: command.rawValue, extra: extra)
+    }
+
+    /// Sends an authenticated control command and awaits completion on the local Unix socket.
+    @discardableResult
+    static func sendCommandAndWait(
+        _ command: Command,
+        extra: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 2.5
+    ) async -> Bool {
+        await RecognizeMeCommandClient.sendAndWait(
+            command: command.rawValue,
+            extra: extra,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+}
+
+// MARK: - Atomic Settings & Status Store
+
+nonisolated enum RecognizeMeSettingsStore {
+    static func loadSettings() -> RecognizeMeSettings {
+        let url = RecognizeMeSharedPaths.settingsFileURL
+        guard let data = try? Data(contentsOf: url),
+              var decoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: data) else {
+            return RecognizeMeSettings()
+        }
+        decoded.sanitize()
+        return decoded
+    }
+
+    @discardableResult
+    static func saveSettings(_ settings: RecognizeMeSettings, notify: Bool = true) -> Bool {
+        var clean = settings
+        clean.sanitize()
+        clean.updatedAtISO8601 = RecognizeMeDateFormatting.iso8601String()
+
+        do {
+            try writePrivateJSON(clean, to: RecognizeMeSharedPaths.settingsFileURL)
+            if notify {
+                RecognizeMeIPC.postSettingsDidChange()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func loadStatusSnapshot() -> RecognizeMeAgentStatusSnapshot? {
+        guard let data = try? Data(contentsOf: RecognizeMeSharedPaths.statusFileURL),
+              let decoded = try? JSONDecoder().decode(RecognizeMeAgentStatusSnapshot.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    @discardableResult
+    static func saveStatusSnapshot(_ snapshot: RecognizeMeAgentStatusSnapshot, notify: Bool = true) -> Bool {
+        do {
+            try writePrivateJSON(snapshot, to: RecognizeMeSharedPaths.statusFileURL)
+            if notify {
+                RecognizeMeIPC.postStatusDidUpdate()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func writePrivateJSON<T: Encodable>(_ value: T, to fileURL: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(value)
+        try RecognizeMeSecureFileIO.writePrivateAtomic(data, to: fileURL)
+    }
+
+    /// Inspects encrypted vault file presence directly on disk when the agent is stopped.
+    static func probeOfflineVaultSummary() -> VaultOfflineSummary {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: RecognizeMeSharedPaths.vaultDirectoryURL,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
+        ) else {
+            return VaultOfflineSummary(enrolledUserCount: 0, hasEvolvedFile: false)
+        }
+
+        var earliestDateByUserID: [UUID: Date] = [:]
+        var evolvedUserIDs = Set<UUID>()
+        for url in files where url.lastPathComponent.hasPrefix("template_") && url.pathExtension == "enc" {
+            let stem = url.deletingPathExtension().lastPathComponent
+            let body = String(stem.dropFirst("template_".count))
+            let uuidCandidate: String
+            let isEvolved: Bool
+            if body.hasSuffix("_original") {
+                uuidCandidate = String(body.dropLast("_original".count))
+                isEvolved = false
+            } else if body.hasSuffix("_evolved") {
+                uuidCandidate = String(body.dropLast("_evolved".count))
+                isEvolved = true
+            } else {
+                uuidCandidate = body
+                isEvolved = false
+            }
+            if let uid = UUID(uuidString: uuidCandidate) {
+                let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+                let fileDate = values?.creationDate ?? values?.contentModificationDate ?? Date.distantFuture
+                if isEvolved {
+                    evolvedUserIDs.insert(uid)
+                    if earliestDateByUserID[uid] == nil {
+                        earliestDateByUserID[uid] = fileDate
+                    }
+                } else {
+                    if let existing = earliestDateByUserID[uid] {
+                        earliestDateByUserID[uid] = min(existing, fileDate)
+                    } else {
+                        earliestDateByUserID[uid] = fileDate
+                    }
+                }
+            }
+        }
+        let orderedIDs = earliestDateByUserID.keys.sorted { lhs, rhs in
+            let lDate = earliestDateByUserID[lhs] ?? Date.distantFuture
+            let rDate = earliestDateByUserID[rhs] ?? Date.distantFuture
+            if lDate != rDate {
+                return lDate < rDate
+            }
+            return lhs.uuidString < rhs.uuidString
+        }
+        return VaultOfflineSummary(
+            enrolledUserCount: orderedIDs.count,
+            hasEvolvedFile: !evolvedUserIDs.isEmpty,
+            enrolledUserIDs: orderedIDs,
+            evolvedUserIDs: evolvedUserIDs
+        )
+    }
+
+    static func currentBundleVersionString(bundle: Bundle = .main) -> String {
+        let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    /// Resolves the best available `RecognizeMe.app` bundle URL (prefers `/Applications/RecognizeMe.app`,
+    /// then last reported `appBundlePath`, then LaunchServices lookup).
+    static func resolveAppBundleURL(lastReportedPath: String? = nil) -> URL? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: RecognizeMeSharedPaths.installedAppURL.path) {
+            return RecognizeMeSharedPaths.installedAppURL
+        }
+        if let reported = lastReportedPath, !reported.isEmpty, fm.fileExists(atPath: reported) {
+            return URL(fileURLWithPath: reported, isDirectory: true)
+        }
+        if let lsURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: RecognizeMeSharedPaths.appBundleIdentifier) {
+            return lsURL
+        }
+        return nil
+    }
+
+    /// Resolves the installed `RecognizeMe.prefPane` bundle URL (`/Library/PreferencePanes` first, then user dir).
+    static func resolvePrefPaneBundleURL() -> URL? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: RecognizeMeSharedPaths.systemPrefPaneURL.path) {
+            return RecognizeMeSharedPaths.systemPrefPaneURL
+        }
+        if fm.fileExists(atPath: RecognizeMeSharedPaths.userPrefPaneURL.path) {
+            return RecognizeMeSharedPaths.userPrefPaneURL
+        }
+        return nil
+    }
+
+    /// Opens `RecognizeMe.prefPane` inside macOS System Settings (`Settings.app`).
+    @MainActor
+    @discardableResult
+    static func openPrefPaneInSystemSettings() -> Bool {
+        if let paneURL = resolvePrefPaneBundleURL() {
+            return NSWorkspace.shared.open(paneURL)
+        }
+        return RecognizeMeSystemSettingsURLs.open(RecognizeMeSystemSettingsURLs.prefPane)
+    }
+
+    /// Checks whether any live `RecognizeMe.app` process is running right now.
+    @MainActor
+    static func isMainAppRunning() -> Bool {
+        !NSRunningApplication.runningApplications(
+            withBundleIdentifier: RecognizeMeSharedPaths.appBundleIdentifier
+        ).filter { !$0.isTerminated }.isEmpty
+    }
+
+    /// Launches `RecognizeMe.app` with optional CLI arguments (e.g. `["--open-setup"]` or `["--background"]`).
+    @MainActor
+    static func launchMainApp(arguments: [String] = [], lastReportedPath: String? = nil, completion: (@Sendable (Bool) -> Void)? = nil) {
+        guard let appURL = resolveAppBundleURL(lastReportedPath: lastReportedPath) else {
+            completion?(false)
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.arguments = arguments
+        cfg.activates = !arguments.contains("--background")
+        NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
+            completion?(app != nil)
+        }
+    }
+}

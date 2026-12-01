@@ -1,0 +1,451 @@
+//
+//  AmbientLightSensorReader.swift
+//  RecognizeMe
+//
+//  Read-only Apple Silicon Ambient Light Sensor (ALS) reader via IOKit HID Event System:
+//    - Matches `PrimaryUsagePage = 0xFF00, PrimaryUsage = 0x04` and polls
+//      `IOHIDServiceClientCopyEvent(service, kIOHIDEventTypeAmbientLightSensor, nil, 0)`.
+//    - Strictly read-only: never mutates `ReportInterval`, `BatchInterval`, or IORegistry/HID state.
+//    - Gracefully falls back to EXIF ISO 2720 + Y-plane estimation when ALS is unavailable.
+//
+
+import Darwin
+import Foundation
+import IOKit
+import os
+
+// MARK: - Lighting Supply Source & Fallback Contracts
+
+/// Authoritative indicator of which signal path supplied `ExposureLightingEstimate.estimatedLux`.
+/// Never mislabels EXIF estimation as hardware ALS.
+nonisolated enum LightingSignalSource: String, Codable, Equatable, Hashable, Sendable {
+    /// Direct hardware reading from Apple Silicon SPU Ambient Light Sensor via IOHIDEventSystem.
+    case alsDirect = "als_hid"
+    /// Fallback software estimation from camera EXIF exposure metadata (ISO 2720) + Y-plane luminance.
+    case exifFallback = "exif_fallback"
+}
+
+/// Explicit machine-readable reason why direct ALS supply fell back to EXIF estimation.
+nonisolated enum ALSFallbackReason: String, Codable, Equatable, Hashable, Sendable {
+    /// Direct ALS disabled explicitly (e.g., `RECOGNIZEME_DISABLE_ALS=1` or configuration override).
+    case disabledByConfiguration = "disabled_by_configuration"
+    /// Private IOKit HID Event System C symbols could not be resolved via `dlopen`/`dlsym`.
+    case iokitSymbolsUnavailable = "iokit_symbols_unavailable"
+    /// `IOHIDEventSystemClient` creation failed (e.g., sandbox policy tightened by OS).
+    case hidClientUnavailable = "hid_client_unavailable"
+    /// No readable built-in ALS HID service matched `0xFF00 / 0x04` (e.g., Mac without ALS).
+    case sensorServiceNotFound = "sensor_service_not_found"
+    /// `IOHIDServiceClientCopyEvent` returned NULL or a non-finite/negative illuminance reading.
+    case eventReadFailed = "event_read_failed"
+}
+
+/// Single calibrated hardware reading from the macOS Ambient Light Sensor.
+nonisolated struct ALSReading: Equatable, Sendable {
+    /// Calibrated photopic ambient illuminance in lux (`lx`).
+    /// Uses continuous CIE Y (`ColorComponent1`, `ColorSpace == 1`) when consistent with integer `Level`,
+    /// preserving sub-lux precision around the 14/10 lux threshold; otherwise uses `Double(levelLux)`.
+    let lux: Double
+    /// Integer `kIOHIDEventFieldAmbientLightSensorLevel` (`0x0C0000`) reported by the driver (`lx`).
+    let levelLux: Int64
+    /// Floating-point `kIOHIDEventFieldAmbientLightColorComponent1` (`0x0C0008`, CIE Y in `lx`) when `ColorSpace == 1`.
+    let cieYLux: Double?
+    /// Mach absolute timestamp ticks reported on the HID event (`IOHIDEventGetTimeStamp`).
+    let timestampTicks: UInt64
+    /// Matched IOKit driver class / descriptor (e.g., `"AppleSPUVD6286"`).
+    let serviceClass: String
+    /// Active HID event system client mode (e.g., `"RateControlled"` or `"Monitor"`).
+    let clientTypeName: String
+}
+
+/// Injectable abstraction over hardware ALS reading for production and deterministic fallback/hysteresis tests.
+nonisolated protocol AmbientLightSensorProviding: AnyObject, Sendable {
+    /// `true` when an ALS HID service handle is currently connected and ready to read.
+    var isHardwareAvailable: Bool { get }
+    /// Non-nil reason when hardware ALS is disabled or could not be connected / read.
+    var unavailableReason: ALSFallbackReason? { get }
+    /// Human-readable service descriptor for diagnostics and logs.
+    var serviceDescription: String { get }
+    /// Performs a fast, read-only poll of the current ambient illuminance in lux.
+    /// Returns `nil` whenever direct ALS is disabled, unavailable, or fails to produce a valid sample.
+    func readCurrentLux() -> ALSReading?
+}
+
+// MARK: - Disabled / Static Stub Provider (For Fallback Testing & Opt-Out Config)
+
+nonisolated final class DisabledAmbientLightSensorReader: AmbientLightSensorProviding {
+    let isHardwareAvailable: Bool = false
+    let unavailableReason: ALSFallbackReason?
+    let serviceDescription: String
+
+    init(reason: ALSFallbackReason = .disabledByConfiguration) {
+        self.unavailableReason = reason
+        self.serviceDescription = "disabled(\(reason.rawValue))"
+    }
+
+    func readCurrentLux() -> ALSReading? {
+        nil
+    }
+}
+
+// MARK: - Production Read-Only IOHIDEventSystem ALS Reader
+
+nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProviding, @unchecked Sendable {
+
+    // Private IOKit HID Event System C function signatures (resolved dynamically via `dlsym`).
+    private typealias CreateWithTypeFn = @convention(c) (CFAllocator?, Int32, CFDictionary?) -> UnsafeMutableRawPointer?
+    private typealias CreateClientFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+    private typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
+    private typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
+    private typealias ServiceCopyPropertyFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> UnsafeMutableRawPointer?
+    private typealias ServiceCopyEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, UnsafeMutableRawPointer?, Int32) -> UnsafeMutableRawPointer?
+    private typealias EventGetFloatFn = @convention(c) (UnsafeMutableRawPointer, UInt32) -> Double
+    private typealias EventGetIntFn = @convention(c) (UnsafeMutableRawPointer, UInt32) -> Int64
+    private typealias EventGetTimestampFn = @convention(c) (UnsafeMutableRawPointer) -> UInt64
+
+    /// Apple HID Event constants for `kIOHIDEventTypeAmbientLightSensor = 12`.
+    private enum HIDConstants {
+        static let appleVendorUsagePage = 0xFF00 // 65280
+        static let ambientLightUsage = 0x04      // 4
+        static let eventTypeAmbientLightSensor: Int64 = 12
+        static let fieldBase: UInt32 = 12 << 16  // 0x000C0000
+        static let fieldLevel: UInt32 = fieldBase | 0
+        static let fieldColorSpace: UInt32 = fieldBase | 6
+        static let fieldColorComponent1: UInt32 = fieldBase | 8 // CIE Y (photopic lux) when ColorSpace == 1
+        static let colorSpaceXYZ: Int64 = 1
+
+        // IOHIDEventSystemClient type values:
+        // 0=Administrative, 1=Monitor, 2=Passive, 3=Rate Controlled, 4=Simple
+        static let clientTypeMonitor: Int32 = 1
+        static let clientTypeRateControlled: Int32 = 3
+    }
+
+    private struct ResolvedSymbols {
+        let createWithType: CreateWithTypeFn?
+        let createClient: CreateClientFn?
+        let setMatching: SetMatchingFn
+        let copyServices: CopyServicesFn
+        let copyProperty: ServiceCopyPropertyFn?
+        let copyEvent: ServiceCopyEventFn
+        let getFloat: EventGetFloatFn
+        let getInt: EventGetIntFn
+        let getTimestamp: EventGetTimestampFn?
+    }
+
+    private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "Lighting")
+
+    private let lock = NSLock()
+    private let iokitHandle: UnsafeMutableRawPointer?
+    private let symbols: ResolvedSymbols?
+
+    private var clientRef: UnsafeMutableRawPointer?
+    private var serviceObject: AnyObject?
+    private var matchedServiceClass: String = "unavailable"
+    private var activeClientTypeName: String = "none"
+    private var lastUnavailableReason: ALSFallbackReason?
+    private var lastReprobeTime: CFAbsoluteTime = 0
+    private let reprobeCooldownSeconds: CFAbsoluteTime = 2.0
+
+    /// Factory respecting `FaceCaptureConfiguration.enablesDirectALS` and `RECOGNIZEME_DISABLE_ALS=1`.
+    static func makeDefault(enabled: Bool = true) -> any AmbientLightSensorProviding {
+        let envDisabled = ProcessInfo.processInfo.environment["RECOGNIZEME_DISABLE_ALS"] == "1"
+        guard enabled && !envDisabled else {
+            logger.info("[ALS] Disabled by configuration/env -> using exif_fallback (reason=disabled_by_configuration)")
+            return DisabledAmbientLightSensorReader(reason: .disabledByConfiguration)
+        }
+        return IOHIDAmbientLightSensorReader()
+    }
+
+    init() {
+        guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else {
+            self.iokitHandle = nil
+            self.symbols = nil
+            self.lastUnavailableReason = .iokitSymbolsUnavailable
+            Self.logger.notice("[ALS] Unavailable: dlopen(IOKit) failed -> source=exif_fallback reason=iokit_symbols_unavailable")
+            return
+        }
+        self.iokitHandle = handle
+
+        let createWithType = Self.loadSymbol(handle, "IOHIDEventSystemClientCreateWithType", as: CreateWithTypeFn.self)
+        let createClient = Self.loadSymbol(handle, "IOHIDEventSystemClientCreate", as: CreateClientFn.self)
+
+        guard (createWithType != nil || createClient != nil),
+              let setMatching = Self.loadSymbol(handle, "IOHIDEventSystemClientSetMatching", as: SetMatchingFn.self),
+              let copyServices = Self.loadSymbol(handle, "IOHIDEventSystemClientCopyServices", as: CopyServicesFn.self),
+              let copyEvent = Self.loadSymbol(handle, "IOHIDServiceClientCopyEvent", as: ServiceCopyEventFn.self),
+              let getFloat = Self.loadSymbol(handle, "IOHIDEventGetFloatValue", as: EventGetFloatFn.self),
+              let getInt = Self.loadSymbol(handle, "IOHIDEventGetIntegerValue", as: EventGetIntFn.self) else {
+            self.symbols = nil
+            self.lastUnavailableReason = .iokitSymbolsUnavailable
+            Self.logger.notice("[ALS] Unavailable: required IOHIDEventSystem symbols missing -> source=exif_fallback reason=iokit_symbols_unavailable")
+            return
+        }
+
+        self.symbols = ResolvedSymbols(
+            createWithType: createWithType,
+            createClient: createClient,
+            setMatching: setMatching,
+            copyServices: copyServices,
+            copyProperty: Self.loadSymbol(handle, "IOHIDServiceClientCopyProperty", as: ServiceCopyPropertyFn.self),
+            copyEvent: copyEvent,
+            getFloat: getFloat,
+            getInt: getInt,
+            getTimestamp: Self.loadSymbol(handle, "IOHIDEventGetTimeStamp", as: EventGetTimestampFn.self)
+        )
+
+        lock.lock()
+        let initialReading = connectLocked()
+        let desc = describeLocked()
+        let reason = lastUnavailableReason
+        lock.unlock()
+
+        if let reading = initialReading {
+            let luxFormatted = String(format: "%.2f", reading.lux)
+            Self.logger.info(
+                "[ALS] Connected: source=als_hid service=\(desc, privacy: .public) initialLux=\(luxFormatted, privacy: .public) level=\(reading.levelLux, privacy: .public)"
+            )
+        } else {
+            let reasonText = reason?.rawValue ?? ALSFallbackReason.sensorServiceNotFound.rawValue
+            Self.logger.notice(
+                "[ALS] Unavailable on startup: source=exif_fallback reason=\(reasonText, privacy: .public)"
+            )
+        }
+    }
+
+    deinit {
+        lock.lock()
+        releaseClientLocked()
+        lock.unlock()
+        if let handle = iokitHandle {
+            dlclose(handle)
+        }
+    }
+
+    var isHardwareAvailable: Bool {
+        lock.lock()
+        let available = (clientRef != nil && serviceObject != nil)
+        lock.unlock()
+        return available
+    }
+
+    var unavailableReason: ALSFallbackReason? {
+        lock.lock()
+        let reason = lastUnavailableReason
+        lock.unlock()
+        return reason
+    }
+
+    var serviceDescription: String {
+        lock.lock()
+        let desc = describeLocked()
+        lock.unlock()
+        return desc
+    }
+
+    func readCurrentLux() -> ALSReading? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let syms = symbols else {
+            lastUnavailableReason = .iokitSymbolsUnavailable
+            return nil
+        }
+
+        if let svcObj = serviceObject {
+            if let reading = readFromServiceLocked(svcObj, symbols: syms) {
+                lastUnavailableReason = nil
+                return reading
+            }
+            // Service handle stopped returning valid events (e.g., sleep/wake or clamshell transition).
+            lastUnavailableReason = .eventReadFailed
+        }
+
+        // Throttled one-shot reconnect attempt (never blocks the video pipeline on every frame).
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastReprobeTime >= reprobeCooldownSeconds {
+            lastReprobeTime = now
+            if let recovered = connectLocked() {
+                lastUnavailableReason = nil
+                return recovered
+            }
+        }
+
+        return nil
+    }
+
+    // MARK: - Private IOHID Helpers (Strictly Read-Only, Called Under `lock`)
+
+    private func connectLocked() -> ALSReading? {
+        releaseClientLocked()
+        guard let syms = symbols else {
+            lastUnavailableReason = .iokitSymbolsUnavailable
+            return nil
+        }
+
+        let matching: CFDictionary = [
+            "PrimaryUsagePage": HIDConstants.appleVendorUsagePage,
+            "PrimaryUsage": HIDConstants.ambientLightUsage,
+        ] as CFDictionary
+
+        // Prefer `RateControlled` (type 3: zero unsolicited background HID event dispatch when
+        // ReportInterval is untouched), falling back to `Monitor` (type 1) or default `Create()`.
+        var candidateClients: [(name: String, ref: UnsafeMutableRawPointer)] = []
+        if let createWithType = syms.createWithType {
+            if let rateControlled = createWithType(kCFAllocatorDefault, HIDConstants.clientTypeRateControlled, nil) {
+                candidateClients.append(("RateControlled", rateControlled))
+            }
+            if let monitor = createWithType(kCFAllocatorDefault, HIDConstants.clientTypeMonitor, nil) {
+                candidateClients.append(("Monitor", monitor))
+            }
+        } else if let createClient = syms.createClient,
+                  let defaultClient = createClient(kCFAllocatorDefault) {
+            candidateClients.append(("Default", defaultClient))
+        }
+
+        guard !candidateClients.isEmpty else {
+            lastUnavailableReason = .hidClientUnavailable
+            return nil
+        }
+
+        var sawAnyService = false
+        var selectedIndex: Int?
+
+        for (idx, candidate) in candidateClients.enumerated() {
+            syms.setMatching(candidate.ref, matching)
+            guard let servicesPtr = syms.copyServices(candidate.ref),
+                  let services = Unmanaged<AnyObject>.fromOpaque(servicesPtr).takeRetainedValue() as? [AnyObject],
+                  !services.isEmpty else {
+                continue
+            }
+            sawAnyService = true
+
+            // Prefer built-in SPU ALS service if multiple ALS services exist (e.g., Studio Display + MacBook).
+            let sortedServices = services.sorted { lhs, rhs in
+                let lhsBuiltIn = Self.boolProperty(lhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
+                let rhsBuiltIn = Self.boolProperty(rhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
+                return lhsBuiltIn && !rhsBuiltIn
+            }
+
+            for svcObj in sortedServices {
+                let ioClass = Self.stringProperty(svcObj, key: "IOClass", copyProperty: syms.copyProperty)
+                    ?? Self.stringProperty(svcObj, key: "Product", copyProperty: syms.copyProperty)
+                    ?? "IOHIDService"
+
+                self.matchedServiceClass = ioClass
+                self.activeClientTypeName = candidate.name
+
+                if let reading = readFromServiceLocked(svcObj, symbols: syms) {
+                    self.clientRef = candidate.ref
+                    self.serviceObject = svcObj
+                    self.lastUnavailableReason = nil
+                    selectedIndex = idx
+
+                    // Release unused candidate clients.
+                    for (otherIdx, other) in candidateClients.enumerated() where otherIdx != idx {
+                        Unmanaged<AnyObject>.fromOpaque(other.ref).release()
+                    }
+                    return reading
+                }
+            }
+        }
+
+        if selectedIndex == nil {
+            for candidate in candidateClients {
+                Unmanaged<AnyObject>.fromOpaque(candidate.ref).release()
+            }
+        }
+
+        matchedServiceClass = "unavailable"
+        activeClientTypeName = "none"
+        lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
+        return nil
+    }
+
+    private func readFromServiceLocked(_ svcObj: AnyObject, symbols syms: ResolvedSymbols) -> ALSReading? {
+        let svcPtr = Unmanaged.passUnretained(svcObj).toOpaque()
+        guard let eventPtr = syms.copyEvent(svcPtr, HIDConstants.eventTypeAmbientLightSensor, nil, 0) else {
+            return nil
+        }
+        defer {
+            Unmanaged<AnyObject>.fromOpaque(eventPtr).release()
+        }
+
+        let level = syms.getInt(eventPtr, HIDConstants.fieldLevel)
+        guard level >= 0 else {
+            return nil
+        }
+
+        let colorSpace = syms.getInt(eventPtr, HIDConstants.fieldColorSpace)
+        let cieY: Double?
+        if colorSpace == HIDConstants.colorSpaceXYZ {
+            let yVal = syms.getFloat(eventPtr, HIDConstants.fieldColorComponent1)
+            cieY = (yVal.isFinite && yVal >= 0.0) ? yVal : nil
+        } else {
+            cieY = nil
+        }
+
+        // Prefer continuous CIE Y lux when consistent with integer `Level` for smooth fractional resolution.
+        let levelDouble = Double(level)
+        let resolvedLux: Double
+        if let y = cieY, abs(y - levelDouble) <= max(2.0, levelDouble * 0.05) {
+            resolvedLux = y
+        } else {
+            resolvedLux = levelDouble
+        }
+
+        guard resolvedLux.isFinite && resolvedLux >= 0.0 else {
+            return nil
+        }
+
+        let timestamp = syms.getTimestamp?(eventPtr) ?? 0
+        return ALSReading(
+            lux: resolvedLux,
+            levelLux: level,
+            cieYLux: cieY,
+            timestampTicks: timestamp,
+            serviceClass: matchedServiceClass,
+            clientTypeName: activeClientTypeName
+        )
+    }
+
+    private func releaseClientLocked() {
+        serviceObject = nil
+        if let ref = clientRef {
+            Unmanaged<AnyObject>.fromOpaque(ref).release()
+            clientRef = nil
+        }
+    }
+
+    private func describeLocked() -> String {
+        guard clientRef != nil, serviceObject != nil else {
+            return "unavailable(\(lastUnavailableReason?.rawValue ?? "unknown"))"
+        }
+        return "\(matchedServiceClass) (IOHIDEventSystem/\(activeClientTypeName), 0xFF00/0x04)"
+    }
+
+    private static func loadSymbol<T>(_ handle: UnsafeMutableRawPointer, _ name: String, as type: T.Type) -> T? {
+        guard let sym = dlsym(handle, name) else { return nil }
+        return unsafeBitCast(sym, to: T.self)
+    }
+
+    private static func stringProperty(
+        _ svcObj: AnyObject,
+        key: String,
+        copyProperty: ServiceCopyPropertyFn?
+    ) -> String? {
+        guard let copyProperty else { return nil }
+        let svcPtr = Unmanaged.passUnretained(svcObj).toOpaque()
+        guard let raw = copyProperty(svcPtr, key as CFString) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? String
+    }
+
+    private static func boolProperty(
+        _ svcObj: AnyObject,
+        key: String,
+        copyProperty: ServiceCopyPropertyFn?
+    ) -> Bool? {
+        guard let copyProperty else { return nil }
+        let svcPtr = Unmanaged.passUnretained(svcObj).toOpaque()
+        guard let raw = copyProperty(svcPtr, key as CFString) else { return nil }
+        return (Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? NSNumber)?.boolValue
+    }
+}

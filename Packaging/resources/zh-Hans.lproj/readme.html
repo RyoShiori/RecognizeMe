@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: #1d1d1f;
+    margin: 0;
+    padding: 4px 8px;
+  }
+  h2 {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 14px 0 6px 0;
+  }
+  h2:first-child { margin-top: 2px; }
+  p { margin: 0 0 8px 0; }
+  ul { margin: 0 0 8px 0; padding-left: 18px; }
+  li { margin: 4px 0; }
+  .muted { color: rgba(29, 29, 31, 0.68); font-size: 12px; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    .muted { color: rgba(245, 245, 247, 0.68); }
+  }
+</style>
+</head>
+<body>
+  <h2>隐私与本地加密设计</h2>
+  <ul>
+    <li><strong>本地离线运行</strong>：人脸检测、特征提取与活体防伪全部在 Apple 芯片本地执行，不发送网络请求或遥测数据。</li>
+    <li><strong>AES-256-GCM 加密模板库</strong>：人脸特征向量加密保存于本机应用支持目录，并保留不可变的原始录入基线，支持一键回滚。</li>
+    <li><strong>钥匙串存储机密</strong>：锁屏登录密码与模板加密密钥保存在本机 macOS 钥匙串，不以明文写入磁盘；日志文件与配置文件不记录图像、特征向量或密码信息。</li>
+  </ul>
+
+  <h2>为何需要以下系统权限</h2>
+  <ul>
+    <li><strong>摄像头</strong>：用于在录入阶段采集多角度面容特征，以及锁屏唤醒时进行实时面容识别；解锁、熄屏或达到失败上限后立即关闭摄像头。</li>
+    <li><strong>无障碍</strong>：用于在双重裁决通过后校验锁屏安全密码框焦点，并输入托管密码以完成解锁（若检测到你正在手动输入，会立即避让，不会干扰）。</li>
+    <li><strong>登录项（后台运行）</strong>：用于在开机登录桌面后自动在后台监听锁屏状态，无需每次手动打开应用。</li>
+  </ul>
+
+  <h2>管理与彻底卸载</h2>
+  <p>安装完成后，所有日常开关、连续失败锁定上限、渐进模板更新与防漂移阈值均可在“系统设置”&gt;“RecognizeMe”中调整。</p>
+  <p class="muted">如需卸载，在“系统设置”&gt;“RecognizeMe”底部点击“卸载 RecognizeMe…”即可按顺序清理后台服务、登录项、应用本体、系统设置面板、加密模板、钥匙串凭据与安装包记录。</p>
+</body>
+</html>

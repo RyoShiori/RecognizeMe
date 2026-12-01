@@ -1,0 +1,120 @@
+#!/bin/bash
+# RecognizeMe PKG postinstall script:
+#   1. Fixes ownership, permissions, and strips quarantine attributes on `/Applications/RecognizeMe.app`
+#      and `/Library/PreferencePanes/RecognizeMe.prefPane`.
+#   2. Refreshes LaunchServices registration so Finder / System Settings always resolve the canonical
+#      `/Applications/RecognizeMe.app` bundle rather than stale DerivedData copies.
+#   3. Reopens System Settings directly onto `RecognizeMe.prefPane` if it was open prior to install.
+#   4. Differentiates fresh install vs upgrade:
+#        - Upgrade (existing `settings.json` or `Vault`): silently relaunches `--background` for one-shot
+#          version-change finalization (`SMAppService` refresh + live agent startup).
+#        - Fresh install: asynchronously opens the guided First-Launch Setup window (`--open-setup`)
+#          in the active console user's GUI session without blocking Installer completion.
+set -u
+
+log() {
+    echo "[RecognizeMe postinstall] $*"
+}
+
+APP_PATH="/Applications/RecognizeMe.app"
+PREFPANE_PATH="/Library/PreferencePanes/RecognizeMe.prefPane"
+REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# 1. Ownership, permissions, and quarantine cleanup
+if [ -d "$APP_PATH" ]; then
+    /usr/sbin/chown -R root:wheel "$APP_PATH" || true
+    /bin/chmod -R a+rX "$APP_PATH" || true
+    /usr/bin/xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+if [ -d "$PREFPANE_PATH" ]; then
+    /usr/sbin/chown -R root:wheel "$PREFPANE_PATH" || true
+    /bin/chmod -R a+rX "$PREFPANE_PATH" || true
+    /usr/bin/xattr -dr com.apple.quarantine "$PREFPANE_PATH" >/dev/null 2>&1 || true
+fi
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+    log "No active GUI console user; skipping session launch."
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+if [ -z "$CONSOLE_UID" ] || [ -z "$CONSOLE_HOME" ]; then
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+    log "Unable to resolve console UID/home; skipping session launch."
+    exit 0
+fi
+
+# 2. Refresh LaunchServices DB for the console user so `/Applications/RecognizeMe.app` is canonical.
+if [ -x "$LSREGISTER" ] && [ -d "$APP_PATH" ]; then
+    /bin/launchctl asuser "$CONSOLE_UID" "$LSREGISTER" -f -R -trusted "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+# Ensure no stale prefPane host process lingers before System Settings reloads.
+# Note: On macOS BSD pkill, the signal flag (`-TERM` / `-KILL`) MUST precede `-u <uid>`.
+for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+    /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "$LOADER" >/dev/null 2>&1 || true
+done
+
+# 3. Reopen System Settings onto RecognizeMe.prefPane if it was open before preinstall closed it.
+SHOULD_REOPEN_SETTINGS=0
+if [ ! -L "$REOPEN_SETTINGS_FLAG" ] && [ -f "$REOPEN_SETTINGS_FLAG" ]; then
+    SHOULD_REOPEN_SETTINGS=1
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+fi
+
+if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+    # System Settings is still running or was re-opened mid-install -> bounce cleanly so a fresh
+    # instance loads the updated pane without hitting macOS 27's stale `PrefPaneModel` state.
+    log "Restarting running System Settings so updated RecognizeMe.prefPane loads cleanly."
+    /usr/bin/pkill -TERM -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+        if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+    if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+        /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+            if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+                break
+            fi
+            /bin/sleep 0.15
+        done
+    fi
+    for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+        /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "$LOADER" >/dev/null 2>&1 || true
+    done
+    SHOULD_REOPEN_SETTINGS=1
+fi
+
+if [ "$SHOULD_REOPEN_SETTINGS" -eq 1 ] && [ -d "$PREFPANE_PATH" ]; then
+    if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+        log "System Settings is still running; skipping auto-open to avoid stale pane reuse."
+    else
+        /bin/sleep 0.25
+        log "Reopening System Settings onto $PREFPANE_PATH for user $CONSOLE_USER."
+        /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$PREFPANE_PATH" >/dev/null 2>&1 || true
+    fi
+fi
+
+# 4. Fresh install vs Upgrade handoff (detached so Installer completes immediately).
+APP_SUPPORT="$CONSOLE_HOME/Library/Application Support/RecognizeMe"
+if [ -f "$APP_SUPPORT/settings.json" ] || [ -d "$APP_SUPPORT/Vault" ]; then
+    log "Existing configuration detected -> launching RecognizeMe agent silently in background."
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -g -a "$APP_PATH" --args --background >/dev/null 2>&1 || true
+else
+    log "Fresh installation detected -> scheduling RecognizeMe First-Launch Setup window."
+    /usr/bin/nohup /bin/bash -c "
+        /bin/sleep 0.6
+        /bin/launchctl asuser '$CONSOLE_UID' /usr/bin/open -a '$APP_PATH' --args --open-setup
+    " </dev/null >/dev/null 2>&1 &
+fi
+
+log "Postinstall complete."
+exit 0

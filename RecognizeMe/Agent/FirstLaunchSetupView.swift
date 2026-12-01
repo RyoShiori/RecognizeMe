@@ -1,0 +1,694 @@
+//
+//  FirstLaunchSetupView.swift
+//  RecognizeMe
+//
+//  The single window `RecognizeMe.app` opens for onboarding and enrollment:
+//    1. `.permissions`: Native macOS `Form(.grouped)` permissions step (Camera + Accessibility;
+//       Login Item appears dynamically only when macOS requires user approval in Login Items).
+//    2. `.passcodePrompt(standalone:)`: Native macOS System Settings centered password sheet
+//       with App Icon, `Form(.grouped)` User Name + Password rows, local `OpenDirectory`
+//       password verification, and horizontal window shake on mismatch.
+//    3. `.enrollment`: In-place transition to the `ContentView` enrollment flow
+//       (`TutorialView` -> Notch Capture -> `EnrollmentCompleteView`).
+//
+
+import AppKit
+import OpenDirectory
+import SwiftUI
+
+// MARK: - Window Stage & Sizing State
+
+enum SetupWindowStage: Equatable {
+    /// Step 1 of first-launch setup: Camera & Accessibility permissions.
+    case permissions
+    /// Step 2 of first-launch setup (`standalone == false`) or standalone System Settings
+    /// "Set Up… / Change…" prompt (`standalone == true`).
+    case passcodePrompt(standalone: Bool)
+    /// Face enrollment flow (`ContentView`).
+    case enrollment
+
+    var contentWidth: CGFloat {
+        switch self {
+        case .permissions:
+            return 500
+        case .passcodePrompt:
+            return 460
+        case .enrollment:
+            return TutorialLayoutConstants.macWindowWidth
+        }
+    }
+
+    var defaultContentSize: NSSize {
+        switch self {
+        case .permissions:
+            return NSSize(width: contentWidth, height: 420)
+        case .passcodePrompt:
+            return NSSize(width: contentWidth, height: 356)
+        case .enrollment:
+            return NSSize(
+                width: TutorialLayoutConstants.macWindowWidth,
+                height: TutorialLayoutConstants.macWindowHeight
+            )
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class SetupWindowState {
+    var stage: SetupWindowStage = .permissions
+}
+
+// MARK: - Offline Local macOS Login Password Verifier (OpenDirectory)
+
+nonisolated enum LocalPasswordVerificationResult: Equatable, Sendable {
+    case verified
+    case incorrectPassword
+    case verificationUnavailable
+}
+
+nonisolated enum LocalLoginPasswordVerifier {
+    /// Verifies `password` offline against the current macOS user's authentication record
+    /// via `OpenDirectory` (`kODNodeTypeAuthentication` first, then `kODNodeTypeLocalNodes`).
+    static func verifyCurrentUserPassword(_ password: String) -> LocalPasswordVerificationResult {
+        let username = NSUserName()
+        let session = ODSession.default()
+        let nodeTypes: [ODNodeType] = [
+            ODNodeType(kODNodeTypeAuthentication),
+            ODNodeType(kODNodeTypeLocalNodes),
+        ]
+
+        for nodeType in nodeTypes {
+            guard let node = try? ODNode(session: session, type: nodeType),
+                  let record = try? node.record(
+                      withRecordType: kODRecordTypeUsers,
+                      name: username,
+                      attributes: nil
+                  ) else {
+                continue
+            }
+            do {
+                try record.verifyPassword(password)
+                return .verified
+            } catch let error as NSError {
+                if error.domain == ODFrameworkErrorDomain,
+                   (5000..<5500).contains(error.code) {
+                    return .incorrectPassword
+                }
+                return .verificationUnavailable
+            }
+        }
+        return .verificationUnavailable
+    }
+}
+
+// MARK: - Root Single-Window Container
+
+struct FirstLaunchSetupWindowView: View {
+    @Bindable var setupState: SetupWindowState
+    @Bindable var agent: LockScreenUnlockAgent
+    @Bindable var coordinator: CaptureCoordinator
+    @Environment(\.colorScheme) private var colorScheme
+
+    let onPreferredWindowSizeChange: (NSSize, Bool) -> Void
+    let onShakeWindow: () -> Void
+    let onCloseWindow: () -> Void
+
+    private var isCapturing: Bool {
+        if case .enrollment = setupState.stage {
+            return coordinator.step == .capturing
+        }
+        return false
+    }
+
+    private var stageBackgroundColor: Color {
+        switch setupState.stage {
+        case .enrollment:
+            return Color(nsColor: .textBackgroundColor)
+        case .permissions, .passcodePrompt:
+            return Color(nsColor: .windowBackgroundColor)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            switch setupState.stage {
+            case .permissions:
+                FirstLaunchPermissionsView(
+                    agent: agent,
+                    windowWidth: SetupWindowStage.permissions.contentWidth,
+                    onMeasuredContentSize: { targetSize in
+                        onPreferredWindowSizeChange(targetSize, true)
+                    },
+                    onContinue: {
+                        proceedFromPermissions()
+                    },
+                    onCancel: {
+                        onCloseWindow()
+                    }
+                )
+                .transition(.opacity)
+
+            case .passcodePrompt(let standalone):
+                NativePasscodePromptView(
+                    agent: agent,
+                    standalone: standalone,
+                    windowWidth: SetupWindowStage.passcodePrompt(standalone: standalone).contentWidth,
+                    onMeasuredContentSize: { targetSize in
+                        onPreferredWindowSizeChange(targetSize, true)
+                    },
+                    onShakeWindow: onShakeWindow,
+                    onCancel: {
+                        onCloseWindow()
+                    },
+                    onSuccess: {
+                        if standalone {
+                            onCloseWindow()
+                        } else {
+                            transitionToEnrollment()
+                        }
+                    }
+                )
+                .transition(.opacity)
+
+            case .enrollment:
+                ContentView(coordinator: coordinator)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(stageBackgroundColor.ignoresSafeArea())
+        .overlay {
+            if case .enrollment = setupState.stage {
+                Color.black
+                    .opacity(isCapturing ? (colorScheme == .dark ? 0.24 : 0.08) : 0.0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .animation(.easeInOut(duration: 0.30), value: isCapturing)
+            }
+        }
+        .onChange(of: setupState.stage) { _, newStage in
+            onPreferredWindowSizeChange(newStage.defaultContentSize, true)
+        }
+        .onChange(of: coordinator.step) { _, newStep in
+            if case .completed = newStep {
+                Task { await agent.refreshReadinessState() }
+            }
+        }
+    }
+
+    private func proceedFromPermissions() {
+        if agent.hasEscrowedSecret {
+            transitionToEnrollment()
+        } else {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                setupState.stage = .passcodePrompt(standalone: false)
+            }
+        }
+    }
+
+    private func transitionToEnrollment() {
+        coordinator.returnToTutorial(.welcome)
+        withAnimation(.easeInOut(duration: 0.25)) {
+            setupState.stage = .enrollment
+        }
+    }
+}
+
+// MARK: - Step 1: Native macOS Permissions Setup (`Form(.grouped)`)
+
+private struct FirstLaunchPermissionsView: View {
+    @Bindable var agent: LockScreenUnlockAgent
+    let windowWidth: CGFloat
+    let onMeasuredContentSize: (NSSize) -> Void
+    let onContinue: () -> Void
+    let onCancel: () -> Void
+
+    @State private var showFinderHelper: Bool = false
+    @State private var didPromptAccessibilityOnce: Bool = false
+    @State private var didAutoAdvance: Bool = false
+    @State private var isViewVisible: Bool = false
+    @State private var startedIncomplete: Bool = false
+    @State private var measuredFormHeight: CGFloat = 152
+
+    private var cameraReady: Bool {
+        agent.permissions.cameraState.isGranted
+    }
+
+    private var accessibilityReady: Bool {
+        agent.permissions.isAccessibilityTrusted
+    }
+
+    private var requiresLoginItemApproval: Bool {
+        agent.permissions.loginItemState == .requiresApproval
+    }
+
+    private var permissionsReady: Bool {
+        cameraReady && accessibilityReady
+    }
+
+    private var shouldPollReadiness: Bool {
+        isViewVisible && (!permissionsReady || requiresLoginItemApproval)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                NativeAppIconView(size: 64)
+
+                Text(L10n.string("setup.permissions.title"))
+                    .font(.system(size: 20, weight: .bold))
+                    .multilineTextAlignment(.center)
+
+                Text(L10n.string("setup.permissions.subtitle"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 380)
+            }
+            .padding(.top, 36)
+            .padding(.bottom, 8)
+            .padding(.horizontal, 28)
+
+            Form {
+                Section {
+                    cameraRow
+                    accessibilityRow
+                    if requiresLoginItemApproval {
+                        loginItemApprovalRow
+                    }
+                } footer: {
+                    if showFinderHelper && !accessibilityReady {
+                        HStack(spacing: 2) {
+                            Text(L10n.string("setup.permissions.accessibility.finderHintPrefix"))
+                                .foregroundStyle(.secondary)
+                            Button(L10n.string("setup.permissions.accessibility.revealInFinderLink")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                            }
+                            .buttonStyle(.link)
+                            Text(L10n.string("setup.permissions.accessibility.finderHintSuffix"))
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.system(size: 11.5))
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentSize.height
+            } action: { _, newHeight in
+                let clamped = max(120, ceil(newHeight))
+                if abs(clamped - measuredFormHeight) >= 1 {
+                    measuredFormHeight = clamped
+                }
+            }
+            .frame(height: measuredFormHeight)
+
+            Spacer(minLength: 8)
+
+            Divider()
+
+            HStack {
+                Button(L10n.string("pane.dialog.cancelButton")) {
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button(L10n.string("setup.common.continueButton")) {
+                    onContinue()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!permissionsReady)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: windowWidth)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            ceil(proxy.size.height)
+        } action: { _, totalHeight in
+            guard totalHeight >= 300 else { return }
+            onMeasuredContentSize(NSSize(width: windowWidth, height: totalHeight))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+        .onAppear {
+            isViewVisible = true
+            didAutoAdvance = false
+            startedIncomplete = !permissionsReady
+            Task {
+                await agent.refreshReadinessState()
+                if !permissionsReady {
+                    startedIncomplete = true
+                }
+                checkAutoAdvanceIfAppropriate()
+            }
+        }
+        .onDisappear {
+            isViewVisible = false
+        }
+        .task(id: shouldPollReadiness) {
+            guard shouldPollReadiness else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { break }
+                await agent.refreshReadinessState()
+                checkAutoAdvanceIfAppropriate()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard isViewVisible else { return }
+            Task {
+                await agent.refreshReadinessState()
+                checkAutoAdvanceIfAppropriate()
+            }
+        }
+    }
+
+    private func checkAutoAdvanceIfAppropriate() {
+        guard isViewVisible, startedIncomplete, !didAutoAdvance, permissionsReady, !requiresLoginItemApproval else {
+            return
+        }
+        didAutoAdvance = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard isViewVisible, permissionsReady else { return }
+            onContinue()
+        }
+    }
+
+    // MARK: - Grouped Permission Rows
+
+    private var cameraRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "camera")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.string("setup.permissions.camera.title"))
+                    .font(.system(size: 13, weight: .medium))
+                Text(L10n.string("setup.permissions.camera.subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 14)
+
+            if cameraReady {
+                allowedStatusLabel
+            } else if agent.permissions.cameraState == .notDetermined {
+                Button(L10n.string("setup.permissions.camera.allowButton")) {
+                    Task {
+                        _ = await agent.permissions.requestCameraAccess()
+                        await agent.refreshReadinessState()
+                        checkAutoAdvanceIfAppropriate()
+                    }
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button(L10n.string("setup.accessibility.openSettingsButton")) {
+                    agent.permissions.openCameraPrivacySettings()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var accessibilityRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "accessibility")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.string("setup.permissions.accessibility.title"))
+                    .font(.system(size: 13, weight: .medium))
+                Text(L10n.string("setup.permissions.accessibility.subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 14)
+
+            if accessibilityReady {
+                allowedStatusLabel
+            } else {
+                Button(L10n.string("setup.accessibility.openSettingsButton")) {
+                    if !didPromptAccessibilityOnce {
+                        didPromptAccessibilityOnce = true
+                        agent.permissions.requestAccessibilityPrompt()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(120))
+                            agent.permissions.openAccessibilityPrivacySettings()
+                        }
+                    } else {
+                        agent.permissions.openAccessibilityPrivacySettings()
+                    }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showFinderHelper = true
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var loginItemApprovalRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "power")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.string("setup.permissions.loginItem.title"))
+                    .font(.system(size: 13, weight: .medium))
+                Text(L10n.string("setup.permissions.loginItem.subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 14)
+
+            Button(L10n.string("setup.accessibility.openSettingsButton")) {
+                agent.permissions.openLoginItemsSettings()
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var allowedStatusLabel: some View {
+        Label(L10n.string("setup.permissions.statusAllowed"), systemImage: "checkmark.circle.fill")
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.green)
+            .labelStyle(.titleAndIcon)
+    }
+}
+
+// MARK: - Step 2 / Standalone: Native macOS Password Sheet
+
+private struct NativePasscodePromptView: View {
+    @Bindable var agent: LockScreenUnlockAgent
+    let standalone: Bool
+    let windowWidth: CGFloat
+    let onMeasuredContentSize: (NSSize) -> Void
+    let onShakeWindow: () -> Void
+    let onCancel: () -> Void
+    let onSuccess: () -> Void
+
+    @State private var passcodeDraft: String = ""
+    @State private var isVerifying: Bool = false
+    @State private var errorMessage: String? = nil
+    @State private var measuredFormHeight: CGFloat = 126
+    @FocusState private var isPasswordFocused: Bool
+
+    private var displayUserName: String {
+        let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        return full.isEmpty ? NSUserName() : full
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                NativeAppIconView(size: 60)
+
+                Text(L10n.string("setup.password.title"))
+                    .font(.system(size: 19, weight: .bold))
+                    .multilineTextAlignment(.center)
+
+                Text(L10n.string("setup.password.subtitle"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 404)
+            }
+            .padding(.top, 36)
+            .padding(.horizontal, 28)
+            .padding(.bottom, 6)
+
+            Form {
+                Section {
+                    LabeledContent(L10n.string("setup.password.sheetUsernameLabel")) {
+                        Text(displayUserName)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    SecureField(
+                        L10n.string("setup.password.sheetPasswordLabel"),
+                        text: $passcodeDraft,
+                        prompt: Text(L10n.string("setup.password.prompt"))
+                    )
+                    .focused($isPasswordFocused)
+                    .disabled(isVerifying)
+                    .onSubmit { submitPassword() }
+                } footer: {
+                    if let errorMessage {
+                        Label(errorMessage, systemImage: "exclamationmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.red)
+                            .padding(.top, 2)
+                            .transition(.opacity)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentSize.height
+            } action: { _, newHeight in
+                let clamped = max(108, ceil(newHeight))
+                if abs(clamped - measuredFormHeight) >= 1 {
+                    measuredFormHeight = clamped
+                }
+            }
+            .frame(height: measuredFormHeight)
+
+            Spacer(minLength: 6)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer()
+
+                if isVerifying {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.trailing, 4)
+                }
+
+                Button(L10n.string("pane.dialog.cancelButton")) {
+                    passcodeDraft = ""
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+                .disabled(isVerifying)
+
+                Button(standalone ? L10n.string("setup.common.saveButton") : L10n.string("setup.common.continueButton")) {
+                    submitPassword()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(passcodeDraft.isEmpty || isVerifying)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: windowWidth)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            ceil(proxy.size.height)
+        } action: { _, totalHeight in
+            guard totalHeight >= 280 else { return }
+            onMeasuredContentSize(NSSize(width: windowWidth, height: totalHeight))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+        .onAppear {
+            passcodeDraft = ""
+            errorMessage = nil
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                isPasswordFocused = true
+            }
+        }
+        .onDisappear {
+            passcodeDraft = ""
+        }
+    }
+
+    private func submitPassword() {
+        let draft = passcodeDraft
+        guard !draft.isEmpty, !isVerifying else { return }
+
+        isVerifying = true
+        errorMessage = nil
+
+        Task { @MainActor in
+            let verification = await Task.detached(priority: .userInitiated) {
+                LocalLoginPasswordVerifier.verifyCurrentUserPassword(draft)
+            }.value
+
+            switch verification {
+            case .incorrectPassword:
+                passcodeDraft = ""
+                isVerifying = false
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    errorMessage = L10n.string("setup.password.incorrectError")
+                }
+                onShakeWindow()
+                isPasswordFocused = true
+
+            case .verified, .verificationUnavailable:
+                do {
+                    try await agent.saveEscrowedPasscode(draft)
+                    passcodeDraft = ""
+                    isVerifying = false
+                    onSuccess()
+                } catch {
+                    passcodeDraft = ""
+                    isVerifying = false
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        errorMessage = L10n.string("setup.escrow.writeFailed")
+                    }
+                    onShakeWindow()
+                    isPasswordFocused = true
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Native App Icon View (Uses Compiled `RecognizeMe.icon`)
+
+private struct NativeAppIconView: View {
+    let size: CGFloat
+
+    var body: some View {
+        Image(nsImage: NSApp.applicationIconImage)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}

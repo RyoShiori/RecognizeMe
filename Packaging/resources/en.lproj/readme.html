@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #1d1d1f;
+    margin: 0;
+    padding: 4px 8px;
+  }
+  h2 {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 14px 0 6px 0;
+  }
+  h2:first-child { margin-top: 2px; }
+  p { margin: 0 0 8px 0; }
+  ul { margin: 0 0 8px 0; padding-left: 18px; }
+  li { margin: 4px 0; }
+  .muted { color: rgba(29, 29, 31, 0.68); font-size: 12px; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    .muted { color: rgba(245, 245, 247, 0.68); }
+  }
+</style>
+</head>
+<body>
+  <h2>Privacy &amp; On-Device Encryption</h2>
+  <ul>
+    <li><strong>100% Offline</strong>: Face detection, feature extraction, and anti-spoofing run strictly on Apple Silicon with zero network traffic or telemetry.</li>
+    <li><strong>AES-256-GCM Encrypted Template Store</strong>: Face templates are stored encrypted on disk alongside an immutable original baseline that can be restored in one click.</li>
+    <li><strong>Keychain-Backed Secrets</strong>: Encryption keys and your escrowed login password are stored in the macOS Keychain rather than plaintext files. Diagnostic logs and settings do not record images, embeddings, or passwords.</li>
+  </ul>
+
+  <h2>Required macOS Permissions</h2>
+  <ul>
+    <li><strong>Camera</strong>: Captures multi-angle enrollment samples and performs live lock-screen recognition. The camera turns off immediately upon unlock, display sleep, or lockout.</li>
+    <li><strong>Accessibility</strong>: Verifies that the lock-screen secure password field is focused and empty before submitting the escrowed password after dual-verdict verification.</li>
+    <li><strong>Login Item</strong>: Keeps the lightweight resident agent ready automatically after login without needing manual launch.</li>
+  </ul>
+
+  <h2>Management &amp; Clean Uninstallation</h2>
+  <p>Manage switches, failure lockout limits, gradual template evolution, and anti-drift floors anytime in <strong>System Settings &gt; RecognizeMe</strong>.</p>
+  <p class="muted">To uninstall cleanly, click <strong>Uninstall…</strong> at the bottom of System Settings &gt; RecognizeMe to remove the agent, Login Item, app, preference pane, encrypted templates, Keychain items, and package receipts in one flow.</p>
+</body>
+</html>

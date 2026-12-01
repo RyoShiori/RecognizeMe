@@ -1,0 +1,368 @@
+name: Build and Upload Release PKG
+
+# Automatically builds, Developer-ID signs, Apple-notarizes, verifies, and uploads
+# the unified macOS installer (`RecognizeMe-<version>.pkg` + `.sha256`) whenever
+# a GitHub Release is published (or manually dispatched for an existing Release tag).
+#
+# Required Repository Secrets (strict — job fails fast if any are missing):
+#   1. Code Signing Certificates (base64-encoded .p12 exported from Keychain Access):
+#      - DEVELOPER_ID_APP_P12_BASE64
+#      - DEVELOPER_ID_APP_P12_PASSWORD
+#      - DEVELOPER_ID_INSTALLER_P12_BASE64
+#      - DEVELOPER_ID_INSTALLER_P12_PASSWORD
+#   2. Apple Notarization Credentials (provide EITHER Method A or Method B):
+#      Method A (Recommended — App Store Connect API Key):
+#      - NOTARY_API_KEY_P8_BASE64       (base64 of AuthKey_XXXXXXXXXX.p8)
+#      - NOTARY_API_KEY_ID              (e.g. ABC1234567)
+#      - NOTARY_API_ISSUER_ID           (UUID; required for Team API keys, omit for Individual keys)
+#      Method B (Apple ID + App-Specific Password):
+#      - NOTARY_APPLE_ID
+#      - NOTARY_APPLE_PASSWORD
+#      - NOTARY_TEAM_ID
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag to build and upload PKG for (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-pkg-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload-pkg:
+    name: Build, Sign, Notarize & Upload PKG
+    # `RecognizeMe.xcodeproj/project.xcproj` uses Xcode 27 JSON project format and macOS 26/27 SDK APIs.
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Resolve release tag and validate version
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not determine release tag."
+            exit 1
+          fi
+
+          VERSION_RAW="${TAG#[vV]}"
+          if [[ ! "$VERSION_RAW" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)([-+.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' must follow version format like v1.0, v1.0.0, or v1.2.3-beta.1."
+            exit 1
+          fi
+
+          MARKETING_VERSION="${BASH_REMATCH[1]}"
+
+          # Confirm the target GitHub Release exists before spending time compiling.
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            echo "::error::GitHub Release for tag '$TAG' does not exist."
+            exit 1
+          fi
+
+          SAFE_VERSION_LABEL="$(printf '%s' "$VERSION_RAW" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG_NAME="RecognizeMe-${SAFE_VERSION_LABEL}.pkg"
+          BUILD_NUMBER="$(date -u +%Y%m%d%H%M)"
+
+          {
+            echo "tag=$TAG"
+            echo "marketing_version=$MARKETING_VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "pkg_name=$PKG_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release:"
+          echo "  Tag               : $TAG"
+          echo "  MARKETING_VERSION : $MARKETING_VERSION"
+          echo "  CFBundleVersion   : $BUILD_NUMBER"
+          echo "  PKG asset name    : $PKG_NAME"
+
+      - name: Validate required signing and notarization secrets
+        env:
+          DEVELOPER_ID_APP_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
+          DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_P12_PASSWORD }}
+          DEVELOPER_ID_INSTALLER_P12_BASE64: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_BASE64 }}
+          DEVELOPER_ID_INSTALLER_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APPLE_PASSWORD: ${{ secrets.NOTARY_APPLE_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          MISSING=()
+          [ -n "$DEVELOPER_ID_APP_P12_BASE64" ] || MISSING+=("DEVELOPER_ID_APP_P12_BASE64")
+          [ -n "$DEVELOPER_ID_APP_P12_PASSWORD" ] || MISSING+=("DEVELOPER_ID_APP_P12_PASSWORD")
+          [ -n "$DEVELOPER_ID_INSTALLER_P12_BASE64" ] || MISSING+=("DEVELOPER_ID_INSTALLER_P12_BASE64")
+          [ -n "$DEVELOPER_ID_INSTALLER_P12_PASSWORD" ] || MISSING+=("DEVELOPER_ID_INSTALLER_P12_PASSWORD")
+
+          HAS_API_KEY=0
+          if [ -n "$NOTARY_API_KEY_P8_BASE64" ] && [ -n "$NOTARY_API_KEY_ID" ]; then
+            HAS_API_KEY=1
+          fi
+
+          HAS_APPLE_ID=0
+          if [ -n "$NOTARY_APPLE_ID" ] && [ -n "$NOTARY_APPLE_PASSWORD" ] && [ -n "$NOTARY_TEAM_ID" ]; then
+            HAS_APPLE_ID=1
+          fi
+
+          if [ "$HAS_API_KEY" -eq 0 ] && [ "$HAS_APPLE_ID" -eq 0 ]; then
+            MISSING+=("Notarization secrets: set (NOTARY_API_KEY_P8_BASE64 + NOTARY_API_KEY_ID [+ NOTARY_API_ISSUER_ID for Team keys]) OR (NOTARY_APPLE_ID + NOTARY_APPLE_PASSWORD + NOTARY_TEAM_ID)")
+          fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Strict release signing & notarization enabled, but required GitHub Secrets are missing:"
+            for item in "${MISSING[@]}"; do
+              echo "  - $item" >&2
+            done
+            exit 1
+          fi
+
+          if [ "$HAS_API_KEY" -eq 1 ]; then
+            echo "Notarization auth method: App Store Connect API Key"
+          else
+            echo "Notarization auth method: Apple ID + App-Specific Password"
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          lfs: true
+
+      - name: Verify Xcode 27 toolchain
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode / { split($2, v, "."); print v[1] }')"
+          if [ "${XCODE_MAJOR:-0}" -lt 27 ]; then
+            echo "::error::Xcode 27+ is required to build RecognizeMe.xcodeproj/project.xcproj (found Xcode ${XCODE_MAJOR:-unknown})."
+            exit 1
+          fi
+
+      - name: Import Developer ID certificates and configure Notary profile
+        id: signing
+        env:
+          DEVELOPER_ID_APP_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
+          DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_P12_PASSWORD }}
+          DEVELOPER_ID_INSTALLER_P12_BASE64: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_BASE64 }}
+          DEVELOPER_ID_INSTALLER_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APPLE_PASSWORD: ${{ secrets.NOTARY_APPLE_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          SIGNING_TMP="$RUNNER_TEMP/signing-tmp"
+          KEYCHAIN_PATH="$RUNNER_TEMP/recognizeme-signing.keychain-db"
+          NOTARY_PROFILE="recognizeme-ci-notary"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          rm -rf "$SIGNING_TMP"
+          mkdir -p "$SIGNING_TMP"
+          chmod 700 "$SIGNING_TMP"
+
+          # Create and unlock an isolated ephemeral keychain for this job.
+          security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          # Install Apple Developer ID G2 intermediate CA so modern Developer ID chains validate cleanly.
+          G2_CA_CER="$SIGNING_TMP/DeveloperIDG2CA.cer"
+          curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$G2_CA_CER"
+          openssl x509 -inform DER -in "$G2_CA_CER" -noout -subject | grep -q "Developer ID Certification Authority"
+          security import "$G2_CA_CER" -k "$KEYCHAIN_PATH" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild -T /usr/bin/security
+
+          # Decode and import Developer ID Application & Installer .p12 certificates.
+          APP_P12="$SIGNING_TMP/dev-id-app.p12"
+          INSTALLER_P12="$SIGNING_TMP/dev-id-installer.p12"
+          printf '%s' "$DEVELOPER_ID_APP_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$APP_P12"
+          printf '%s' "$DEVELOPER_ID_INSTALLER_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$INSTALLER_P12"
+          chmod 600 "$APP_P12" "$INSTALLER_P12"
+
+          security import "$APP_P12" -k "$KEYCHAIN_PATH" -f pkcs12 -P "$DEVELOPER_ID_APP_P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild -T /usr/bin/security
+
+          # Avoid duplicate-item import errors if a combined .p12 was provided in both secrets.
+          if ! cmp -s "$APP_P12" "$INSTALLER_P12"; then
+            security import "$INSTALLER_P12" -k "$KEYCHAIN_PATH" -f pkcs12 -P "$DEVELOPER_ID_INSTALLER_P12_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild -T /usr/bin/security
+          fi
+          rm -f "$APP_P12" "$INSTALLER_P12" "$G2_CA_CER"
+
+          # Allow headless codesign & productbuild access without GUI Keychain prompts.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          # Verify both required Developer ID identities are present and trusted.
+          DEVELOPER_ID_APP="$(
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+              | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+              | head -n 1
+          )"
+          DEVELOPER_ID_INSTALLER="$(
+            security find-identity -v -p basic "$KEYCHAIN_PATH" \
+              | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' \
+              | head -n 1
+          )"
+
+          if [ -z "$DEVELOPER_ID_APP" ]; then
+            echo "::error::No valid 'Developer ID Application' identity found in imported keychain."
+            security find-identity -p codesigning "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+          if [ -z "$DEVELOPER_ID_INSTALLER" ]; then
+            echo "::error::No valid 'Developer ID Installer' identity found in imported keychain."
+            security find-identity -p basic "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+
+          echo "Verified signing identities:"
+          echo "  App       : $DEVELOPER_ID_APP"
+          echo "  Installer : $DEVELOPER_ID_INSTALLER"
+
+          # Store & immediately validate Apple Notary credentials in the ephemeral keychain.
+          if [ -n "$NOTARY_API_KEY_P8_BASE64" ] && [ -n "$NOTARY_API_KEY_ID" ]; then
+            NOTARY_P8="$SIGNING_TMP/AuthKey_${NOTARY_API_KEY_ID}.p8"
+            printf '%s' "$NOTARY_API_KEY_P8_BASE64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_P8"
+            chmod 600 "$NOTARY_P8"
+
+            STORE_ARGS=(
+              --key "$NOTARY_P8"
+              --key-id "$NOTARY_API_KEY_ID"
+              --keychain "$KEYCHAIN_PATH"
+              --validate
+            )
+            if [ -n "$NOTARY_API_ISSUER_ID" ]; then
+              STORE_ARGS+=(--issuer "$NOTARY_API_ISSUER_ID")
+            fi
+            xcrun notarytool store-credentials "$NOTARY_PROFILE" "${STORE_ARGS[@]}"
+            rm -f "$NOTARY_P8"
+          else
+            xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+              --apple-id "$NOTARY_APPLE_ID" \
+              --password "$NOTARY_APPLE_PASSWORD" \
+              --team-id "$NOTARY_TEAM_ID" \
+              --keychain "$KEYCHAIN_PATH" \
+              --validate
+          fi
+
+          {
+            echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "NOTARY_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "NOTARY_PROFILE=$NOTARY_PROFILE"
+            echo "DEVELOPER_ID_APP=$DEVELOPER_ID_APP"
+            echo "DEVELOPER_ID_INSTALLER=$DEVELOPER_ID_INSTALLER"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "app_identity=$DEVELOPER_ID_APP"
+            echo "installer_identity=$DEVELOPER_ID_INSTALLER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, notarize & verify PKG
+        env:
+          RECOGNIZEME_PKG_OUT_DIR: ${{ runner.temp }}/release-artifacts
+          MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
+          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          bash Packaging/build_pkg.sh \
+            --version "$MARKETING_VERSION" \
+            --build "$BUILD_NUMBER" \
+            --pkg-name "$PKG_NAME" \
+            --no-xcode-signing
+
+      - name: Generate SHA-256 checksum
+        id: checksum
+        env:
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
+          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          cd "$OUT_DIR"
+          shasum -a 256 "$PKG_NAME" > "${PKG_NAME}.sha256"
+          SHA256="$(awk '{print $1}' "${PKG_NAME}.sha256")"
+          PKG_SIZE="$(du -h "$PKG_NAME" | awk '{print $1}')"
+          {
+            echo "sha256=$SHA256"
+            echo "pkg_size=$PKG_SIZE"
+          } >> "$GITHUB_OUTPUT"
+          cat "${PKG_NAME}.sha256"
+
+      - name: Upload PKG and checksum to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
+          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "$OUT_DIR/$PKG_NAME" \
+            "$OUT_DIR/${PKG_NAME}.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: Write workflow summary
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
+          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+          PKG_SIZE: ${{ steps.checksum.outputs.pkg_size }}
+          SHA256: ${{ steps.checksum.outputs.sha256 }}
+          APP_IDENTITY: ${{ steps.signing.outputs.app_identity }}
+          INSTALLER_IDENTITY: ${{ steps.signing.outputs.installer_identity }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## RecognizeMe Release PKG Uploaded
+
+          | Item | Value |
+          | :--- | :--- |
+          | **Release Tag** | \`$TAG\` |
+          | **Version** | \`$MARKETING_VERSION\` (build \`$BUILD_NUMBER\`) |
+          | **PKG Asset** | \`$PKG_NAME\` ($PKG_SIZE) |
+          | **SHA-256** | \`$SHA256\` |
+          | **App Signing** | \`$APP_IDENTITY\` |
+          | **Installer Signing** | \`$INSTALLER_IDENTITY\` |
+          | **Notarization** | Accepted, stapled & Gatekeeper (\`spctl\`) verified |
+          EOF
+
+      - name: Cleanup ephemeral keychain and build artifacts
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/recognizeme-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/release-artifacts" /tmp/recognizeme-pkg-build

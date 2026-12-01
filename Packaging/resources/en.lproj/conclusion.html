@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 13px;
+    line-height: 1.55;
+    color: #1d1d1f;
+    margin: 0;
+    padding: 4px 6px;
+  }
+  h1 {
+    font-size: 17px;
+    font-weight: 600;
+    margin: 0 0 10px 0;
+  }
+  p { margin: 0 0 10px 0; }
+  .card {
+    background: rgba(128, 128, 128, 0.08);
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin: 12px 0;
+  }
+  .card-title {
+    font-weight: 600;
+    margin-bottom: 6px;
+    font-size: 12.5px;
+  }
+  ol {
+    margin: 0;
+    padding-left: 18px;
+  }
+  li { margin: 4px 0; }
+  .note {
+    font-size: 12px;
+    color: rgba(29, 29, 31, 0.68);
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    .note { color: rgba(245, 245, 247, 0.68); }
+  }
+</style>
+</head>
+<body>
+  <h1>RecognizeMe Is Ready</h1>
+  <p>Both RecognizeMe.app and its System Settings pane have been installed.</p>
+
+  <div class="card">
+    <div class="card-title">What happens next:</div>
+    <ol>
+      <li><strong>Fresh install</strong>: The RecognizeMe setup window will open automatically to guide you through Login Item, Camera, Accessibility, Keychain password escrow, and face enrollment.</li>
+      <li><strong>Upgrade</strong>: The background unlock agent has restarted automatically with your existing settings and templates intact.</li>
+    </ol>
+  </div>
+
+  <p class="note">Click the RecognizeMe menu bar icon or open <strong>System Settings &gt; RecognizeMe</strong> anytime to adjust settings or uninstall.</p>
+</body>
+</html>

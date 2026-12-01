@@ -1,0 +1,88 @@
+[
+  {
+    "shortDescription" : "AdaFace IR-50 FacePrint encoder: grayscale [1,1,112,112] -> 512-d L2-normalized faceprint + confidence.",
+    "metadataOutputVersion" : "3.0",
+    "outputSchema" : [
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 512)",
+        "shortDescription" : "",
+        "shape" : "[1, 512]",
+        "name" : "faceprint",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 1)",
+        "shortDescription" : "",
+        "shape" : "[1, 1]",
+        "name" : "confidence",
+        "type" : "MultiArray"
+      }
+    ],
+    "version" : "1.0.0",
+    "modelParameters" : [
+
+    ],
+    "author" : "RecognizeMe (converted from minchul\/cvlface_adaface_ir50_webface4m, MIT code + WebFace4M research weights)",
+    "specificationVersion" : 9,
+    "storagePrecision" : "Mixed (Float16, Float32)",
+    "mlProgramOperationTypeHistogram" : {
+      "Ios18.linear" : 1,
+      "Ios18.batchNorm" : 25,
+      "Ios18.conv" : 52,
+      "Ios18.sub" : 1,
+      "Ios18.clip" : 2,
+      "Ios18.maxPool" : 21,
+      "Ios18.add" : 25,
+      "Ios18.realDiv" : 1,
+      "Ios18.prelu" : 25,
+      "Tile" : 1,
+      "Ios18.cast" : 3,
+      "Ios16.reduceSum" : 1,
+      "Ios18.reshape" : 1,
+      "Ios18.sqrt" : 1,
+      "Ios18.mul" : 5
+    },
+    "computePrecision" : "Mixed (Float16, Float32, Int32)",
+    "stateSchema" : [
+
+    ],
+    "isUpdatable" : "0",
+    "availability" : {
+      "macOS" : "15.0",
+      "tvOS" : "18.0",
+      "visionOS" : "2.0",
+      "watchOS" : "11.0",
+      "iOS" : "18.0",
+      "macCatalyst" : "18.0"
+    },
+    "modelType" : {
+      "name" : "MLModelType_mlProgram"
+    },
+    "inputSchema" : [
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 1 × 112 × 112)",
+        "shortDescription" : "",
+        "shape" : "[1, 1, 112, 112]",
+        "name" : "facecrop",
+        "type" : "MultiArray"
+      }
+    ],
+    "userDefinedMetadata" : {
+      "com.github.apple.coremltools.conversion_date" : "2026-11-29",
+      "com.github.apple.coremltools.source" : "torch==2.15.0",
+      "com.github.apple.coremltools.version" : "9.0",
+      "com.github.apple.coremltools.source_dialect" : "TorchScript"
+    },
+    "generatedClassName" : "FacePrintArcFace",
+    "method" : "predict"
+  }
+]

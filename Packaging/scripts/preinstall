@@ -1,0 +1,98 @@
+#!/bin/bash
+# RecognizeMe PKG preinstall script
+#   1. Gracefully stops any running RecognizeMe agent via SIGTERM (zero osascript / TCC Automation prompts).
+#   2. If macOS System Settings is open, records a marker and closes it + LegacySettingsExtension so
+#      replacing `/Library/PreferencePanes/RecognizeMe.prefPane` never collides with cached UI.
+#   3. Removes any duplicate user-scoped `~/Library/PreferencePanes/RecognizeMe.prefPane` so System
+#      Settings never shows two RecognizeMe entries or loads a stale copy.
+set -u
+
+log() {
+    echo "[RecognizeMe preinstall] $*"
+}
+
+REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
+/bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+fi
+
+# 1. Gracefully stop any running RecognizeMe agent via SIGTERM (avoids TCC Automation popups).
+#    Note: On macOS BSD pkill, the signal flag (`-TERM` / `-KILL`) MUST precede `-u <uid>`.
+if /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+    log "Stopping running RecognizeMe agent..."
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pkill -TERM -u "$CONSOLE_UID" -x "RecognizeMe" >/dev/null 2>&1 || true
+    else
+        /usr/bin/pkill -TERM -x "RecognizeMe" >/dev/null 2>&1 || true
+    fi
+
+    for _ in 1 2 3 4 5 6 7 8; do
+        if ! /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+
+    if /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+        log "RecognizeMe did not exit cleanly; sending SIGKILL."
+        if [ -n "$CONSOLE_UID" ]; then
+            /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "RecognizeMe" >/dev/null 2>&1 || true
+        else
+            /usr/bin/pkill -KILL -x "RecognizeMe" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+# 2. If System Settings is open in the console session, close it cleanly (with SIGKILL fallback)
+#    and remember to reopen in postinstall so replacing the `.prefPane` bundle never leaves stale
+#    code or a stuck `PrefPaneModel` state in `System Settings` or `legacyLoader-*`.
+if [ -n "$CONSOLE_UID" ] && /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+    log "Closing open System Settings before upgrading prefPane..."
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" 2>/dev/null || true
+    /usr/bin/install -m 600 /dev/null "$REOPEN_SETTINGS_FLAG" 2>/dev/null || true
+    /usr/bin/pkill -TERM -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8; do
+        if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+    if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+        log "System Settings did not exit on SIGTERM; sending SIGKILL."
+        /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+            if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+                break
+            fi
+            /bin/sleep 0.15
+        done
+    fi
+fi
+
+# Flush cached legacy prefPane loader XPC processes before replacing the bundle.
+for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+    if /usr/bin/pgrep -x "$LOADER" >/dev/null 2>&1; then
+        log "Stopping $LOADER before upgrading prefPane..."
+        /usr/bin/pkill -TERM -x "$LOADER" >/dev/null 2>&1 || true
+        /bin/sleep 0.15
+        /usr/bin/pkill -KILL -x "$LOADER" >/dev/null 2>&1 || true
+    fi
+done
+
+# 3. Clean any duplicate user-scoped prefPane copy so `/Library/PreferencePanes/RecognizeMe.prefPane` is canonical.
+if [ -n "$CONSOLE_HOME" ]; then
+    USER_PREFPANE="$CONSOLE_HOME/Library/PreferencePanes/RecognizeMe.prefPane"
+    if [ -e "$USER_PREFPANE" ]; then
+        log "Removing duplicate user-scoped prefPane at $USER_PREFPANE"
+        /bin/rm -rf "$USER_PREFPANE" >/dev/null 2>&1 || true
+    fi
+fi
+
+log "Preinstall cleanup complete."
+exit 0

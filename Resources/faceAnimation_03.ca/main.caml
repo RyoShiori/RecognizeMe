@@ -1,0 +1,1609 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<caml xmlns="http://www.apple.com/CoreAnimation/1.0">
+  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 1088 1088" contentsFormat="RGBA8" cornerCurve="circular" name="Root Layer" position="544 544">
+    <backgroundColor opacity="0" value="0 0 0"/>
+    <sublayers>
+      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 1088 1088" contentsFormat="RGBA8" cornerCurve="continuous" hidden="0" name="Face" position="544 544">
+	<backgroundColor opacity="0" value="0 0 0"/>
+	<sublayers>
+	  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 148 147" contentsFormat="RGBA8" cornerCurve="circular" hidden="0" name="face" position="544 775" transform="scale(2, 2, 1)">
+	    <sublayers>
+	      <CATransformLayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 148 147" contentsFormat="RGBA8" cornerCurve="circular" name="Transform Layer 1" position="74 73.5" sublayerTransform="perspective(1330.74)">
+		<sublayers>
+		  <CAShapeLayer id="#1" fillColor="1 1 1" path="73.4990769 0 m 114.083637 0 147.010905 32.927268 147.010905 73.4990771 c 147.010905 114.071114 114.083637 146.998154 73.4990769 146.998154 c 32.92704 146.998154 0 114.071114 0 73.4990771 c 0 32.927268 32.92704 0 73.4990769 0 c h 73.4985309 9.425895 m 38.0730486 9.425895 9.43229296 38.070016 9.43229296 73.4990781 c 9.43229296 108.9283871 38.0730486 137.57223642 73.4985309 137.57223642 c 108.923766 137.57223642 137.578634 108.9283871 137.578634 73.4990781 c 137.578634 38.070016 108.923766 9.425895 73.4985309 9.425895 c h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 147.010905 146.998154" contentsFormat="RGBA8" cornerCurve="circular" name="Face Outline" position="73.5054525 73.500923" transform="" zPosition="-100">
+		    <strokeColor opacity="0" value="0 0 0"/>
+		  </CAShapeLayer>
+		  <CALayer id="#2" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 148 147" contentsFormat="RGBA8" cornerCurve="continuous" name="Eyes &amp; mouth" position="73.050735372486 73.5" transform="" zPosition="-50">
+		    <backgroundColor opacity="0" value="0 0 0"/>
+		    <sublayers>
+		      <CAShapeLayer fillColor="1 1 1" path="10.867347 0 m 17.387755 0 21.870536 4.482781 21.870536 11.003189 c 21.870536 17.523597 21.870536 23.228954 21.870536 29.61352 c 21.870536 35.998087 17.387755 40.616709 10.867347 40.616709 c 4.346939 40.616709 0 35.998087 0 29.61352 c 0 23.228954 0 17.523597 0 11.003189 c 0 4.482781 4.346939 0 10.867347 0 c h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 21.870529174805 40.9717" contentsFormat="RGBA8" cornerCurve="continuous" cornerRadius="10.9" masksToBounds="1" name="eye left" position="48.2 89.006608199987" transform="scale(0.5, 0.5, 1)">
+			<strokeColor opacity="0" value="0 0 0"/>
+			<backgroundColor opacity="0" value="0 0 0"/>
+			<style>
+			  <uuid type="string" value="19e2ce87cda-728d3ab77b193"/>
+			</style>
+			<animations>
+			  <p key="animation-2" type="CAKeyframeAnimation" keyPath="transform.scale.x" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="1 0.033783 0.66565 0.98222"/>
+			      <CAMediaTimingFunction value="0.35787 -0.019399 0.22762 1.0095"/>
+			      <CAMediaTimingFunction value="0.24845 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="linear"/>
+			      <CAMediaTimingFunction value="linear"/>
+			      <CAMediaTimingFunction value="linear"/>
+			    </timingFunctions>
+			    <values>
+			      <real value="0.5"/>
+			      <real value="0.85"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			    </values>
+			  </p>
+			  <p key="animation-1" type="CAKeyframeAnimation" keyPath="transform.scale.xy" beginTime="1e-100" duration="1" removedOnCompletion="0"/>
+			  <p key="animation-3" type="CAKeyframeAnimation" keyPath="transform.translation.y" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="0.73083 0.044463 0.56806 1.0188"/>
+			      <CAMediaTimingFunction value="0.32341 0.014061 0.54275 0.79185"/>
+			      <CAMediaTimingFunction value="0.26134 0.81309 0.48733 0.93182"/>
+			      <CAMediaTimingFunction value="0.24992 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="linear"/>
+			    </timingFunctions>
+			    <values>
+			      <integer value="0"/>
+			      <integer value="-5"/>
+			      <real value="-0.5"/>
+			      <integer value="0"/>
+			      <integer value="0"/>
+			      <integer value="0"/>
+			    </values>
+			  </p>
+			  <animation type="CAKeyframeAnimation" keyPath="bounds.size.height" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="0.79581 0.014783 0.51608 0.99426"/>
+			      <CAMediaTimingFunction value="0.4375 -0.0051863 0.19238 0.82683"/>
+			      <CAMediaTimingFunction value="0.2995 0.72449 0.5255 1.0346"/>
+			      <CAMediaTimingFunction value="1 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="0.25 0.25 0.75 0.75"/>
+			    </timingFunctions>
+			    <values>
+			      <real value="40.9717"/>
+			      <integer value="20"/>
+			      <real value="39.2642"/>
+			      <real value="40.9717"/>
+			      <real value="40.9717"/>
+			      <real value="40.9717"/>
+			    </values>
+			  </animation>
+			</animations>
+		      </CAShapeLayer>
+		      <CAShapeLayer fillColor="1 1 1" path="10.867347 0 m 17.387755 0 21.870536 4.482781 21.870536 11.003189 c 21.870536 17.523597 21.870536 23.228954 21.870536 29.61352 c 21.870536 35.998087 17.387755 40.616709 10.867347 40.616709 c 4.346939 40.616709 0 35.998087 0 29.61352 c 0 23.228954 0 17.523597 0 11.003189 c 0 4.482781 4.346939 0 10.867347 0 c h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 21.870529174805 40.9717" contentsFormat="RGBA8" cornerCurve="continuous" cornerRadius="10.9" masksToBounds="1" name="eye right" position="100.4 89.006608199987" transform="scale(0.5, 0.5, 1)">
+			<strokeColor opacity="0" value="0 0 0"/>
+			<backgroundColor opacity="0" value="0 0 0"/>
+			<style>
+			  <uuid type="string" value="19e2ce87cda-f2febabc63001"/>
+			</style>
+			<animations>
+			  <p key="animation-2" type="CAKeyframeAnimation" keyPath="transform.translation.y" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="0.73083 0.044463 0.56806 1.0188"/>
+			      <CAMediaTimingFunction value="0.32341 0.014061 0.54275 0.79185"/>
+			      <CAMediaTimingFunction value="0.26134 0.81309 0.48733 0.93182"/>
+			      <CAMediaTimingFunction value="0.24992 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="linear"/>
+			    </timingFunctions>
+			    <values>
+			      <integer value="0"/>
+			      <integer value="-5"/>
+			      <real value="-0.5"/>
+			      <integer value="0"/>
+			      <integer value="0"/>
+			      <integer value="0"/>
+			    </values>
+			  </p>
+			  <p key="animation-1" type="CAKeyframeAnimation" keyPath="transform.scale.xy" beginTime="1e-100" duration="1" removedOnCompletion="0"/>
+			  <p key="animation-3" type="CAKeyframeAnimation" keyPath="transform.scale.x" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="1 0.033783 0.66565 0.98222"/>
+			      <CAMediaTimingFunction value="0.35787 -0.019399 0.22762 1.0095"/>
+			      <CAMediaTimingFunction value="0.24845 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="linear"/>
+			      <CAMediaTimingFunction value="linear"/>
+			      <CAMediaTimingFunction value="linear"/>
+			    </timingFunctions>
+			    <values>
+			      <real value="0.5"/>
+			      <real value="0.85"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			      <real value="0.5"/>
+			    </values>
+			  </p>
+			  <animation type="CAKeyframeAnimation" keyPath="bounds.size.height" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			    <keyTimes>
+			      <integer value="0"/>
+			      <real value="0.05"/>
+			      <real value="0.1"/>
+			      <real value="0.15"/>
+			      <real value="0.15"/>
+			      <integer value="1"/>
+			    </keyTimes>
+			    <timingFunctions>
+			      <CAMediaTimingFunction value="0.79581 0.014783 0.51608 0.99426"/>
+			      <CAMediaTimingFunction value="0.4375 -0.0051863 0.19238 0.82683"/>
+			      <CAMediaTimingFunction value="0.2995 0.72449 0.5255 1.0346"/>
+			      <CAMediaTimingFunction value="1 1 0.75 0.75"/>
+			      <CAMediaTimingFunction value="0.25 0.25 0.75 0.75"/>
+			    </timingFunctions>
+			    <values>
+			      <real value="40.9717"/>
+			      <integer value="20"/>
+			      <real value="39.2642"/>
+			      <real value="40.9717"/>
+			      <real value="40.9717"/>
+			      <real value="40.9717"/>
+			    </values>
+			  </animation>
+			</animations>
+		      </CAShapeLayer>
+		      <CAShapeLayer fillColor="1 1 1" path="21.833722 0 m 29.3410533 0 36.9737071 3.2611491 42.4164222 8.7172019 c 43.1671554 9.4697748 43.542522 10.4732053 43.542522 11.7903081 c 43.542522 14.1106408 41.7908113 15.80403 39.4761509 15.80403 c 38.28739 15.80403 37.4115347 15.4275429 36.222974 14.1106408 c 32.8444746 10.5986341 27.3390983 8.0900579 21.833722 8.0900579 c 16.516129 8.0900579 11.0107526 10.4732053 7.3822091 14.1106408 c 6.4438928 15.1140712 5.5678373 15.80403 4.066371 15.80403 c 1.7517106 15.80403 0 14.1106408 0 11.7903081 c 0 10.6612482 0.3753665 9.7206324 1.1887609 8.7800167 c 6.2561094 3.0102914 14.2014686 0 21.833722 0 c h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 43.542522 15.80403" contentsFormat="RGBA8" cornerCurve="circular" name="Mouth" position="74.227832937417 47.52204116991" transform="scale(1.07, 1.07, 1)">
+			<strokeColor opacity="0" value="0 0 0"/>
+		      </CAShapeLayer>
+		    </sublayers>
+		    <animations>
+		      <p key="animation-2" type="CAKeyframeAnimation" keyPath="transform.rotation.z" beginTime="1e-100" duration="10" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <p key="animation-1" type="CAKeyframeAnimation" keyPath="transform.rotation.y" beginTime="1e-100" duration="10" enabled="0" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <real value="0.436332"/>
+			  <real value="0.436332"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <p key="animation-3" type="CAKeyframeAnimation" keyPath="transform.translation.y" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.0734243"/>
+			  <real value="0.317946"/>
+			  <integer value="1"/>
+			</keyTimes>
+			<timingFunctions>
+			  <CAMediaTimingFunction value="0.92153 0.0023709 0.3867 0.9926"/>
+			  <CAMediaTimingFunction value="0.2859 -0.011489 0 0.99763"/>
+			  <CAMediaTimingFunction value="0.25 1 0.75 0.75"/>
+			</timingFunctions>
+			<values>
+			  <integer value="0"/>
+			  <real value="-1.00438"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <animation type="CAKeyframeAnimation" keyPath="transform.rotation.x" beginTime="1e-100" duration="10" enabled="0" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <real value="-0.174533"/>
+			  <real value="-0.174533"/>
+			  <integer value="0"/>
+			</values>
+		      </animation>
+		    </animations>
+		  </CALayer>
+		  <CALayer id="#3" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 148 147" contentsFormat="RGBA8" cornerCurve="continuous" hidden="0" name="Nose" position="74 73.5" transform="">
+		    <backgroundColor opacity="0" value="0 0 0"/>
+		    <sublayers>
+		      <CAShapeLayer fillColor="1 1 1" path="5.0048875 0 m 5.1300097 0 5.3177931 0 5.5680375 0 c 11.824147 0 15.2649071 3.4493926 15.2649071 9.7208331 c 15.2649071 29.4757703 l 15.2649071 31.8589177 13.6383186 33.552307 11.260997 33.552307 c 8.8212144 33.552307 7.1319648 31.8589177 7.1319648 29.4757703 c 7.1319648 9.1563031 l 7.1319648 8.5917731 6.7565982 8.2156874 6.1934482 8.2156874 c 4.0665712 8.2156874 l 1.7517106 8.2156874 0 6.5222981 0 4.2645795 c 0 1.5677598 1.8768328 0 5.0048875 0 c h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 15.2649071 33.552307" contentsFormat="RGBA8" cornerCurve="circular" name="Nose Path" position="71.30987295 80.5214405" transform="scale(1.06, 1.06, 1)">
+			<strokeColor opacity="0" value="0 0 0"/>
+		      </CAShapeLayer>
+		    </sublayers>
+		    <animations>
+		      <p key="animation-2" type="CAKeyframeAnimation" keyPath="transform.rotation.z" beginTime="1e-100" duration="10" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <p key="animation-1" type="CAKeyframeAnimation" keyPath="transform.rotation.y" beginTime="1e-100" duration="10" enabled="0" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <real value="0.436332"/>
+			  <real value="0.436332"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <p key="animation-3" type="CAKeyframeAnimation" keyPath="transform.translation.y" beginTime="1e-100" duration="3" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.0734243"/>
+			  <real value="0.317946"/>
+			  <integer value="1"/>
+			</keyTimes>
+			<timingFunctions>
+			  <CAMediaTimingFunction value="0.92153 0.0023709 0.3867 0.9926"/>
+			  <CAMediaTimingFunction value="0.2859 -0.011489 0 0.99763"/>
+			  <CAMediaTimingFunction value="0.25 1 0.75 0.75"/>
+			</timingFunctions>
+			<values>
+			  <integer value="0"/>
+			  <real value="-1.00438"/>
+			  <integer value="0"/>
+			  <integer value="0"/>
+			</values>
+		      </p>
+		      <animation type="CAKeyframeAnimation" keyPath="transform.rotation.x" beginTime="1e-100" duration="10" enabled="0" removedOnCompletion="0" repeatCount="inf">
+			<keyTimes>
+			  <integer value="0"/>
+			  <real value="0.1"/>
+			  <real value="0.4"/>
+			  <real value="0.45"/>
+			</keyTimes>
+			<values>
+			  <integer value="0"/>
+			  <real value="-0.174533"/>
+			  <real value="-0.174533"/>
+			  <integer value="0"/>
+			</values>
+		      </animation>
+		    </animations>
+		  </CALayer>
+		  <CALayer allowsEdgeAntialiasing="1" allowsGroupBlending="0" allowsGroupOpacity="0" bounds="0 0 101.589949798584 100.570510864258" contentsFormat="RGBA8" cornerCurve="circular" hidden="1" name="eyes&amp;nose" position="73 69.285255432129" transform="scale(0.6, 0.6, 1)">
+		    <style>
+		      <uuid type="string" value="19e2ce87cda-7581938896ac8"/>
+		    </style>
+		    <sublayers>
+		      <CALayer allowsEdgeAntialiasing="1" allowsGroupBlending="0" allowsGroupOpacity="0" bounds="0 0 94.681762695312 100.570510864258" contentsFormat="RGBA8" cornerCurve="circular" name="nose" position="49.359699682495 50.285255432129">
+			<style>
+			  <uuid type="string" value="19e2ce87cda-6ebeb27b71e338"/>
+			</style>
+		      </CALayer>
+		    </sublayers>
+		  </CALayer>
+		</sublayers>
+	      </CATransformLayer>
+	    </sublayers>
+	  </CALayer>
+	  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 212.95476162 212.84319718" contentsFormat="RGBA8" cornerCurve="circular" hidden="0" name="Face Guides" position="544.47738081 775.42159859" transform="scale(1.8, 1.8, 1)">
+	    <sublayers>
+	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 238.05 238.05" contentsFormat="RGBA8" cornerCurve="circular" name="small circle" position="106.477479388608 106.385870680088" transform="rotate(45deg) scale(0.85, 0.85, 1)">
+		<sublayers>
+		  <CAShapeLayer id="#4" lineCap="round" lineJoin="round" lineWidth="8" path="0 0 m 0 63.52 51.5 115.02 115.02 115.02 c" strokeEnd="0.85" strokeStart="0.15" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 115.02 115.02" contentsFormat="RGBA8" cornerCurve="circular" name="Left" position="61.51 176.54">
+		    <fillColor opacity="0" value="0 0 0"/>
+		    <strokeColor opacity="0.5" value="1 1 1"/>
+		  </CAShapeLayer>
+		  <CAShapeLayer id="#6" lineCap="round" lineJoin="round" lineWidth="8" path="0 115.02 m 63.53 115.02 115.02 63.52 115.02 0 c" strokeEnd="0.85" strokeStart="0.15" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 115.02 115.02" contentsFormat="RGBA8" cornerCurve="circular" name="Top" position="176.53 176.54">
+		    <fillColor opacity="0" value="0 0 0"/>
+		    <strokeColor opacity="0.5" value="1 1 1"/>
+		  </CAShapeLayer>
+		  <CAShapeLayer id="#5" lineCap="round" lineJoin="round" lineWidth="8" path="115.02 115.02 m 115.02 51.49 63.52 0 0 0 c" strokeEnd="0.85" strokeStart="0.15" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 115.02 115.02" contentsFormat="RGBA8" cornerCurve="circular" name="Right" position="176.54 61.52">
+		    <fillColor opacity="0" value="0 0 0"/>
+		    <strokeColor opacity="0.5" value="1 1 1"/>
+		  </CAShapeLayer>
+		  <CAShapeLayer id="#7" lineCap="round" lineJoin="round" lineWidth="8" path="115.02 0 m 51.49 0 0 51.5 0 115.02 c" strokeEnd="0.85" strokeStart="0.15" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 115.02 115.02" contentsFormat="RGBA8" cornerCurve="circular" name="Bottom" position="61.51 61.51">
+		    <fillColor opacity="0" value="0 0 0"/>
+		    <strokeColor opacity="0.5" value="1 1 1"/>
+		  </CAShapeLayer>
+		</sublayers>
+	      </CALayer>
+	    </sublayers>
+	  </CALayer>
+	</sublayers>
+	<states>
+	  <LKState name="Start" nextDelay="0.5"/>
+	  <LKState name="Left" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.y">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.y">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.y">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.x">
+		<value type="real" value="63.0507"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.x">
+		<value type="integer" value="54"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#4" keyPath="strokeColor">
+		<value type="CGColor" value="1 1 1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#4" keyPath="strokeStart">
+		<value type="real" value="0.1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#4" keyPath="strokeEnd">
+		<value type="real" value="0.9"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#4" keyPath="lineWidth">
+		<value type="integer" value="12"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Face Centre" basedOn="Left" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.x">
+		<value type="integer" value="74"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="position.x">
+		<value type="real" value="74.3912"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.x">
+		<value type="real" value="74.092"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Right" basedOn="Face Centre" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.y">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.y">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.y">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.x">
+		<value type="real" value="84.092"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.x">
+		<value type="integer" value="94"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#5" keyPath="strokeColor">
+		<value type="CGColor" value="1 1 1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#5" keyPath="strokeStart">
+		<value type="real" value="0.1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#5" keyPath="strokeEnd">
+		<value type="real" value="0.9"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#5" keyPath="lineWidth">
+		<value type="integer" value="12"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Face Centre 2" basedOn="Right" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.y">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="position.x">
+		<value type="real" value="74.0273"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.x">
+		<value type="real" value="74.3655"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.x">
+		<value type="integer" value="74"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="UP" basedOn="Face Centre 2" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.y">
+		<value type="real" value="83.5"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.y">
+		<value type="real" value="93.5"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.x">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.x">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.x">
+		<value type="real" value="-0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#6" keyPath="strokeColor">
+		<value type="CGColor" value="1 1 1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#6" keyPath="strokeStart">
+		<value type="real" value="0.1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#6" keyPath="strokeEnd">
+		<value type="real" value="0.9"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#6" keyPath="lineWidth">
+		<value type="integer" value="12"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Face Centre 3" basedOn="UP" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.y">
+		<value type="real" value="73.8621"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.y">
+		<value type="real" value="73.5"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Down" basedOn="Face Centre 3" nextDelay="1">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.y">
+		<value type="real" value="63.8621"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.y">
+		<value type="real" value="59.5"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.x">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.x">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.x">
+		<value type="real" value="0.523599"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#7" keyPath="strokeColor">
+		<value type="CGColor" value="1 1 1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#7" keyPath="strokeStart">
+		<value type="real" value="0.1"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#7" keyPath="strokeEnd">
+		<value type="real" value="0.9"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#7" keyPath="lineWidth">
+		<value type="integer" value="12"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	  <LKState name="Face Centre 4" basedOn="Down">
+	    <elements>
+	      <LKStateSetValue final="false" targetId="#1" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="transform.rotation.x">
+		<value type="integer" value="0"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#2" keyPath="position.y">
+		<value type="real" value="73.151"/>
+	      </LKStateSetValue>
+	      <LKStateSetValue final="false" targetId="#3" keyPath="position.y">
+		<value type="real" value="73.5"/>
+	      </LKStateSetValue>
+	    </elements>
+	  </LKState>
+	</states>
+	<stateTransitions>
+	  <LKStateTransition fromState="*" toState="Left">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Left" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#4">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Face Centre">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Face Centre" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Right">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Right" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#5">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Face Centre 2">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Face Centre 2" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="UP">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="UP" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#6">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Face Centre 3">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Face Centre 3" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Down">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Down" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeColor" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeStart" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="strokeEnd" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="lineWidth" targetId="#7">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="*" toState="Face Centre 4">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	  <LKStateTransition fromState="Face Centre 4" toState="*">
+	    <elements>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#1">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="transform.rotation.x" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#2">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	      <LKStateTransitionElement final="false" key="position.y" targetId="#3">
+		<animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	      </LKStateTransitionElement>
+	    </elements>
+	  </LKStateTransition>
+	</stateTransitions>
+      </CALayer>
+      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 128 128" contentsFormat="RGBA8" cornerCurve="circular" hidden="1" name="faceid.circle.png" position="544 775" transform="scale(2.12, 2.12, 1)">
+	<filters>
+	  <CAFilter filter="colorMonochrome" name="colorMonochrome" inputColor="1.012 0.2528 1.001" inputBias="1" inputAmount="1"/>
+	</filters>
+      </CALayer>
+    </sublayers>
+    <scriptObject src="assets/Root_Layer.js"/>
+    <states>
+      <LKState name="Start" nextDelay="0.5"/>
+      <LKState name="Left" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.y">
+	    <value type="real" value="-0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.y">
+	    <value type="real" value="-0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.y">
+	    <value type="real" value="-0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.x">
+	    <value type="real" value="63.0507"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.x">
+	    <value type="integer" value="54"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#4" keyPath="strokeStart">
+	    <value type="real" value="0.1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#4" keyPath="strokeEnd">
+	    <value type="real" value="0.9"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#4" keyPath="lineWidth">
+	    <value type="integer" value="12"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#4" keyPath="strokeColor">
+	    <value type="CGColor" value="1 1 1"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Centre 1" basedOn="Left" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.x">
+	    <value type="real" value="73.0507"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.x">
+	    <value type="integer" value="74"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Right" basedOn="Centre 1" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.y">
+	    <value type="real" value="0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.y">
+	    <value type="real" value="0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.y">
+	    <value type="real" value="0.523599"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.x">
+	    <value type="real" value="83.0507"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.x">
+	    <value type="integer" value="91"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#5" keyPath="strokeStart">
+	    <value type="real" value="0.1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#5" keyPath="strokeEnd">
+	    <value type="real" value="0.9"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#5" keyPath="lineWidth">
+	    <value type="integer" value="12"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#5" keyPath="strokeColor">
+	    <value type="CGColor" value="1 1 1"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Centre 2" basedOn="Right" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.y">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.x">
+	    <value type="real" value="73.0507"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.x">
+	    <value type="integer" value="74"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Up" basedOn="Centre 2" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.x">
+	    <value type="real" value="-0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.x">
+	    <value type="real" value="-0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.x">
+	    <value type="real" value="-0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#6" keyPath="strokeStart">
+	    <value type="real" value="0.1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#6" keyPath="strokeEnd">
+	    <value type="real" value="0.9"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#6" keyPath="strokeColor">
+	    <value type="CGColor" value="1 1 1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#6" keyPath="lineWidth">
+	    <value type="integer" value="12"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.y">
+	    <value type="real" value="85.5"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.y">
+	    <value type="real" value="79.5"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Centre 3" basedOn="Up" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.y">
+	    <value type="real" value="73.8621"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.y">
+	    <value type="real" value="73.5"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Bottom" basedOn="Centre 3" nextDelay="1">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.x">
+	    <value type="real" value="0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.x">
+	    <value type="real" value="0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.x">
+	    <value type="real" value="0.349066"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.y">
+	    <value type="real" value="67.8621"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.y">
+	    <value type="real" value="61.5"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#7" keyPath="strokeStart">
+	    <value type="real" value="0.1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#7" keyPath="strokeEnd">
+	    <value type="real" value="0.9"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#7" keyPath="strokeColor">
+	    <value type="CGColor" value="1 1 1"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#7" keyPath="lineWidth">
+	    <value type="integer" value="12"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+      <LKState name="Finish" basedOn="Bottom">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="transform.rotation.x">
+	    <value type="integer" value="0"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#2" keyPath="position.y">
+	    <value type="real" value="73.2958"/>
+	  </LKStateSetValue>
+	  <LKStateSetValue targetId="#3" keyPath="position.y">
+	    <value type="real" value="73.5"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+    </states>
+    <stateTransitions>
+      <LKStateTransition fromState="*" toState="Left">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Left" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#4">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Centre 1">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Centre 1" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Right">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Right" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#5">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Centre 2">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Centre 2" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Up">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Up" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#6">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Centre 3">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Centre 3" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Bottom">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" beginTime="0.135" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Bottom" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeStart" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeStart" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeEnd" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeEnd" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="strokeColor" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="strokeColor" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="lineWidth" targetId="#7">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="lineWidth" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="*" toState="Finish">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="Finish" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="transform.rotation.x" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="transform.rotation.x" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#2">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	  <LKStateTransitionElement key="position.y" targetId="#3">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="position.y" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+    </stateTransitions>
+  </CALayer>
+</caml>

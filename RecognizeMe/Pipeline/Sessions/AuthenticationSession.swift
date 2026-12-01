@@ -1,0 +1,207 @@
+//
+//  AuthenticationSession.swift
+//  RecognizeMe
+//
+//  Authentication session orchestrating per-frame matching and Dual-Verdict resolution:
+//    - Lifecycle: `start(onResult:)` / `submitFrame(...)` / `cancel()`
+//    - Event stream: `.progress(.firstFaceDetected)`, `.success(IdentityMatchInfo)`,
+//      `.failure(operationID:reason:)`, `.precheckFailure(AdjudicatorReadinessState)`
+//    - Enforces Dual-Verdict resolution via `DualVerdictCoordinator` (Matcher decision +
+//      independent `UnlockAdjudicator.lookUpOutcome(operationID:)` -> fail-closed on disagreement).
+//
+
+import CoreGraphics
+import Foundation
+import Vision
+
+/// Match payload carrying discrete confidence tier and opaque unlock receipt (no float probability).
+nonisolated struct IdentityMatchInfo: Equatable, Sendable {
+    let userID: UUID
+    let antiSpoofingVerified: Bool
+    let operationID: UUID
+    let discreteConfidence: UserIdentityConfidence
+    let receipt: UnlockAuthorizationReceipt
+}
+
+nonisolated enum IdentityMatchingProgress: Equatable, Sendable {
+    case firstFaceDetected
+}
+
+/// Authentication event stream emitted by `AuthenticationSession`.
+nonisolated enum IdentityMatchingResult: Equatable, Sendable {
+    case progress(IdentityMatchingProgress)
+    case success(IdentityMatchInfo)
+    case failure(operationID: UUID, reason: DualVerdictRejectionReason)
+    case precheckFailure(AdjudicatorReadinessState)
+}
+
+nonisolated final class AuthenticationSession: @unchecked Sendable {
+    private let matcher: IdentityMatcher
+    private let adjudicator: any UnlockAdjudicating
+
+    private let lock = NSLock()
+    private var activeOperationID: UUID?
+    private var isCompleted = false
+    private var isCancelled = false
+    private var isProcessingFrame = false
+    private var resultCallback: (@Sendable (IdentityMatchingResult) -> Void)?
+
+    init(
+        provider: any FacePrintModelProvider,
+        adjudicator: any UnlockAdjudicating,
+        aligner: FaceAligner = FaceAligner(),
+        antiSpoofingEvaluator: AntiSpoofingEvaluator = AntiSpoofingEvaluator(),
+        minRawQualityScore: Float = 0.25
+    ) {
+        self.adjudicator = adjudicator
+        self.matcher = IdentityMatcher(
+            provider: provider,
+            adjudicator: adjudicator,
+            aligner: aligner,
+            antiSpoofingEvaluator: antiSpoofingEvaluator,
+            minRawQualityScore: minRawQualityScore
+        )
+    }
+
+    /// Starts a new authentication session after prechecking Adjudicator readiness & model availability.
+    @discardableResult
+    func start(
+        operationID: UUID = UUID(),
+        onResult: @escaping @Sendable (IdentityMatchingResult) -> Void
+    ) async -> Bool {
+        let readiness = await adjudicator.syncState()
+        guard case .ready = readiness, matcher.provider.isAvailable else {
+            onResult(.precheckFailure(readiness))
+            return false
+        }
+
+        do {
+            try await matcher.beginOperation(operationID: operationID)
+        } catch {
+            let state = await adjudicator.syncState()
+            onResult(.precheckFailure(state))
+            return false
+        }
+
+        lock.withLock {
+            activeOperationID = operationID
+            isCompleted = false
+            isCancelled = false
+            resultCallback = onResult
+        }
+        return true
+    }
+
+    /// Feeds one live or test probe frame into the session; once quorum is reached, runs
+    /// Dual-Verdict resolution (Matcher decision vs independent Adjudicator `lookUpOutcome`)
+    /// and emits the final `.success` or `.failure` callback.
+    @discardableResult
+    func submitFrame(
+        _ image: CGImage,
+        timestamp: TimeInterval,
+        poseDirection: FacePoseDirection? = nil,
+        precomputedObservation: VNFaceObservation? = nil,
+        precomputedCaptureQuality: Double? = nil
+    ) async -> DualVerdictResult? {
+        let (shouldProcess, callback) = lock.withLock { () -> (Bool, (@Sendable (IdentityMatchingResult) -> Void)?) in
+            guard activeOperationID != nil, !isCompleted, !isCancelled, !isProcessingFrame else {
+                return (false, nil)
+            }
+            isProcessingFrame = true
+            return (true, resultCallback)
+        }
+        guard shouldProcess else { return nil }
+        defer {
+            lock.withLock {
+                isProcessingFrame = false
+            }
+        }
+
+        guard let step = try? await matcher.processProbeImage(
+            image,
+            timestamp: timestamp,
+            poseDirection: poseDirection,
+            precomputedObservation: precomputedObservation,
+            precomputedCaptureQuality: precomputedCaptureQuality
+        ) else {
+            return nil
+        }
+
+        let stillActiveAfterStep = lock.withLock {
+            activeOperationID == step.operationID && !isCompleted && !isCancelled
+        }
+        guard stillActiveAfterStep else {
+            return nil
+        }
+
+        if step.firstFaceDetected {
+            callback?(.progress(.firstFaceDetected))
+        }
+
+        guard step.quorumReached else {
+            return nil
+        }
+
+        // Quorum reached -> resolve BOTH independent sides of the Dual Verdict!
+        guard let matcherDecision = matcher.finalizeMatcherDecision() else {
+            return nil
+        }
+
+        let stillActiveBeforeFinalize = lock.withLock {
+            activeOperationID == step.operationID && !isCompleted && !isCancelled
+        }
+        guard stillActiveBeforeFinalize else {
+            return nil
+        }
+
+        _ = await adjudicator.finalizeOperation(
+            operationID: step.operationID,
+            antiSpoofingVerified: matcherDecision.antiSpoofingVerified,
+            spoofSuspected: matcherDecision.spoofSuspected
+        )
+        let adjudicatorLookup = await adjudicator.lookUpOutcome(operationID: step.operationID)
+        let verdict = DualVerdictCoordinator.resolve(
+            matcherDecision: matcherDecision,
+            adjudicatorLookup: adjudicatorLookup
+        )
+        if case .rejected(_, _, .verdictDisagreement) = verdict {
+            await adjudicator.recordVerdictDisagreement()
+        }
+
+        let shouldEmit = lock.withLock { () -> Bool in
+            let emit = !isCompleted && !isCancelled && activeOperationID == step.operationID
+            if emit {
+                isCompleted = true
+                activeOperationID = nil
+            }
+            return emit
+        }
+
+        if shouldEmit {
+            switch verdict {
+            case .unlocked(let userID, let opID, let tier, let antiSpoof, let receipt):
+                callback?(.success(IdentityMatchInfo(
+                    userID: userID,
+                    antiSpoofingVerified: antiSpoof,
+                    operationID: opID,
+                    discreteConfidence: tier,
+                    receipt: receipt
+                )))
+            case .rejected(let opID, _, let reason):
+                callback?(.failure(operationID: opID, reason: reason))
+            }
+        }
+
+        return verdict
+    }
+
+    func cancel() async {
+        lock.withLock {
+            isCancelled = true
+            isCompleted = true
+            activeOperationID = nil
+            resultCallback = nil
+        }
+        await matcher.cancelOperation()
+    }
+}
