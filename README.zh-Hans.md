@@ -4,6 +4,16 @@
 
 RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别应用。
 
+## 界面预览
+
+![RecognizeMe 桌面录入界面总览](docs/screenshots/enrollment-desktop.jpg)
+
+| 刘海录入 HUD | 配置引导窗口 |
+| :---: | :---: |
+| <img src="docs/screenshots/notch-enrollment-hud.png" alt="刘海录入 HUD" width="356"> | <img src="docs/screenshots/setup-window.png" alt="配置引导窗口" width="300"> |
+
+![系统设置中的 RecognizeMe 偏好设置面板](docs/screenshots/system-settings.png)
+
 ## 系统要求
 
 RecognizeMe 需要配备摄像头的 Apple Silicon Mac，以及 macOS 15 或更高版本。

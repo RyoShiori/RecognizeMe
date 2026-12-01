@@ -4,6 +4,16 @@ English | [简体中文](README.zh-Hans.md)
 
 RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
 
+## Screenshots
+
+![RecognizeMe face enrollment overview on macOS](docs/screenshots/enrollment-desktop.jpg)
+
+| Notch Enrollment HUD | Setup Window |
+| :---: | :---: |
+| <img src="docs/screenshots/notch-enrollment-hud.png" alt="Notch enrollment HUD" width="356"> | <img src="docs/screenshots/setup-window.png" alt="Setup window" width="300"> |
+
+![RecognizeMe preference pane in System Settings](docs/screenshots/system-settings.png)
+
 ## System Requirements
 
 RecognizeMe requires an Apple Silicon Mac with a camera running macOS 15 or later.
