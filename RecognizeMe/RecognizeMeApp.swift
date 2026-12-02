@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognizeMeApp.swift
 //  RecognizeMe
@@ -26,10 +27,12 @@ private nonisolated struct AgentLaunchOptions: Sendable {
     var openPasscodeSetupOnLaunch: Bool = false
     var openEnrollmentOnLaunch: Bool = false
     var openAddAlternateOnLaunch: Bool = false
+    var checkForUpdatesOnLaunch: Bool = false
     var reenrollUserIDOnLaunch: UUID? = nil
     var reenrollRoleOnLaunch: EnrolledFaceRole? = nil
     var auditSpacesOnly: Bool = false
     var printStatusOnly: Bool = false
+    var prepareUninstallOnly: Bool = false
     #if DEBUG
     var step0ProbeMode: Bool = false
     #endif
@@ -37,17 +40,18 @@ private nonisolated struct AgentLaunchOptions: Sendable {
     var badgeText: String? = nil
     var maxFailedAttemptsOverride: Int? = nil
     var attemptTimeoutOverride: TimeInterval? = nil
+    var reauthTimeoutOverride: TimeInterval? = nil
     var muteAudio: Bool? = nil
 
     static func parse(_ args: [String], env: [String: String] = ProcessInfo.processInfo.environment) -> AgentLaunchOptions {
         var opts = AgentLaunchOptions()
+        #if DEBUG
         if let rawLevel = env["RECOGNIZEME_SPACE_LEVEL"], let parsed = Int32(rawLevel) {
             opts.spaceLevel = parsed
         }
         if let rawBadge = env["RECOGNIZEME_BADGE"], !rawBadge.isEmpty {
             opts.badgeText = rawBadge
         }
-        #if DEBUG
         if env["RECOGNIZEME_PAGE"] != nil || env["RECOGNIZEME_DEMO_SCENARIO"] != nil {
             opts.openEnrollmentOnLaunch = true
         }
@@ -67,6 +71,8 @@ private nonisolated struct AgentLaunchOptions: Sendable {
                 opts.openEnrollmentOnLaunch = true
             case "--open-add-alternate":
                 opts.openAddAlternateOnLaunch = true
+            case "--check-for-updates":
+                opts.checkForUpdatesOnLaunch = true
             case "--open-reenroll-face":
                 if i + 1 < args.count, let uid = UUID(uuidString: args[i + 1]) {
                     opts.reenrollUserIDOnLaunch = uid
@@ -81,11 +87,13 @@ private nonisolated struct AgentLaunchOptions: Sendable {
                 opts.auditSpacesOnly = true
             case "--status":
                 opts.printStatusOnly = true
+            case "--prepare-uninstall":
+                opts.prepareUninstallOnly = true
+                opts.backgroundOnly = true
             #if DEBUG
             case "--step0-probe":
                 opts.step0ProbeMode = true
                 opts.backgroundOnly = true
-            #endif
             case "--space-level":
                 if i + 1 < args.count, let val = Int32(args[i + 1]) {
                     opts.spaceLevel = val
@@ -106,8 +114,14 @@ private nonisolated struct AgentLaunchOptions: Sendable {
                     opts.attemptTimeoutOverride = val
                     i += 1
                 }
+            case "--reauth-timeout":
+                if i + 1 < args.count, let val = TimeInterval(args[i + 1]), val.isFinite, val >= 0 {
+                    opts.reauthTimeoutOverride = val
+                    i += 1
+                }
             case "--mute":
                 opts.muteAudio = true
+            #endif
             default:
                 break
             }
@@ -140,6 +154,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     private var step0Controller: LockScreenIslandController?
     #endif
     private var captureCoordinator: CaptureCoordinator?
+    private var sparkleUpdater: SparkleUpdateController?
 
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -165,6 +180,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             return
         }
 
+        if options.prepareUninstallOnly {
+            runPrepareUninstallCLIAndExit()
+            return
+        }
+
         #if DEBUG
         if options.step0ProbeMode {
             terminateCompetingInstances()
@@ -184,7 +204,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             diagnosticBadgeText: options.badgeText,
             muteAudio: options.muteAudio,
             maxFailedAttempts: options.maxFailedAttemptsOverride ?? persistedSettings.maxFailedAttempts,
-            attemptTimeoutSeconds: options.attemptTimeoutOverride ?? persistedSettings.idleTimeoutSeconds
+            attemptTimeoutSeconds: options.attemptTimeoutOverride ?? persistedSettings.idleTimeoutSeconds,
+            reauthTimeoutSeconds: options.reauthTimeoutOverride ?? persistedSettings.reauthTimeoutSeconds
         )
         let unlockAgent = LockScreenUnlockAgent(
             configuration: agentConfig,
@@ -210,8 +231,22 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         // registers/re-registers `SMAppService.mainApp` cleanly when version changes or on fresh install.
         performVersionFinalizationIfNeeded(agent: unlockAgent)
 
+        // Start Sparkle 2 automatic updater (launch check + 24-hour background schedule, silent download).
+        let updater = SparkleUpdateController(
+            isScreenLockedProvider: { [weak unlockAgent] in
+                unlockAgent?.isScreenLocked ?? LockScreenSessionMonitor.queryCGSessionIsLocked()
+            },
+            onAuditEvent: { [weak unlockAgent] event, detail in
+                unlockAgent?.recordExternalAuditEvent(event: event, detail: detail)
+            }
+        )
+        self.sparkleUpdater = updater
+        updater.start(performInitialBackgroundCheck: !options.checkForUpdatesOnLaunch)
+
         let launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
-        if let reenrollUID = options.reenrollUserIDOnLaunch {
+        if options.checkForUpdatesOnLaunch {
+            updater.checkForUpdatesFromUser()
+        } else if let reenrollUID = options.reenrollUserIDOnLaunch {
             let role = options.reenrollRoleOnLaunch ?? .primary
             openTargetedEnrollmentWindow(target: .replace(userID: reenrollUID, role: role))
         } else if options.openAddAlternateOnLaunch {
@@ -260,6 +295,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sparkleUpdater?.stop()
         commandServer.stop()
         removeDistributedIPCObservers()
         captureCoordinator?.shutdown()
@@ -385,6 +421,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
 
         case .refreshStatus:
             Task { await agent.refreshReadinessState(forcePublish: true) }
+
+        case .checkForUpdates:
+            sparkleUpdater?.checkForUpdatesFromUser()
 
         case .prepareUninstall:
             setupWindow?.close()
@@ -740,13 +779,36 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         exit(0)
     }
 
+    private func runPrepareUninstallCLIAndExit() {
+        terminateCompetingInstances()
+        Task { @MainActor in
+            let perms = AgentSystemPermissions()
+            perms.setLoginItemEnabled(false)
+            let runtime = RecognitionPipelineRuntime()
+            let ids = await runtime.adjudicator.enrolledUserIDs()
+            for id in ids {
+                await runtime.adjudicator.removeEnrolledTemplate(userID: id)
+            }
+            await runtime.adjudicator.clearEscrowedSecret()
+            await runtime.adjudicator.clearPersistedLockoutState()
+            RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
+            fflush(stdout)
+            exit(0)
+        }
+    }
+
     private func runStatusCLIAndExit() {
         Task { @MainActor in
+            let settings = RecognizeMeSettingsStore.loadSettings()
             let runtime = RecognitionPipelineRuntime()
+            await runtime.adjudicator.updateRuntimePolicy(
+                maxConsecutiveFailures: settings.maxFailedAttempts,
+                driftCosineFloor: settings.templateEvolutionDriftFloor,
+                reauthTimeoutSeconds: settings.reauthTimeoutSeconds
+            )
             let summary = await runtime.adjudicator.readinessSummary()
             let perms = AgentSystemPermissions()
             let spaces = SkyLightSpaceBridge.shared.enumerateAllSpaces()
-            let settings = RecognizeMeSettingsStore.loadSettings()
 
             let enrolledFaceEntries: [[String: Any]] = summary.evolutionStatuses.map { evo in
                 [
@@ -758,12 +820,14 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
                 ]
             }
 
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "pid": getpid(),
                 "bundleIdentifier": Bundle.main.bundleIdentifier ?? "unknown",
                 "appVersion": RecognizeMeSettingsStore.currentBundleVersionString(),
                 "agentEnabled": settings.agentEnabled,
+                "delayUnlockAfterLock": settings.delayUnlockAfterLock,
                 "maxFailedAttempts": settings.maxFailedAttempts,
+                "reauthTimeoutSeconds": settings.reauthTimeoutSeconds,
                 "templateEvolutionEnabled": settings.templateEvolutionEnabled,
                 "cameraAuthorization": perms.cameraState.rawValue,
                 "accessibilityTrusted": perms.isAccessibilityTrusted,
@@ -774,12 +838,16 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
                 "adjudicatorReadiness": String(describing: summary.readinessState),
                 "totalUnlocked": summary.counters.totalUnlocked,
                 "totalNoMatch": summary.counters.totalNoMatch,
+                "lockoutReauthTimeout": summary.counters.lockoutReauthTimeout,
                 "liveSpaceCount": spaces.count,
                 "liveDefaultLevelSpaceIDs": spaces.filter { $0.absoluteLevel == LockScreenSpaceManager.defaultAbsoluteLevel }.map(\.spaceID),
                 "liveLevel400SpaceIDs": spaces.filter { $0.absoluteLevel == 400 }.map(\.spaceID),
                 "configuredDefaultSpaceLevel": LockScreenSpaceManager.defaultAbsoluteLevel,
                 "screenLockedNow": LockScreenSessionMonitor.queryCGSessionIsLocked(),
             ]
+            if let remaining = summary.reauthRemainingSeconds {
+                payload["reauthRemainingSeconds"] = remaining
+            }
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
                let json = String(data: data, encoding: .utf8) {
                 print(json)
@@ -794,8 +862,20 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         let myPID = getpid()
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+        guard !others.isEmpty else { return }
         for app in others {
             app.terminate()
+        }
+        // Wait briefly (bounded 500 ms) so departing instances finish CGS space teardown before we allocate ours.
+        let deadline = Date().addingTimeInterval(0.50)
+        while Date() < deadline {
+            let alive = others.contains { app in
+                !app.isTerminated && kill(app.processIdentifier, 0) == 0
+            }
+            if !alive {
+                break
+            }
+            usleep(25_000)
         }
     }
 

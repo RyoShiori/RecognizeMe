@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenCameraFeed.swift
 //  RecognizeMe
@@ -8,7 +9,9 @@
 //    - Uses `.upMirrored` orientation matching `FaceCropExtractor` enrollment crops 1:1.
 //    - Drops frames while a probe evaluation is in flight and paces delivery (~10 Hz) so
 //      `AntiSpoofingEvaluator` observes natural inter-frame micro-variation across the 3-frame quorum.
-//    - Skips the first 2 auto-exposure warm-up frames so initial dark camera frames do not pollute quorum.
+//    - Skips cold-start ISP auto-exposure / temporal-NR warm-up frames (`>= 0.75 s`, up to `1.10 s`
+//      while `isAdjustingExposure` / `isAdjustingWhiteBalance` settle) so unstabilized initial
+//      camera frames do not poison the 3-frame neural anti-spoofing quorum.
 //    - Turns off the camera hardware LED immediately on `stop()`.
 //
 
@@ -18,6 +21,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import QuartzCore
 
 nonisolated enum LockScreenCameraFeedError: Error, Equatable, Sendable {
     case permissionNotAuthorized
@@ -30,6 +34,21 @@ nonisolated struct LockScreenCameraFrame: @unchecked Sendable {
     let image: CGImage
     let timestamp: TimeInterval
     let frameIndex: Int
+    /// Monotonic `CACurrentMediaTime()` captured when the sample buffer arrived,
+    /// matching `LockScreenUnlockAgent`'s lock-cycle timestamp clock directly.
+    let mediaTimestamp: CFTimeInterval
+
+    init(
+        image: CGImage,
+        timestamp: TimeInterval,
+        frameIndex: Int,
+        mediaTimestamp: CFTimeInterval = CACurrentMediaTime()
+    ) {
+        self.image = image
+        self.timestamp = timestamp
+        self.frameIndex = frameIndex
+        self.mediaTimestamp = mediaTimestamp
+    }
 }
 
 private nonisolated struct CameraFeedSessionBox: @unchecked Sendable {
@@ -39,8 +58,13 @@ private nonisolated struct CameraFeedSessionBox: @unchecked Sendable {
 nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     /// Minimum time between emitted frames (~10 Hz -> 3 quorum frames in ~250-350 ms with natural micro-motion).
     private let minFrameIntervalSeconds: TimeInterval
-    /// Initial frames skipped after `startRunning()` so camera auto-exposure settles.
+    /// Minimum initial frames skipped after `startRunning()`.
     private let warmupFramesToSkip: Int
+    /// Minimum wall-clock duration skipped after the first sample buffer arrives so Apple Silicon
+    /// camera ISP auto-exposure, white balance, and temporal noise reduction converge before PAD.
+    private let minWarmupDurationSeconds: TimeInterval
+    /// Hard upper bound for waiting on `isAdjustingExposure` / `isAdjustingWhiteBalance` convergence.
+    private let maxExposureSettleDurationSeconds: TimeInterval
 
     private let sessionQueue = DispatchQueue(label: "ryo.RecognizeMe.lockCamera.session", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "ryo.RecognizeMe.lockCamera.video", qos: .userInitiated)
@@ -52,10 +76,12 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private var session: AVCaptureSession?
+    private var activeDevice: AVCaptureDevice?
     private var isActive = false
     private var isFrameConsumerBusy = false
     private var receivedFrameCount = 0
     private var emittedFrameCount = 0
+    private var firstFrameMediaTime: CFTimeInterval = 0
     private var lastEmittedTime: CFAbsoluteTime = 0
     private var generation: UInt64 = 0
     private var onFrame: (@Sendable (LockScreenCameraFrame) -> Void)?
@@ -65,10 +91,14 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
 
     init(
         minFrameIntervalSeconds: TimeInterval = 0.10,
-        warmupFramesToSkip: Int = 2
+        warmupFramesToSkip: Int = 2,
+        minWarmupDurationSeconds: TimeInterval = 0.75,
+        maxExposureSettleDurationSeconds: TimeInterval = 1.10
     ) {
         self.minFrameIntervalSeconds = max(0.03, minFrameIntervalSeconds)
         self.warmupFramesToSkip = max(0, warmupFramesToSkip)
+        self.minWarmupDurationSeconds = max(0.0, minWarmupDurationSeconds)
+        self.maxExposureSettleDurationSeconds = max(self.minWarmupDurationSeconds, maxExposureSettleDurationSeconds)
         super.init()
     }
 
@@ -105,7 +135,9 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             isFrameConsumerBusy = false
             receivedFrameCount = 0
             emittedFrameCount = 0
+            firstFrameMediaTime = 0
             lastEmittedTime = 0
+            activeDevice = nil
             self.onFrame = onFrame
             self.onError = onError
             return generation
@@ -126,6 +158,8 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             onError = nil
             let s = session
             session = nil
+            activeDevice = nil
+            firstFrameMediaTime = 0
             let eo = runtimeErrorObserver
             runtimeErrorObserver = nil
             let io = interruptedObserver
@@ -150,7 +184,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     private func configureAndStartOnSessionQueue(generation expectedGen: UInt64) {
         guard isGenerationCurrent(expectedGen) else { return }
 
-        guard let device = CameraDeviceSelector.selectDefaultCamera() else {
+        guard let device = CameraDeviceSelector.selectLockScreenCamera() else {
             emitErrorAndStop(.cameraUnavailable, expectedGen: expectedGen)
             return
         }
@@ -198,6 +232,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         let installed = lock.withLock { () -> Bool in
             guard generation == expectedGen && isActive else { return false }
             session = newSession
+            activeDevice = device
             runtimeErrorObserver = NotificationCenter.default.addObserver(
                 forName: AVCaptureSession.runtimeErrorNotification,
                 object: newSession,
@@ -245,12 +280,25 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         let now = CFAbsoluteTimeGetCurrent()
+        let mediaNow = CACurrentMediaTime()
+
+        // Snapshot device reference outside the hot lock before querying AVFoundation ISP flags.
+        let currentDevice: AVCaptureDevice? = lock.withLock { isActive ? activeDevice : nil }
+        let isISPAdjusting = currentDevice.map { $0.isAdjustingExposure || $0.isAdjustingWhiteBalance } ?? false
+
         let action: (shouldEmit: Bool, frameIndex: Int, callback: (@Sendable (LockScreenCameraFrame) -> Void)?) = lock.withLock {
             guard isActive, let cb = onFrame else {
                 return (false, 0, nil)
             }
             receivedFrameCount += 1
-            if receivedFrameCount <= warmupFramesToSkip {
+            if firstFrameMediaTime == 0 {
+                firstFrameMediaTime = mediaNow
+            }
+            let warmupElapsed = mediaNow - firstFrameMediaTime
+            if receivedFrameCount <= warmupFramesToSkip || warmupElapsed < minWarmupDurationSeconds {
+                return (false, 0, nil)
+            }
+            if isISPAdjusting && warmupElapsed < maxExposureSettleDurationSeconds {
                 return (false, 0, nil)
             }
             guard !isFrameConsumerBusy else {
@@ -277,7 +325,8 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
         callback(LockScreenCameraFrame(
             image: cgImage,
             timestamp: now,
-            frameIndex: action.frameIndex
+            frameIndex: action.frameIndex,
+            mediaTimestamp: mediaNow
         ))
     }
 }

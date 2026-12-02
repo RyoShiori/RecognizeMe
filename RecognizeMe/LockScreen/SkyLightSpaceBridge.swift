@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  SkyLightSpaceBridge.swift
 //  RecognizeMe
@@ -25,17 +26,17 @@ nonisolated struct CGSSpaceInfo: Equatable, Hashable, Sendable, Codable {
 nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
     static let shared = SkyLightSpaceBridge()
 
-    private typealias CGSMainConnectionIDFn = @convention(c) () -> Int32
-    private typealias CGSSpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
-    private typealias CGSSpaceSetAbsoluteLevelFn = @convention(c) (Int32, UInt64, Int32) -> Int32
-    private typealias CGSSpaceGetAbsoluteLevelFn = @convention(c) (Int32, UInt64) -> Int32
-    private typealias CGSSpaceGetTypeFn = @convention(c) (Int32, UInt64) -> Int32
-    private typealias CGSShowSpacesFn = @convention(c) (Int32, CFArray) -> Void
-    private typealias CGSHideSpacesFn = @convention(c) (Int32, CFArray) -> Void
-    private typealias CGSSpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
-    private typealias CGSAddWindowsToSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Void
-    private typealias CGSRemoveWindowsFromSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Void
-    private typealias CGSCopySpacesFn = @convention(c) (Int32, Int32) -> Unmanaged<CFArray>?
+    private typealias CGSMainConnectionIDFn = @convention(c) () -> UInt32
+    private typealias CGSSpaceCreateFn = @convention(c) (UInt32, Int32, CFDictionary?) -> UInt64
+    private typealias CGSSpaceSetAbsoluteLevelFn = @convention(c) (UInt32, UInt64, Int32) -> Void
+    private typealias CGSSpaceGetAbsoluteLevelFn = @convention(c) (UInt32, UInt64) -> Int32
+    private typealias CGSSpaceGetTypeFn = @convention(c) (UInt32, UInt64) -> Int32
+    private typealias CGSShowSpacesFn = @convention(c) (UInt32, CFArray) -> Void
+    private typealias CGSHideSpacesFn = @convention(c) (UInt32, CFArray) -> Void
+    private typealias CGSSpaceDestroyFn = @convention(c) (UInt32, UInt64) -> Void
+    private typealias CGSAddWindowsToSpacesFn = @convention(c) (UInt32, CFArray, CFArray) -> Void
+    private typealias CGSRemoveWindowsFromSpacesFn = @convention(c) (UInt32, CFArray, CFArray) -> Void
+    private typealias CGSCopySpacesFn = @convention(c) (UInt32, Int32) -> Unmanaged<CFArray>?
 
     private let handle: UnsafeMutableRawPointer?
     private let fnMainConnectionID: CGSMainConnectionIDFn?
@@ -103,7 +104,7 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
         )
     }
 
-    func mainConnectionID() -> Int32? {
+    func mainConnectionID() -> UInt32? {
         guard let fnMainConnectionID else { return nil }
         let cid = fnMainConnectionID()
         return cid != 0 ? cid : nil
@@ -116,15 +117,16 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
               let cid = mainConnectionID(),
               let fnSpaceCreate,
               let fnSpaceSetAbsoluteLevel,
+              let fnSpaceGetAbsoluteLevel,
               let fnShowSpaces else {
             return nil
         }
         let spaceID = fnSpaceCreate(cid, 1, nil)
         guard spaceID != 0 else { return nil }
-        let setStatus = fnSpaceSetAbsoluteLevel(cid, spaceID, absoluteLevel)
-        if setStatus != 0 {
-            // Roll back immediately on failure to prevent leaking a dangling space.
-            _ = fnSpaceDestroy?(cid, spaceID)
+        fnSpaceSetAbsoluteLevel(cid, spaceID, absoluteLevel)
+        if fnSpaceGetAbsoluteLevel(cid, spaceID) != absoluteLevel {
+            // Roll back immediately if WindowServer did not apply the requested absolute level.
+            fnSpaceDestroy?(cid, spaceID)
             return nil
         }
         let array = [NSNumber(value: spaceID)] as CFArray
@@ -143,8 +145,8 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
         }
         let array = [NSNumber(value: spaceID)] as CFArray
         fnHideSpaces(cid, array)
-        let status = fnSpaceDestroy(cid, spaceID)
-        return status == 0
+        fnSpaceDestroy(cid, spaceID)
+        return info(for: spaceID) == nil
     }
 
     /// Attaches one or more `NSWindow.windowNumber` IDs to `spaceID` (remove-then-add for idempotency).

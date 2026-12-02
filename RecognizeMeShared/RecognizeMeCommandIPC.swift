@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognizeMeCommandIPC.swift
 //  RecognizeMeShared
@@ -14,7 +15,7 @@
 import Darwin
 import Foundation
 import os
-import Security
+@preconcurrency import Security
 
 nonisolated struct RecognizeMeIPCEnvelope: Codable, Sendable {
     let command: String
@@ -86,7 +87,7 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "CommandIPC")
 
     /// Apple-signed System Settings / PreferencePanes host processes that load `RecognizeMe.prefPane`.
-    private static let appleSettingsHostRequirement: SecRequirement? = {
+    nonisolated(unsafe) private static let appleSettingsHostRequirement: SecRequirement? = {
         let expr = """
         anchor apple and (
             identifier "com.apple.systempreferences.legacyLoader.arm64" or
@@ -103,7 +104,7 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
     }()
 
     /// Designated requirement of the running `RecognizeMe.app` binary itself.
-    private static let selfDesignatedRequirement: SecRequirement? = {
+    nonisolated(unsafe) private static let selfDesignatedRequirement: SecRequirement? = {
         var selfCode: SecCode?
         guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else {
             return nil

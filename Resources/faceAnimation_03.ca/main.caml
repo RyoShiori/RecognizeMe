@@ -999,7 +999,6 @@
 	</filters>
       </CALayer>
     </sublayers>
-    <scriptObject src="assets/Root_Layer.js"/>
     <states>
       <LKState name="Start" nextDelay="0.5"/>
       <LKState name="Left" nextDelay="1">

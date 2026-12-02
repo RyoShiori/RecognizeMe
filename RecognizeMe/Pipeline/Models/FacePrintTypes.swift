@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FacePrintTypes.swift
 //  RecognizeMe
@@ -9,6 +10,7 @@
 
 import Accelerate
 import CoreGraphics
+import CoreML
 import Foundation
 
 /// Single-channel 8-bit grayscale square image (`[1, 1, side, side]`) aligned for FacePrint inference.
@@ -113,5 +115,222 @@ nonisolated enum FacePrintVectorMath {
         var invCount = 1.0 / Float(validCount)
         vDSP_vsmul(acc, 1, &invCount, &acc, 1, n)
         return l2Normalize(acc).normalized
+    }
+}
+
+/// Shared SIMD-accelerated `MLMultiArray` uint8 grayscale input writer and Float32/Float16/Double reader
+/// used by both `ArcFaceCoreMLProvider` and `AntiSpoofCoreMLProvider`.
+nonisolated enum CoreMLMultiArrayBuffer {
+    private static let uint8ToFloat16Bits: [UInt16] = {
+        var floats = (0..<256).map(Float.init)
+        var halfs = [UInt16](repeating: 0, count: 256)
+        floats.withUnsafeMutableBufferPointer { srcPtr in
+            halfs.withUnsafeMutableBufferPointer { dstPtr in
+                var srcBuf = vImage_Buffer(
+                    data: srcPtr.baseAddress,
+                    height: 1,
+                    width: 256,
+                    rowBytes: 256 * MemoryLayout<Float>.stride
+                )
+                var dstBuf = vImage_Buffer(
+                    data: dstPtr.baseAddress,
+                    height: 1,
+                    width: 256,
+                    rowBytes: 256 * MemoryLayout<UInt16>.stride
+                )
+                _ = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
+            }
+        }
+        return halfs
+    }()
+
+    static func fillGrayscaleInputArray(
+        _ array: MLMultiArray,
+        dataType: MLMultiArrayDataType,
+        pixels: [UInt8],
+        sideLength: Int,
+        rowStride: Int,
+        colStride: Int
+    ) {
+        let isContiguous = (colStride == 1 && rowStride == sideLength)
+        let pixelCount = sideLength * sideLength
+
+        array.withUnsafeMutableBytes { rawBuf, _ in
+            guard let basePtr = rawBuf.baseAddress else { return }
+            switch dataType {
+            case .float32:
+                let dst = basePtr.assumingMemoryBound(to: Float.self)
+                if isContiguous {
+                    pixels.withUnsafeBufferPointer { src in
+                        guard let base = src.baseAddress else { return }
+                        vDSP_vfltu8(base, 1, dst, 1, vDSP_Length(pixelCount))
+                    }
+                } else {
+                    pixels.withUnsafeBufferPointer { src in
+                        guard let base = src.baseAddress else { return }
+                        for y in 0..<sideLength {
+                            let srcRow = base.advanced(by: y * sideLength)
+                            let dstRow = dst.advanced(by: y * rowStride)
+                            vDSP_vfltu8(srcRow, 1, dstRow, vDSP_Stride(colStride), vDSP_Length(sideLength))
+                        }
+                    }
+                }
+            case .float16:
+                let dst = basePtr.assumingMemoryBound(to: UInt16.self)
+                uint8ToFloat16Bits.withUnsafeBufferPointer { lut in
+                    guard let lutBase = lut.baseAddress, lut.count == 256 else { return }
+                    if isContiguous {
+                        for i in 0..<pixelCount {
+                            dst[i] = lutBase[Int(pixels[i])]
+                        }
+                    } else {
+                        for y in 0..<sideLength {
+                            let srcOff = y * sideLength
+                            let dstOff = y * rowStride
+                            for x in 0..<sideLength {
+                                dst[dstOff + x * colStride] = lutBase[Int(pixels[srcOff + x])]
+                            }
+                        }
+                    }
+                }
+            case .int32:
+                let dst = basePtr.assumingMemoryBound(to: Int32.self)
+                if isContiguous {
+                    for i in 0..<pixelCount {
+                        dst[i] = Int32(pixels[i])
+                    }
+                } else {
+                    for y in 0..<sideLength {
+                        let srcOff = y * sideLength
+                        let dstOff = y * rowStride
+                        for x in 0..<sideLength {
+                            dst[dstOff + x * colStride] = Int32(pixels[srcOff + x])
+                        }
+                    }
+                }
+            default:
+                let dst = basePtr.assumingMemoryBound(to: Float.self)
+                for i in 0..<pixelCount {
+                    dst[i] = Float(pixels[i])
+                }
+            }
+        }
+    }
+
+    static func readFloatArray(_ array: MLMultiArray) -> [Float] {
+        let count = array.count
+        var result = [Float](repeating: 0, count: count)
+        guard count > 0 else { return result }
+
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        let isContiguous: Bool = {
+            guard shape.count == strides.count else { return false }
+            var expectedStride = 1
+            for d in stride(from: shape.count - 1, through: 0, by: -1) {
+                let dim = shape[d]
+                guard dim > 0 else { return false }
+                if dim > 1 {
+                    if strides[d] != expectedStride { return false }
+                    expectedStride *= dim
+                }
+            }
+            return true
+        }()
+
+        @inline(__always)
+        func elementOffset(_ linearIndex: Int) -> Int {
+            if isContiguous { return linearIndex }
+            var rem = linearIndex
+            var offset = 0
+            for d in stride(from: shape.count - 1, through: 0, by: -1) {
+                let dim = max(1, shape[d])
+                let coord = rem % dim
+                rem /= dim
+                offset += coord * strides[d]
+            }
+            return offset
+        }
+
+        switch array.dataType {
+        case .float32:
+            array.withUnsafeBytes { rawBuf in
+                let src = rawBuf.bindMemory(to: Float.self)
+                if isContiguous && src.count >= count {
+                    for i in 0..<count { result[i] = src[i] }
+                } else {
+                    for i in 0..<count {
+                        let off = elementOffset(i)
+                        if off >= 0 && off < src.count { result[i] = src[off] }
+                    }
+                }
+            }
+        case .float16:
+            var convertedOK = false
+            array.withUnsafeBytes { rawBuf in
+                let src = rawBuf.bindMemory(to: UInt16.self)
+                guard let srcBase = src.baseAddress else { return }
+                if isContiguous && src.count >= count {
+                    let err = result.withUnsafeMutableBufferPointer { dst -> vImage_Error in
+                        var srcBuf = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcBase),
+                            height: 1,
+                            width: vImagePixelCount(count),
+                            rowBytes: count * MemoryLayout<UInt16>.stride
+                        )
+                        var dstBuf = vImage_Buffer(
+                            data: dst.baseAddress,
+                            height: 1,
+                            width: vImagePixelCount(count),
+                            rowBytes: count * MemoryLayout<Float>.stride
+                        )
+                        return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
+                    }
+                    convertedOK = (err == kvImageNoError)
+                } else {
+                    var packed = [UInt16](repeating: 0, count: count)
+                    for i in 0..<count {
+                        let off = elementOffset(i)
+                        if off >= 0 && off < src.count { packed[i] = src[off] }
+                    }
+                    let err = packed.withUnsafeMutableBufferPointer { pSrc -> vImage_Error in
+                        result.withUnsafeMutableBufferPointer { dst -> vImage_Error in
+                            var srcBuf = vImage_Buffer(
+                                data: pSrc.baseAddress,
+                                height: 1,
+                                width: vImagePixelCount(count),
+                                rowBytes: count * MemoryLayout<UInt16>.stride
+                            )
+                            var dstBuf = vImage_Buffer(
+                                data: dst.baseAddress,
+                                height: 1,
+                                width: vImagePixelCount(count),
+                                rowBytes: count * MemoryLayout<Float>.stride
+                            )
+                            return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
+                        }
+                    }
+                    convertedOK = (err == kvImageNoError)
+                }
+            }
+            if !convertedOK {
+                for i in 0..<count { result[i] = array[elementOffset(i)].floatValue }
+            }
+        case .double:
+            array.withUnsafeBytes { rawBuf in
+                let src = rawBuf.bindMemory(to: Double.self)
+                if isContiguous && src.count >= count {
+                    for i in 0..<count { result[i] = Float(src[i]) }
+                } else {
+                    for i in 0..<count {
+                        let off = elementOffset(i)
+                        if off >= 0 && off < src.count { result[i] = Float(src[off]) }
+                    }
+                }
+            }
+        default:
+            for i in 0..<count { result[i] = array[elementOffset(i)].floatValue }
+        }
+        return result
     }
 }

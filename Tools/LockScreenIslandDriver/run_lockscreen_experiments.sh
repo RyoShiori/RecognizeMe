@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
 # Helper script to run physical lock-screen experiments & test scenarios on this Mac.

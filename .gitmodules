@@ -1,0 +1,3 @@
+[submodule "Models/AntiSpoofLiveness"]
+	path = Models/AntiSpoofLiveness
+	url = https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness

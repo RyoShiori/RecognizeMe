@@ -1,18 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenIslandPanelController.swift
 //  RecognizeMe
 //
 //  Dual-window shielding presentation host for the Lock-Screen Notch Island:
-//    - Primary NSPanel at `CGShieldingWindowLevel()` (`2147483628`) — island black silhouette & backdrop
-//    - Companion NSPanel at `CGShieldingWindowLevel() + 1` (`2147483629`) — foreground glyphs & animations
+//    - Primary NSPanel at `CGShieldingWindowLevel()` (`2147483628`) — island black silhouette & backdrop.
+//      Uses standard WindowServer window shadow (`hasShadow = true`) with ZERO in-layer CALayer shadow animation
+//      (Report 67 §2 & 2026-12-02 brief).
+//    - Companion NSPanel at `CGShieldingWindowLevel() + 1` (`2147483629`) — foreground glyphs (`hasShadow = false`).
 //    - Both panels use `collectionBehavior = 0x151` (`.canJoinAllSpaces | .stationary | .ignoresCycle | .fullScreenAuxiliary`),
 //      `ignoresMouseEvents = true`, `canBecomeKey = false`, `canBecomeMain = false`.
-//    - Both windows are explicitly attached to the `LockScreenSpaceManager` level-401 CGS space.
+//    - Startup prewarming (`prewarm(...)`): pre-builds both panels, SwiftUI hosts, lock glyph hierarchy, and
+//      biometric `.ca` stage offscreen (`alphaValue = 0`, ordered out) so first lock eliminates the ~70 ms
+//      cold creation delay (Report 67 §12) and matches warm locks well within ±20 ms.
+//    - Instantaneous show/hide (`alpha 0->1` / `1->0` in <=1 frame via disabled-actions `CATransaction` + `flush()`).
 //    - Fail-closed: if space attachment fails when lock-screen mode is required, both panels immediately hide.
 //
 
 import AppKit
 import CoreGraphics
+@preconcurrency import ObjectiveC
 import QuartzCore
 import SwiftUI
 
@@ -38,6 +45,9 @@ nonisolated struct LockScreenPanelDiagnostics: Equatable, Sendable {
     let spaceAbsoluteLevel: Int32
     let anchorMode: LockScreenIslandMetrics.DisplayAnchorMode
     let windowFrame: CGRect
+    let primaryHasWindowShadow: Bool
+    let companionHasWindowShadow: Bool
+    let wasPrewarmed: Bool
 }
 
 @MainActor
@@ -67,8 +77,10 @@ final class LockScreenIslandPanelController {
     private var companionPanel: NonActivatingLockPanel?
     private var primaryHost: NSHostingView<AnyView>?
     private var companionHost: NSHostingView<AnyView>?
-    private var screenObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
     private var currentMetrics: LockScreenIslandMetrics
+    private var isUsingExpandedFrame: Bool = false
+    private(set) var isPrewarmed: Bool = false
 
     var onScreenMetricsChanged: ((LockScreenIslandMetrics) -> Void)?
 
@@ -78,6 +90,23 @@ final class LockScreenIslandPanelController {
 
     var metrics: LockScreenIslandMetrics {
         currentMetrics
+    }
+
+    var primaryHasWindowShadow: Bool {
+        primaryPanel?.hasShadow ?? false
+    }
+
+    var companionHasWindowShadow: Bool {
+        companionPanel?.hasShadow ?? false
+    }
+
+    /// Exposes root backing layers for presentation-layer / shadow-opacity verification audits.
+    var primaryBackingLayer: CALayer? {
+        primaryHost?.layer
+    }
+
+    var companionBackingLayer: CALayer? {
+        companionHost?.layer
     }
 
     init(
@@ -97,14 +126,64 @@ final class LockScreenIslandPanelController {
         }
     }
 
-    /// Shows or updates the dual-panel lock-screen island with zero first-frame positioning drift:
-    ///   1. Sets exact unclamped `panelWindowFrame` (`constrainFrameRect` override + `sizingOptions = []`).
-    ///   2. Forces full AppKit + SwiftUI layout and display commit while invisible (`alphaValue = 0`).
-    ///   3. Attaches both panels to CGS space 401 BEFORE ordering front, then re-confirms exact frame & space.
-    ///   4. Atomically reveals (`alphaValue = 1.0`) inside a disabled-actions `CATransaction` + `flush()`.
+    /// Pre-builds both `NonActivatingLockPanel` instances, their `NSHostingView` subtrees, SF Symbol lock
+    /// layer tree, and biometric `.ca` stage while strictly hidden (`alphaValue = 0`, ordered out).
+    /// Eliminates the ~70 ms cold-start panel/layer creation delay on the first lock (Report 67 §12).
+    func prewarm<Backdrop: View, Foreground: View>(
+        metrics: LockScreenIslandMetrics? = nil,
+        @ViewBuilder backdrop: () -> Backdrop,
+        @ViewBuilder foreground: () -> Foreground
+    ) {
+        if let metrics {
+            currentMetrics = metrics
+        } else if let validated = LockScreenIslandMetrics.resolveValidated(for: nil) {
+            currentMetrics = validated
+        }
+
+        let targetFrame = activeWindowFrame(for: currentMetrics)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if primaryPanel == nil || companionPanel == nil {
+            buildPanels(
+                frame: targetFrame,
+                backdropRoot: AnyView(backdrop()),
+                foregroundRoot: AnyView(foreground())
+            )
+        }
+
+        if let primary = primaryPanel, let companion = companionPanel {
+            primary.alphaValue = 0.0
+            companion.alphaValue = 0.0
+            applyExactFrame(targetFrame)
+            forceLayoutAndFlush(primary: primary, companion: companion)
+        }
+
+        CATransaction.commit()
+        CATransaction.flush()
+        isPrewarmed = (primaryPanel != nil && companionPanel != nil)
+    }
+
+    /// Re-runs synchronous hidden layout/display commit (used during prewarm warm-up pass for lock glyph layers).
+    func flushHiddenLayout() {
+        guard let primary = primaryPanel, let companion = companionPanel else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        forceLayoutAndFlush(primary: primary, companion: companion)
+        CATransaction.commit()
+        CATransaction.flush()
+    }
+
+    /// Shows or updates the dual-panel lock-screen island instantaneously (<=1 frame, zero fade, zero first-frame drift):
+    ///   1. Validates notch geometry (`resolveValidated`), refusing to present a drifting placeholder frame.
+    ///   2. Reuses prewarmed panels & persistent `@Observable`-bound SwiftUI hosts (avoiding rootView rebuild latency).
+    ///   3. Forces synchronous AppKit + SwiftUI layout and display commit while invisible (`alphaValue = 0`).
+    ///   4. Attaches both panels to CGS space 401 BEFORE ordering front, then re-confirms exact frame & space.
+    ///   5. Atomically reveals (`alphaValue = 1.0`) inside a disabled-actions `CATransaction` + `flush()`.
     @discardableResult
     func show<Backdrop: View, Foreground: View>(
         metrics: LockScreenIslandMetrics? = nil,
+        useExpandedFrame: Bool = false,
         @ViewBuilder backdrop: () -> Backdrop,
         @ViewBuilder foreground: () -> Foreground
     ) -> LockScreenPanelDiagnostics? {
@@ -116,19 +195,20 @@ final class LockScreenIslandPanelController {
             return nil
         }
 
-        let targetFrame = currentMetrics.panelWindowFrame
-        let backdropRoot = AnyView(backdrop())
-        let foregroundRoot = AnyView(foreground())
+        isUsingExpandedFrame = useExpandedFrame
+        let targetFrame = activeWindowFrame(for: currentMetrics)
         let wasVisible = isVisible
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         if primaryPanel == nil || companionPanel == nil {
-            buildPanels(frame: targetFrame, backdropRoot: backdropRoot, foregroundRoot: foregroundRoot)
+            buildPanels(
+                frame: targetFrame,
+                backdropRoot: AnyView(backdrop()),
+                foregroundRoot: AnyView(foreground())
+            )
         } else {
-            primaryHost?.rootView = backdropRoot
-            companionHost?.rootView = foregroundRoot
             applyExactFrame(targetFrame)
         }
 
@@ -145,7 +225,7 @@ final class LockScreenIslandPanelController {
             companion.alphaValue = 0.0
         }
 
-        // Force synchronous AppKit + SwiftUI layout & backing display before the panel ever becomes visible.
+        // Force synchronous AppKit + SwiftUI layout & backing display before the panel becomes visible.
         applyExactFrame(targetFrame)
         forceLayoutAndFlush(primary: primary, companion: companion)
 
@@ -160,7 +240,7 @@ final class LockScreenIslandPanelController {
             }
         }
 
-        // Order primary first, then companion +1 immediately above it (still alpha=0 on cold mount).
+        // Order primary first, then companion +1 immediately above it (still alpha=0 on mount).
         primary.orderFrontRegardless()
         companion.orderFrontRegardless()
 
@@ -174,7 +254,7 @@ final class LockScreenIslandPanelController {
         }
 
         // Re-assert exact frame after orderFront in case WindowServer adjusted bounds on space entry,
-        // flush the backing layer tree, then reveal atomically.
+        // flush the backing layer tree, invalidate WindowServer shadow, then reveal atomically in <=1 frame.
         if primary.frame != targetFrame || companion.frame != targetFrame {
             applyExactFrame(targetFrame)
             forceLayoutAndFlush(primary: primary, companion: companion)
@@ -182,29 +262,58 @@ final class LockScreenIslandPanelController {
 
         primary.alphaValue = 1.0
         companion.alphaValue = 1.0
+        primary.invalidateShadow()
         CATransaction.commit()
         CATransaction.flush()
 
         return diagnostics()
     }
 
+    /// Switches between standard lock-screen panel frame (`<= 96 pt`) and expanded modal frame (`345x175+`)
+    /// without losing top-center notch anchor alignment.
+    func setExpandedFrameEnabled(_ enabled: Bool) {
+        guard isUsingExpandedFrame != enabled else { return }
+        isUsingExpandedFrame = enabled
+        let targetFrame = activeWindowFrame(for: currentMetrics)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyExactFrame(targetFrame)
+        if let primary = primaryPanel, let companion = companionPanel, isVisible {
+            forceLayoutAndFlush(primary: primary, companion: companion)
+            primary.invalidateShadow()
+        }
+        CATransaction.commit()
+        CATransaction.flush()
+    }
+
+    /// Requests WindowServer to refresh the standard window shadow after dynamic pill-silhouette geometry updates.
+    func invalidatePrimaryShadow() {
+        guard let primary = primaryPanel, primary.isVisible else { return }
+        primary.invalidateShadow()
+    }
+
     /// Updates frames when screen parameters change (e.g., plugging/unplugging an external display).
     func updateMetrics(_ metrics: LockScreenIslandMetrics) {
         currentMetrics = metrics
+        let targetFrame = activeWindowFrame(for: metrics)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        applyExactFrame(metrics.panelWindowFrame)
+        applyExactFrame(targetFrame)
         if let primary = primaryPanel, let companion = companionPanel {
             forceLayoutAndFlush(primary: primary, companion: companion)
             if attachToCGSSpace && isVisible {
                 _ = spaceManager.attach(windows: [primary, companion])
+            }
+            if primary.isVisible {
+                primary.invalidateShadow()
             }
         }
         CATransaction.commit()
         CATransaction.flush()
     }
 
-    /// Immediately orders both panels off screen and detaches them from the CGS space.
+    /// Immediately orders both panels off screen in <=1 frame and detaches them from the CGS space.
+    /// Keeps prewarmed panel instances alive in memory so subsequent locks remain warm (<=20 ms consistency).
     func hideImmediately() {
         if let primary = primaryPanel, let companion = companionPanel {
             CATransaction.begin()
@@ -219,6 +328,7 @@ final class LockScreenIslandPanelController {
             CATransaction.commit()
             CATransaction.flush()
         }
+        isUsingExpandedFrame = false
     }
 
     /// Releases windows and tears down the underlying CGS space cleanly.
@@ -232,6 +342,7 @@ final class LockScreenIslandPanelController {
         primaryPanel = nil
         companionHost = nil
         primaryHost = nil
+        isPrewarmed = false
         _ = spaceManager.teardown()
     }
 
@@ -246,19 +357,28 @@ final class LockScreenIslandPanelController {
             spaceID: spaceManager.activeSpaceID,
             spaceAbsoluteLevel: spaceManager.absoluteLevel,
             anchorMode: currentMetrics.anchorMode,
-            windowFrame: primary.frame
+            windowFrame: primary.frame,
+            primaryHasWindowShadow: primary.hasShadow,
+            companionHasWindowShadow: companion.hasShadow,
+            wasPrewarmed: isPrewarmed
         )
     }
 
     // MARK: - Private Construction
+
+    private func activeWindowFrame(for metrics: LockScreenIslandMetrics) -> CGRect {
+        isUsingExpandedFrame ? metrics.expandedPanelWindowFrame : metrics.panelWindowFrame
+    }
 
     private func buildPanels(
         frame: CGRect,
         backdropRoot: AnyView,
         foregroundRoot: AnyView
     ) {
-        let primary = makePanel(frame: frame, level: Self.shieldingLevel)
-        let companion = makePanel(frame: frame, level: Self.companionShieldingLevel)
+        // Primary silhouette panel uses standard WindowServer window shadow (`hasShadow = true`, Report 67 §2);
+        // companion foreground glyph panel disables window shadow (`hasShadow = false`) so glyphs do not double-cast.
+        let primary = makePanel(frame: frame, level: Self.shieldingLevel, hasShadow: true)
+        let companion = makePanel(frame: frame, level: Self.companionShieldingLevel, hasShadow: false)
 
         let pHost = makeHostView(rootView: backdropRoot, size: frame.size)
         let cHost = makeHostView(rootView: foregroundRoot, size: frame.size)
@@ -276,10 +396,18 @@ final class LockScreenIslandPanelController {
 
     private func applyExactFrame(_ frame: CGRect) {
         let localBounds = CGRect(origin: .zero, size: frame.size)
-        primaryPanel?.setFrame(frame, display: false)
-        companionPanel?.setFrame(frame, display: false)
-        primaryHost?.frame = localBounds
-        companionHost?.frame = localBounds
+        if primaryPanel?.frame != frame {
+            primaryPanel?.setFrame(frame, display: false)
+        }
+        if companionPanel?.frame != frame {
+            companionPanel?.setFrame(frame, display: false)
+        }
+        if primaryHost?.frame != localBounds {
+            primaryHost?.frame = localBounds
+        }
+        if companionHost?.frame != localBounds {
+            companionHost?.frame = localBounds
+        }
     }
 
     private func forceLayoutAndFlush(primary: NonActivatingLockPanel, companion: NonActivatingLockPanel) {
@@ -291,7 +419,7 @@ final class LockScreenIslandPanelController {
         companion.displayIfNeeded()
     }
 
-    private func makePanel(frame: CGRect, level: Int) -> NonActivatingLockPanel {
+    private func makePanel(frame: CGRect, level: Int, hasShadow: Bool) -> NonActivatingLockPanel {
         let panel = NonActivatingLockPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -303,7 +431,7 @@ final class LockScreenIslandPanelController {
         panel.collectionBehavior = Self.lockScreenCollectionBehavior
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false
+        panel.hasShadow = hasShadow
         panel.ignoresMouseEvents = true
         panel.acceptsMouseMovedEvents = false
         panel.hidesOnDeactivate = false
@@ -322,6 +450,7 @@ final class LockScreenIslandPanelController {
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         host.layer?.masksToBounds = false
+        host.layer?.shadowOpacity = 0.0
         host.frame = CGRect(origin: .zero, size: size)
         host.autoresizingMask = [.width, .height]
         return host

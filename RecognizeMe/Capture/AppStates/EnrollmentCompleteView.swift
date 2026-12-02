@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  EnrollmentCompleteView.swift
 //  RecognizeMe
@@ -10,7 +11,7 @@ import SwiftUI
 
 struct EnrollmentCompleteView: View {
     let usedFewerAngles: Bool
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     var isAlternateFace: Bool = false
     var onDone: () -> Void = {}
     var onSetUpAgain: () -> Void = {}

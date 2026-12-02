@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  NotchPanelShape.swift
 //  RecognizeMe
@@ -8,7 +9,7 @@
 
 import SwiftUI
 
-struct NotchPanelShape: Shape {
+nonisolated struct NotchPanelShape: Shape {
     var bodyWidth: CGFloat
     var height: CGFloat
     var earRadius: CGFloat

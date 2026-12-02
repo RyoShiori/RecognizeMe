@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # RecognizeMe PKG postinstall script:
 #   1. Fixes ownership, permissions, and strips quarantine attributes on `/Applications/RecognizeMe.app`
 #      and `/Library/PreferencePanes/RecognizeMe.prefPane`.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LAUIBreathingEngine.swift
 //  RecognizeMe
@@ -614,15 +615,6 @@ nonisolated struct LAUIBreathingSample: Equatable, Sendable {
             blue: CGFloat(srgbColor.z),
             alpha: CGFloat(srgbColor.w)
         )
-    }
-
-    /// Perspective `CATransform3D` derived from the quaternion.
-    func wobbleTransform3D(maxTiltRadians: Double = 0.22) -> CATransform3D {
-        var t = CATransform3DIdentity
-        t.m34 = -1.0 / 240.0
-        t = CATransform3DRotate(t, CGFloat(tiltYRadians * maxTiltRadians), 0, 1, 0)
-        t = CATransform3DRotate(t, CGFloat(tiltXRadians * maxTiltRadians), 1, 0, 0)
-        return t
     }
 }
 

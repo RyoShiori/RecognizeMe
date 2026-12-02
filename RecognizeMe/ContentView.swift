@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  ContentView.swift
 //  RecognizeMe
@@ -47,17 +48,8 @@ struct ContentView: View {
         )
     }
 
-    static func resolveEnvironmentLanguage() -> TutorialStrings.Language? {
-        guard let override = L10n.environmentLocaleOverride else {
-            return nil
-        }
-        if override == .english {
-            return .english
-        }
-        if override == .chineseSimplified {
-            return .chineseSimplified
-        }
-        return nil
+    static func resolveEnvironmentLanguage() -> AppLocaleOverride? {
+        L10n.environmentLocaleOverride
     }
 
     static func resolveInitialTutorialPage() -> TutorialPage {
@@ -98,8 +90,9 @@ struct ContentView: View {
                         coordinator.startCapture()
                     },
                     onCancel: {
+                        let win = coordinator.hostAppWindow ?? NSApplication.shared.keyWindow
                         coordinator.shutdown()
-                        NSApplication.shared.keyWindow?.close()
+                        win?.close()
                     }
                 )
                 .transition(.opacity)
@@ -114,8 +107,9 @@ struct ContentView: View {
                     language: coordinator.language,
                     isAlternateFace: coordinator.enrollmentTarget.isAlternate,
                     onDone: {
+                        let win = coordinator.hostAppWindow ?? NSApplication.shared.keyWindow
                         coordinator.shutdown()
-                        NSApplication.shared.keyWindow?.close()
+                        win?.close()
                     },
                     onSetUpAgain: {
                         coordinator.setUpAgainForCurrentRole()

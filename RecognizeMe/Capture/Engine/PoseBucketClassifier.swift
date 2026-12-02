@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  PoseBucketClassifier.swift
 //  RecognizeMe
@@ -22,7 +23,7 @@ nonisolated struct PoseBucketClassifier: Sendable {
         .northEast: PoseAngleBounds(pitchRange: -35.0...(-15.0), yawRange: 15.0...45.0),
         .east:      PoseAngleBounds(pitchRange: -15.0...15.0,  yawRange: 20.0...45.0),
         .southEast: PoseAngleBounds(pitchRange: 15.0...35.0,   yawRange: 15.0...45.0),
-        .south:     PoseAngleBounds(pitchRange: 10.0...20.0,   yawRange: -15.0...15.0),
+        .south:     PoseAngleBounds(pitchRange: 10.0...35.0,   yawRange: -15.0...15.0),
         .southWest: PoseAngleBounds(pitchRange: 15.0...35.0,   yawRange: -45.0...(-15.0)),
         .west:      PoseAngleBounds(pitchRange: -15.0...15.0,  yawRange: -45.0...(-20.0)),
         .northWest: PoseAngleBounds(pitchRange: -35.0...(-15.0), yawRange: -45.0...(-15.0)),

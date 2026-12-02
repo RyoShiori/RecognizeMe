@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  AuthenticationSession.swift
 //  RecognizeMe
@@ -71,6 +72,13 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
     ) async -> Bool {
         let readiness = await adjudicator.syncState()
         guard case .ready = readiness, matcher.provider.isAvailable else {
+            onResult(.precheckFailure(readiness))
+            return false
+        }
+        guard matcher.isAntiSpoofingReady else {
+            matcher.recordAntiSpoofingUnavailableAudit(
+                context: "AuthenticationSession.start refused because neural PAD model is unavailable."
+            )
             onResult(.precheckFailure(readiness))
             return false
         }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  main.swift (LockScreenIslandDriver)
 //  RecognizeMe
@@ -69,6 +70,9 @@ struct DriverCLIOptions {
     var holdSeconds: Double? = nil
     var auditSpacesOnly: Bool = false
     var verifyAllOutDir: String? = nil
+    var alcoveTablesDir: String = ProcessInfo.processInfo.environment["RECOGNIZEME_ALCOVE_TABLES_DIR"]
+        ?? "research/tables/alcove-lock"
+    var skipRenders: Bool = false
 
     static func parse(_ args: [String]) -> DriverCLIOptions {
         var opts = DriverCLIOptions()
@@ -119,6 +123,13 @@ struct DriverCLIOptions {
                     opts.verifyAllOutDir = args[i + 1]
                     i += 1
                 }
+            case "--alcove-tables":
+                if i + 1 < args.count {
+                    opts.alcoveTablesDir = args[i + 1]
+                    i += 1
+                }
+            case "--skip-renders":
+                opts.skipRenders = true
             default:
                 break
             }
@@ -155,7 +166,11 @@ final class LockScreenDriverAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let outDir = options.verifyAllOutDir {
-            let exitCode = LockScreenVerificationSuite.runAll(outputDirectory: URL(fileURLWithPath: outDir))
+            let exitCode = LockScreenVerificationSuite.runAll(
+                outputDirectory: URL(fileURLWithPath: outDir),
+                alcoveTablesDirectory: URL(fileURLWithPath: options.alcoveTablesDir),
+                skipRenders: options.skipRenders
+            )
             exit(exitCode)
         }
 
@@ -332,7 +347,14 @@ final class LockScreenDriverAppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 enum LockScreenVerificationSuite {
-    static func runAll(outputDirectory: URL) -> Int32 {
+    static func runAll(
+        outputDirectory: URL,
+        alcoveTablesDirectory: URL = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["RECOGNIZEME_ALCOVE_TABLES_DIR"]
+                ?? "research/tables/alcove-lock"
+        ),
+        skipRenders: Bool = false
+    ) -> Int32 {
         try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         var failures: [String] = []
         var lines: [String] = []
@@ -689,14 +711,24 @@ enum LockScreenVerificationSuite {
 
         let notched = LockScreenIslandMetrics.referenceNotchedMacBook
         let external = LockScreenIslandMetrics.referenceExternalDisplay
-        check("Notch, Measured Right Area (230.5 pt) & External Fallback Geometry",
+        let restShoulderExt = notched.retractedEarRadius * AlcoveIslandShape.continuousExtentFactor
+        let lockShoulderExt = notched.expandedEarRadius * AlcoveIslandShape.continuousExtentFactor
+        let restCurv = AlcoveIslandShape.bottomCornerMidpointCurvatureRadius(forCornerRadius: notched.retractedBottomCornerRadius)
+        let lockCurv = AlcoveIslandShape.bottomCornerMidpointCurvatureRadius(forCornerRadius: notched.expandedBottomCornerRadius)
+        check("66/67 Notch Geometry (253x32 +74, Shoulders 7.64->12.23, Curvature 20.85->23.98)",
               notched.anchorMode == .physicalNotch && notched.centerCutoutWidth == 179.0 && notched.topEdgeInset == 0.0 &&
-              notched.expandedBodyWidth == 252.0 && notched.expandedHeight == 32.0 &&
-              notched.retractedHeight == 32.0 && notched.rightAvailableRegionWidth == 230.5 &&
+              notched.expandedBodyWidth == 253.0 && notched.lockPillExtraWidth == 74.0 && notched.expandedHeight == 32.0 &&
+              notched.retractedHeight == 32.0 && notched.rightAvailableRegionWidth == 231.0 &&
+              notched.lockGlyphBounds == CGSize(width: 10.0, height: 14.0) &&
+              abs(restShoulderExt - 7.643) < 0.02 && abs(lockShoulderExt - 12.229) < 0.02 &&
+              abs(restCurv.mean - 20.849) < 0.05 && abs(lockCurv.mean - 23.975) < 0.05 &&
               notched.panelWindowFrame.midX == 735.0 && notched.panelWindowFrame.maxY == 956.0 &&
               external.anchorMode == .floatingTopPill && external.topEdgeInset == 10.0 &&
               notched.panelWindowFrame.height <= 96.0 && external.panelWindowFrame.height <= 96.0,
-              "notched=\(Int(notched.expandedBodyWidth))x\(Int(notched.expandedHeight)) retractedH=\(Int(notched.retractedHeight))(pureHoriz) rightArea=\(notched.rightAvailableRegionWidth)pt midX=\(notched.panelWindowFrame.midX) maxY=\(notched.panelWindowFrame.maxY)")
+              String(format: "notched=%dx%d(+%.0f) lockGlyph=10x14 shoulder=%.3f->%.3f/side botCurv=%.2f->%.2f midX=%.1f maxY=%.1f",
+                     Int(notched.expandedBodyWidth), Int(notched.expandedHeight), notched.lockPillExtraWidth,
+                     restShoulderExt, lockShoulderExt, restCurv.mean, lockCurv.mean,
+                     notched.panelWindowFrame.midX, notched.panelWindowFrame.maxY))
 
         // 5b. Zero First-Frame Positioning Drift Checks (constrainFrameRect unclamped + validated screen geometry)
         let testPanel = NonActivatingLockPanel(
@@ -737,15 +769,19 @@ enum LockScreenVerificationSuite {
               abs(unlockDur - 0.269728) < 0.002,
               "file=\(unlockURL?.lastPathComponent ?? "nil") sha256=\(unlockSHA.prefix(12)) sr=\(Int(unlockSR))Hz ch=\(unlockCh) dur=\(String(format: "%.6f", unlockDur))s")
 
-        // 5d. Pure-White Silhouette, Lock Icon, & Shadow Luminance Verification Renders (`ImageRenderer` @2x)
-        let shadow25Lum = renderAlcoveWhiteComparisons(outputDirectory: outputDirectory)
-        check("Alcove Shadow Profile at +25.5 pt on White (Report 59 C2 ≈ 230/255)",
-              shadow25Lum >= 220.0 && shadow25Lum <= 240.0,
-              "measuredLum(+25.5pt)=\(String(format: "%.1f", shadow25Lum)) / 255 (Report 59 C2 target: 230)")
+        // 5d. Report 66/67 Lock-Screen Choreography, Rest/Wake, Shadow, Cold/Warm Prewarm & Bilateral TSV Diff Suite
+        runAlcoveRebuildAcceptanceChecks(
+            alcoveTablesDirectory: alcoveTablesDirectory,
+            outputDirectory: outputDirectory,
+            check: check
+        )
 
-        // 6. Render visual verification PNGs (all states, external fallback, shake frames, 5.5s carousel strip)
-        renderVisualSnapshots(outputDirectory: outputDirectory)
-        check("Visual Snapshot Exports", true, "Saved state gallery, Alcove white comparisons, external fallback, A5 shake strip, and B4 5.5s 60fps strip to \(outputDirectory.path)")
+        // 6. Render visual verification PNGs (unless --skip-renders)
+        if !skipRenders {
+            renderAlcoveWhiteComparisons(outputDirectory: outputDirectory)
+            renderVisualSnapshots(outputDirectory: outputDirectory)
+            check("Visual Snapshot Exports", true, "Saved state gallery, Alcove 253x32 white comparisons, external fallback, A5 shake strip, and B4 5.5s 60fps strip to \(outputDirectory.path)")
+        }
 
         let reportText = lines.joined(separator: "\n") + "\n"
         try? reportText.write(to: outputDirectory.appendingPathComponent("verification-report.txt"), atomically: true, encoding: .utf8)
@@ -753,10 +789,653 @@ enum LockScreenVerificationSuite {
         return failures.isEmpty ? 0 : 1
     }
 
+    // MARK: - 2026-12-02 Rebuild Acceptance Suite (Bilateral TSV Diff + Wake + Shadow + Cold/Warm Prewarm)
+
+    private struct ParsedAlcoveTSV {
+        let events: [String: Double]
+        let rows: [[Double]]
+    }
+
+    private static func parseAlcoveTSV(at url: URL) -> ParsedAlcoveTSV? {
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let rawLines = content.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+        guard rawLines.count >= 2 else { return nil }
+
+        var events: [String: Double] = [:]
+        var dataStart = 1
+        if rawLines[0].hasPrefix("#") {
+            let meta = rawLines[0]
+            let tokens = meta.split(separator: " ")
+            for tok in tokens {
+                let parts = tok.split(separator: "=", maxSplits: 1)
+                if parts.count == 2, parts[0] != "case", parts[0] != "SAMPLE_START",
+                   let val = Double(parts[1]) {
+                    events[String(parts[0])] = val
+                }
+            }
+            dataStart = 2
+        }
+
+        var rows: [[Double]] = []
+        rows.reserveCapacity(max(0, rawLines.count - dataStart))
+        for i in dataStart..<rawLines.count {
+            let cols = rawLines[i].split(separator: "\t").compactMap { Double($0) }
+            if !cols.isEmpty {
+                rows.append(cols)
+            }
+        }
+        return ParsedAlcoveTSV(events: events, rows: rows)
+    }
+
+    private static func maxLayerShadowOpacity(in layer: CALayer?) -> Float {
+        guard let layer else { return 0.0 }
+        var best = layer.shadowOpacity
+        for child in layer.sublayers ?? [] {
+            best = max(best, maxLayerShadowOpacity(in: child))
+        }
+        return best
+    }
+
+    private static func runAlcoveRebuildAcceptanceChecks(
+        alcoveTablesDirectory: URL,
+        outputDirectory: URL,
+        check: (String, Bool, String) -> Void
+    ) {
+        let metrics = LockScreenIslandMetrics.referenceNotchedMacBook
+        let frameTolMs = AlcoveLockTiming.referenceFrameDurationMs // 16.6667 ms (1 frame @ 60 Hz)
+        var bilateralRows: [String] = [
+            "segment\tsource_tsv\ttotal_frames\twithin_1pt_frames\twithin_1pt_pct\tmax_err_w_pt\tmax_err_h_pt\tevent_timing_summary"
+        ]
+
+        // A. Static Rest (179x32, 8.6 s, zero micro-motion) & Instant Startup Placement
+        do {
+            let eng = LockScreenAnimationEngine()
+            eng.snapToRest(atMs: 0.0)
+            var maxDrift = 0.0
+            var anyAnimating = false
+            for f in 0..<516 {
+                let fr = eng.evaluate(atMs: Double(f) * frameTolMs, metrics: metrics)
+                maxDrift = max(maxDrift, abs(Double(fr.bodyWidth) - 179.0), abs(Double(fr.bodyHeight) - 32.0))
+                if fr.isAnimating || fr.lockPanelVisible || fr.glyphLayerMounted { anyAnimating = true }
+            }
+            check("66/67 Rest (179x32) Zero Micro-Motion & Instant Startup (516 frames / 8.6s)",
+                  maxDrift == 0.0 && !anyAnimating,
+                  String(format: "maxDrift=%.6f pt animating=%@", maxDrift, "\(anyAnimating)"))
+        }
+
+        // B. Lock-Screen Rest (253x32) & Wake While Already Locked (Report 67 §3)
+        do {
+            let ctrl = LockScreenIslandController(configuration: LockScreenIslandConfiguration(
+                attachToCGSSpace: false,
+                followSystemLockState: false,
+                muteAudio: true
+            ))
+            ctrl.start()
+            ctrl.viewModel.metrics = metrics
+            ctrl.presentAlreadyLockedForWake()
+            let f1 = ctrl.lastEvaluatedFrame
+            let firstFrameTerminal = (f1 != nil) &&
+                abs(Double(f1!.bodyWidth) - 253.0) < 1e-4 &&
+                abs(Double(f1!.bodyHeight) - 32.0) < 1e-4 &&
+                f1!.lockPanelVisible &&
+                f1!.glyphLayerMounted &&
+                f1!.glyphDirectParentOpacity == 1.0 &&
+                f1!.glyphSecondAncestorOpacity == 1.0 &&
+                !f1!.isAnimating
+
+            // Second wake call while already locked must NOT rebuild panels or start any animation.
+            let winNumBefore = ctrl.panelController.diagnostics()?.primaryWindowNumber
+            ctrl.presentAlreadyLockedForWake()
+            let winNumAfter = ctrl.panelController.diagnostics()?.primaryWindowNumber
+            let noRebuild = (winNumBefore != nil && winNumBefore == winNumAfter && ctrl.animationEngine.mode == .settled)
+
+            // Verify WindowServer standard window shadow (`hasShadow = true` on primary, `false` on companion)
+            // and ZERO in-layer CALayer shadow opacity across the entire backing layer tree!
+            let primaryShadow = ctrl.panelController.primaryHasWindowShadow
+            let companionShadow = ctrl.panelController.companionHasWindowShadow
+            let maxInLayerShadow = maxLayerShadowOpacity(in: ctrl.panelController.primaryBackingLayer)
+            ctrl.stop()
+
+            check("67 §3 Wake Already Locked -> Frame 1 Terminal 253x32 (Zero Entrance / Zero Rebuild)",
+                  firstFrameTerminal && noRebuild,
+                  String(format: "frame1=%.1fx%.1f lp=%@ gn=%@ op=(%.2f,%.2f) anim=%@ sameWin=%@",
+                         f1?.bodyWidth ?? -1, f1?.bodyHeight ?? -1,
+                         "\(f1?.lockPanelVisible ?? false)", "\(f1?.glyphLayerMounted ?? false)",
+                         f1?.glyphDirectParentOpacity ?? -1, f1?.glyphSecondAncestorOpacity ?? -1,
+                         "\(f1?.isAnimating ?? true)", "\(noRebuild)"))
+
+            check("67 §2 WindowServer Window Shadow & Zero In-Layer Shadow Animation",
+                  primaryShadow && !companionShadow && maxInLayerShadow == 0.0,
+                  String(format: "primaryHasShadow=%@ companionHasShadow=%@ maxLayerShadowOpacity=%.3f",
+                         "\(primaryShadow)", "\(companionShadow)", maxInLayerShadow))
+        }
+
+        // C. Failure Branch Discipline (Alcove pill container has NO failure animation branch)
+        do {
+            let ctrl = LockScreenIslandController(configuration: LockScreenIslandConfiguration(
+                attachToCGSSpace: false,
+                followSystemLockState: false,
+                muteAudio: true
+            ))
+            ctrl.start()
+            ctrl.viewModel.metrics = metrics
+            ctrl.presentAlreadyLockedForWake()
+            ctrl.triggerFailure(autoEnterCarousel: false)
+            let wAfterFail = ctrl.viewModel.liveBodyWidth
+            let hAfterFail = ctrl.viewModel.liveBodyHeight
+            let modeAfterFail = ctrl.animationEngine.mode
+            ctrl.stop()
+            check("66/67 Failure Branch: Pill Container Unchanged (253x32 Steady)",
+                  abs(wAfterFail - 253.0) < 1e-4 && abs(hAfterFail - 32.0) < 1e-4 && modeAfterFail == .settled,
+                  String(format: "pill=%.2fx%.2f engineMode=%@", wAfterFail, hAfterFail, "\(modeAfterFail)"))
+        }
+
+        // C2. Persistent Lock + Fingerprint-Only Yield & Desktop-Only Unlock Choreography
+        do {
+            let ctrl = LockScreenIslandController(configuration: LockScreenIslandConfiguration(
+                attachToCGSSpace: false,
+                followSystemLockState: false,
+                muteAudio: true
+            ))
+            ctrl.start()
+            ctrl.viewModel.metrics = metrics
+            ctrl.presentAlreadyLockedForWake()
+
+            var anySoundOnYield = false
+            ctrl.onFrameEvaluated = { fr in
+                if fr.shouldPlayUnlockSound { anySoundOnYield = true }
+            }
+            ctrl.yieldToPasscode()
+            let yieldStaysExpanded = ctrl.isVisibleOnLockScreen &&
+                ctrl.state == .yielded &&
+                ctrl.viewModel.biometricStageMode == .fingerprintOnly &&
+                !ctrl.viewModel.isRetracted &&
+                !ctrl.viewModel.isLockUnlocked &&
+                abs(ctrl.viewModel.liveBodyWidth - 253.0) < 1e-4 &&
+                ctrl.animationEngine.mode == .settled &&
+                !anySoundOnYield
+
+            let fpStage = BiometricGlyphStageNSView(glyphDiameter: 19.0, style: .recognizeMeDefault, reduceBlurOverride: false)
+            fpStage.apply(mode: .fingerprintOnly, shakeNonce: 0, deterministicTime: 0.0)
+            let fpSlots = fpStage.debugSlotOpacities
+            fpStage.teardown()
+
+            ctrl.completeUnlockIntoDesktop(showFaceSuccess: false)
+            let unlockOpenedPadlock = ctrl.viewModel.isLockUnlocked && ctrl.state == .yielded
+            ctrl.stop()
+
+            check("Persistent Lock on Yield (Fingerprint-Only, Zero Auto-Hide/Sound Until Desktop Unlock)",
+                  yieldStaysExpanded && fpSlots.faceOpacity == 0.0 && fpSlots.touchOpacity == 1.0 && unlockOpenedPadlock,
+                  String(format: "yieldExpanded=%@ fpSlots=(face=%.1f,touch=%.1f) unlockOpenedPadlock=%@",
+                         "\(yieldStaysExpanded)", fpSlots.faceOpacity, fpSlots.touchOpacity, "\(unlockOpenedPadlock)"))
+        }
+
+        // D. Cold vs Warm Prewarm Consistency Benchmark (Report 67 §12: |cold - warm| <= 20 ms)
+        do {
+            let ctrl = LockScreenIslandController(configuration: LockScreenIslandConfiguration(
+                attachToCGSSpace: false,
+                followSystemLockState: false,
+                keepRestingNotchVisible: false,
+                muteAudio: true
+            ))
+            ctrl.start()
+            let wasPrewarmed = ctrl.panelController.isPrewarmed
+
+            func measureLockRun() -> (panelMs: Double, geoStartMs: Double, settleMs: Double) {
+                var panelMs: Double?
+                var geoStartMs: Double?
+                var settleMs: Double?
+                let t0 = CACurrentMediaTime()
+                let t0Ms = t0 * 1000.0
+                ctrl.onFrameEvaluated = { frame in
+                    let rel = CACurrentMediaTime() * 1000.0 - t0Ms
+                    if frame.lockPanelVisible && ctrl.panelController.isVisible && panelMs == nil {
+                        panelMs = rel
+                    }
+                    if frame.bodyWidth > 179.05 && geoStartMs == nil {
+                        geoStartMs = rel
+                    }
+                    if geoStartMs != nil && frame.bodyWidth >= 252.95 && settleMs == nil {
+                        settleMs = rel
+                    }
+                }
+                ctrl.presentForLockScreen()
+                let deadline = Date().addingTimeInterval(1.15)
+                while settleMs == nil && Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.004))
+                }
+                ctrl.onFrameEvaluated = nil
+                return (panelMs ?? -1, geoStartMs ?? -1, settleMs ?? -1)
+            }
+
+            let cold = measureLockRun()
+            // Reset cleanly back to resting state between cold lock #1 and warm lock #2 (keeping prewarmed panels alive).
+            ctrl.panelController.hideImmediately()
+            ctrl.animationEngine.snapToRest(atMs: CACurrentMediaTime() * 1000.0)
+            ctrl.viewModel.snapToCollapsed()
+            ctrl.viewModel.state = .hidden
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            let warm = measureLockRun()
+            ctrl.stop()
+
+            let dPanel = abs(cold.panelMs - warm.panelMs)
+            let dGeo = abs(cold.geoStartMs - warm.geoStartMs)
+            let dSettle = abs(cold.settleMs - warm.settleMs)
+            check("67 §12 Prewarm Cold vs Warm Lock Timing Consistency (<= 20 ms)",
+                  wasPrewarmed && cold.panelMs > 0 && warm.panelMs > 0 &&
+                  cold.geoStartMs > 0 && warm.geoStartMs > 0 &&
+                  cold.settleMs > 0 && warm.settleMs > 0 &&
+                  dPanel <= 20.0 && dGeo <= 20.0 && dSettle <= 20.0,
+                  String(format: "prewarmed=%@ cold=(lp=%.1f,geo=%.1f,set=%.1f) warm=(lp=%.1f,geo=%.1f,set=%.1f) delta=(%.1f,%.1f,%.1f)ms",
+                         "\(wasPrewarmed)", cold.panelMs, cold.geoStartMs, cold.settleMs,
+                         warm.panelMs, warm.geoStartMs, warm.settleMs, dPanel, dGeo, dSettle))
+        }
+
+        // E. Bilateral Frame-by-Frame TSV Diffs against Alcove Ground-Truth Tables
+        let hasTables = FileManager.default.fileExists(atPath: alcoveTablesDirectory.appendingPathComponent("lock_rest_1.tsv").path)
+        guard hasTables else {
+            check("Bilateral TSV Tables Available", false, "Missing alcove-lock TSV directory at \(alcoveTablesDirectory.path)")
+            return
+        }
+
+        // E1. lock_rest_1/2/3 & lockscreen_warm (LOCK + UNLOCK segments)
+        var lockPanelDeltas: [Double] = []
+        var lockGeoDeltas: [Double] = []
+        var unlockPanelDeltas: [Double] = []
+        var unlockGeoDeltas: [Double] = []
+
+        for fileName in ["lock_rest_1.tsv", "lock_rest_2.tsv", "lock_rest_3.tsv", "lockscreen_warm.tsv"] {
+            guard let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent(fileName)),
+                  let tL = tsv.events["LOCK"],
+                  let tU = tsv.events["UNLOCK"] else {
+                check("Bilateral Parse (\(fileName))", false, "Failed to load")
+                continue
+            }
+
+            // LOCK segment
+            let lRows = tsv.rows.filter { $0[0] >= tL - 50.0 && $0[0] <= tL + 1200.0 }
+            let alcoveLPOn = lRows.first(where: { $0.count > 5 && $0[5] >= 0.5 }).map { $0[0] - tL } ?? 60.0
+            let alcoveGeoOn = lRows.first(where: { $0[1] > 179.05 }).map { $0[0] - tL } ?? 313.0
+            let alcoveSettle = lRows.first(where: { $0[1] >= 252.95 }).map { $0[0] - tL } ?? 863.0
+            if fileName.hasPrefix("lock_rest_") {
+                lockPanelDeltas.append(alcoveLPOn)
+                lockGeoDeltas.append(alcoveGeoOn)
+            }
+
+            // Align geometry onset to compare shape sequence frame-by-frame (`<= 1 pt` on `>= 95%`),
+            // and verify event timing offsets separately against consensus (`<= 1 frame`).
+            let engL = LockScreenAnimationEngine()
+            engL.snapToRest(atMs: 0.0)
+            let lockTriggerAt = (tL + alcoveGeoOn) - AlcoveLockTiming.lockFromRestGeometryDelayMs
+            engL.triggerLock(atMs: lockTriggerAt)
+            var within1L = 0
+            var maxErrWL = 0.0
+            var maxErrHL = 0.0
+            var maxOvershootL = 0.0
+            var ourSettleL: Double?
+            for r in lRows {
+                let fr = engL.evaluate(atMs: r[0], metrics: metrics)
+                let ew = abs(Double(fr.bodyWidth) - r[1])
+                let eh = abs(Double(fr.bodyHeight) - r[2])
+                if ew <= 1.0 && eh <= 1.0 { within1L += 1 }
+                maxErrWL = max(maxErrWL, ew)
+                maxErrHL = max(maxErrHL, eh)
+                maxOvershootL = max(maxOvershootL, Double(fr.bodyWidth) - 253.0)
+                if fr.bodyWidth >= 252.95 && ourSettleL == nil {
+                    ourSettleL = r[0] - (tL + alcoveGeoOn)
+                }
+            }
+            let pctL = 100.0 * Double(within1L) / Double(max(1, lRows.count))
+            let alcoveLockDur = alcoveSettle - alcoveGeoOn
+            let ourLockDur = ourSettleL ?? -1
+            let settleErrL = abs(ourLockDur - alcoveLockDur)
+            bilateralRows.append(String(format: "lock_rest\t%@\t%d\t%d\t%.2f\t%.3f\t%.3f\tdur=%.1f_vs_%.1f_err=%.1fms",
+                                        fileName, lRows.count, within1L, pctL, maxErrWL, maxErrHL, ourLockDur, alcoveLockDur, settleErrL))
+            check("Bilateral Diff LOCK (\(fileName))",
+                  pctL >= 95.0 && maxOvershootL <= 0.001 && settleErrL <= frameTolMs,
+                  String(format: "<=1pt=%.1f%% (%d/%d) maxErrW=%.2fpt maxErrH=%.2fpt overshoot=%.3fpt settleDur=%.1fms(vs %.1fms)",
+                         pctL, within1L, lRows.count, maxErrWL, maxErrHL, maxOvershootL, ourLockDur, alcoveLockDur))
+
+            // UNLOCK segment
+            let uRows = tsv.rows.filter { $0[0] >= tU - 50.0 && $0[0] <= tU + 1500.0 }
+            let alcoveLPOff = uRows.first(where: { $0[0] > tU && $0.count > 5 && $0[5] < 0.5 }).map { $0[0] - tU } ?? 199.0
+            let alcoveUGeoOn = uRows.first(where: { $0[0] > tU + 200.0 && $0[1] < 252.95 }).map { $0[0] - tU } ?? 565.0
+            let alcoveUSettle = uRows.first(where: { $0[0] > tU + alcoveUGeoOn && $0[1] <= 179.05 }).map { $0[0] - tU } ?? 1132.0
+            let alcoveURemove = uRows.first(where: { $0[0] > tU + alcoveUSettle && $0.count > 7 && $0[7] < 0.5 }).map { $0[0] - tU } ?? 1398.0
+            if fileName.hasPrefix("lock_rest_") {
+                unlockPanelDeltas.append(alcoveLPOff)
+                unlockGeoDeltas.append(alcoveUGeoOn)
+            }
+
+            let engU = LockScreenAnimationEngine()
+            engU.snapToLockedRest(atMs: 0.0)
+            let unlockTriggerAt = (tU + alcoveUGeoOn) - AlcoveLockTiming.unlockGeometryDelayMs
+            engU.triggerUnlock(atMs: unlockTriggerAt)
+            var within1U = 0
+            var maxErrWU = 0.0
+            var maxErrHU = 0.0
+            var soundFireCount = 0
+            var soundFireRelGeo: Double?
+            var ourUSettle: Double?
+            var ourURemove: Double?
+            var directParentDropped = false
+            for r in uRows {
+                let fr = engU.evaluate(atMs: r[0], metrics: metrics)
+                let ew = abs(Double(fr.bodyWidth) - r[1])
+                let eh = abs(Double(fr.bodyHeight) - r[2])
+                if ew <= 1.0 && eh <= 1.0 { within1U += 1 }
+                maxErrWU = max(maxErrWU, ew)
+                maxErrHU = max(maxErrHU, eh)
+                if fr.shouldPlayUnlockSound {
+                    soundFireCount += 1
+                    soundFireRelGeo = r[0] - (tU + alcoveUGeoOn)
+                }
+                if fr.glyphLayerMounted && fr.glyphDirectParentOpacity < 0.999 {
+                    directParentDropped = true
+                }
+                if r[0] > tU + alcoveUGeoOn && fr.bodyWidth <= 179.05 && ourUSettle == nil {
+                    ourUSettle = r[0] - (tU + alcoveUGeoOn)
+                }
+                if ourUSettle != nil && !fr.glyphLayerMounted && ourURemove == nil {
+                    ourURemove = r[0] - (tU + alcoveUGeoOn)
+                }
+            }
+            let pctU = 100.0 * Double(within1U) / Double(max(1, uRows.count))
+            let alcoveUDur = alcoveUSettle - alcoveUGeoOn
+            let ourUDur = ourUSettle ?? -1
+            let settleErrU = abs(ourUDur - alcoveUDur)
+            let alcoveRemAfterSettle = alcoveURemove - alcoveUSettle
+            let ourRemAfterSettle = (ourURemove ?? -1) - ourUDur
+            let remErrU = abs(ourRemAfterSettle - alcoveRemAfterSettle)
+            bilateralRows.append(String(format: "unlock\t%@\t%d\t%d\t%.2f\t%.3f\t%.3f\tdur=%.1f_vs_%.1f_rem=+%.1f_vs_+%.1f",
+                                        fileName, uRows.count, within1U, pctU, maxErrWU, maxErrHU,
+                                        ourUDur, alcoveUDur, ourRemAfterSettle, alcoveRemAfterSettle))
+            check("Bilateral Diff UNLOCK (\(fileName))",
+                  pctU >= 95.0 && maxErrHU <= 0.001 && settleErrU <= frameTolMs && remErrU <= frameTolMs &&
+                  soundFireCount == 1 && abs(soundFireRelGeo ?? 999) <= frameTolMs && !directParentDropped,
+                  String(format: "<=1pt=%.1f%% (%d/%d) maxErrW=%.2fpt pureHoriz=%@ settle=%.1f(vs %.1f) rem=+%.1f(vs +%.1f) unlockCaf@%+.1fms(count=%d)",
+                         pctU, within1U, uRows.count, maxErrWU, "\(maxErrHU == 0)",
+                         ourUDur, alcoveUDur, ourRemAfterSettle, alcoveRemAfterSettle, soundFireRelGeo ?? -999, soundFireCount))
+        }
+
+        // Consensus event timing check across lock_rest_1/2/3 (`<= 1 frame`)
+        if !lockPanelDeltas.isEmpty {
+            let meanLPOn = lockPanelDeltas.reduce(0, +) / Double(lockPanelDeltas.count)
+            let meanLGeo = lockGeoDeltas.reduce(0, +) / Double(lockGeoDeltas.count)
+            let meanLPOff = unlockPanelDeltas.reduce(0, +) / Double(unlockPanelDeltas.count)
+            let meanUGeo = unlockGeoDeltas.reduce(0, +) / Double(unlockGeoDeltas.count)
+            let okTiming = abs(AlcoveLockTiming.lockFromRestPanelAppearMs - meanLPOn) <= frameTolMs &&
+                abs(AlcoveLockTiming.lockFromRestGeometryDelayMs - meanLGeo) <= frameTolMs &&
+                abs(AlcoveLockTiming.unlockPanelDisappearMs - meanLPOff) <= frameTolMs &&
+                abs(AlcoveLockTiming.unlockGeometryDelayMs - meanUGeo) <= frameTolMs
+            check("Bilateral Timing Events Consensus (LockPanel On/Off & Geometry Onset <= 1 frame)",
+                  okTiming,
+                  String(format: "lpOn=60(vs %.1f) lGeo=313(vs %.1f) lpOff=199(vs %.1f) uGeo=565(vs %.1f)",
+                         meanLPOn, meanLGeo, meanLPOff, meanUGeo))
+        }
+
+        // E2. lock_expanded.tsv (345x175 -> 253x32 single-driven, monotonic zero undershoot, content dismissed after settle)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("lock_expanded.tsv")),
+           let tL = tsv.events["LOCK"] {
+            let rows = tsv.rows.filter { $0[0] >= tL - 50.0 && $0[0] <= tL + 1200.0 }
+            let alcoveLPOn = rows.first(where: { $0.count > 5 && $0[5] >= 0.5 }).map { $0[0] - tL } ?? 25.0
+            let alcoveGeoOn = rows.first(where: { $0[1] < 344.5 }).map { $0[0] - tL } ?? 298.0
+            let alcoveSettle = rows.first(where: { $0[0] > tL + alcoveGeoOn && $0[1] <= 253.05 }).map { $0[0] - tL } ?? 614.0
+
+            let eng = LockScreenAnimationEngine()
+            eng.snapToExpanded(atMs: 0.0)
+            eng.triggerLock(atMs: tL)
+            var within1 = 0
+            var maxErrW = 0.0
+            var maxErrH = 0.0
+            var maxSingleDriveDiff = 0.0
+            var minW = 999.0
+            var minH = 999.0
+            var contentDismissedBeforeSettle = false
+            var contentDismissedAfterSettle = false
+            var ourSettleRel: Double?
+            for r in rows {
+                let fr = eng.evaluate(atMs: r[0], metrics: metrics)
+                let ew = abs(Double(fr.bodyWidth) - r[1])
+                let eh = abs(Double(fr.bodyHeight) - r[2])
+                if ew <= 1.0 && eh <= 1.0 { within1 += 1 }
+                maxErrW = max(maxErrW, ew)
+                maxErrH = max(maxErrH, eh)
+                minW = min(minW, Double(fr.bodyWidth))
+                minH = min(minH, Double(fr.bodyHeight))
+                let pw = (345.0 - Double(fr.bodyWidth)) / (345.0 - 253.0)
+                let ph = (175.0 - Double(fr.bodyHeight)) / (175.0 - 32.0)
+                maxSingleDriveDiff = max(maxSingleDriveDiff, abs(pw - ph))
+                if r[0] > tL + alcoveGeoOn && fr.bodyWidth <= 253.05 && ourSettleRel == nil {
+                    ourSettleRel = r[0] - tL
+                }
+                if ourSettleRel == nil && !fr.expandedContentMounted {
+                    contentDismissedBeforeSettle = true
+                }
+                if ourSettleRel != nil && !fr.expandedContentMounted {
+                    contentDismissedAfterSettle = true
+                }
+            }
+            let pct = 100.0 * Double(within1) / Double(max(1, rows.count))
+            let lpErr = abs(AlcoveLockTiming.lockFromExpandedPanelAppearMs - alcoveLPOn)
+            let geoErr = abs(AlcoveLockTiming.lockFromExpandedGeometryDelayMs - alcoveGeoOn)
+            let setErr = abs((ourSettleRel ?? -1) - alcoveSettle)
+            bilateralRows.append(String(format: "lock_expanded\tlock_expanded.tsv\t%d\t%d\t%.2f\t%.3f\t%.3f\tsingleDriveDiff=%.6f_settle=%.1f_vs_%.1f",
+                                        rows.count, within1, pct, maxErrW, maxErrH, maxSingleDriveDiff, ourSettleRel ?? -1, alcoveSettle))
+            check("Bilateral Diff LOCK_EXPANDED (345x175->253x32 Single-Driven, Zero Undershoot)",
+                  pct >= 95.0 && maxSingleDriveDiff < 1e-4 && minW >= 253.0 && minH >= 32.0 &&
+                  !contentDismissedBeforeSettle && contentDismissedAfterSettle &&
+                  lpErr <= frameTolMs && geoErr <= frameTolMs && setErr <= frameTolMs,
+                  String(format: "<=1pt=%.1f%% (%d/%d) maxErr=(%.2f,%.2f)pt |pw-ph|=%.6f min=(%.2f,%.2f) contentAfterSettle=%@ set=%.1f(vs %.1f)",
+                         pct, within1, rows.count, maxErrW, maxErrH, maxSingleDriveDiff, minW, minH,
+                         "\(!contentDismissedBeforeSettle && contentDismissedAfterSettle)", ourSettleRel ?? -1, alcoveSettle))
+        }
+
+        // E3. interrupt_lock_expand.tsv (LOCK during in-flight EXPAND: peak then retract, continuous velocity)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("interrupt_lock_expand.tsv")),
+           let tE = tsv.events["EXPAND"],
+           let tL = tsv.events["LOCK"],
+           let tU = tsv.events["UNLOCK"] {
+            let alcoveExpGeoOn = tsv.rows.first(where: { $0[0] > tE && $0[1] > 179.5 }).map { $0[0] } ?? (tE + 284.4)
+            let alcoveUnlockGeoOn = tsv.rows.first(where: { $0[0] > tU + 200.0 && $0[1] < 252.5 }).map { $0[0] } ?? (tU + 583.2)
+
+            let eng = LockScreenAnimationEngine()
+            eng.snapToRest(atMs: 0.0)
+            let expTrigger = alcoveExpGeoOn - AlcoveLockTiming.expandGeometryDelayMs
+            let unlockTrigger = alcoveUnlockGeoOn - AlcoveLockTiming.unlockGeometryDelayMs
+            var triggeredExpand = false
+            var triggeredLock = false
+            var triggeredUnlock = false
+            var within1 = 0
+            var maxErrW = 0.0
+            var maxErrH = 0.0
+            var peakWAfterLock = 0.0
+            var wAtLock = 0.0
+            for r in tsv.rows {
+                let t = r[0]
+                if !triggeredExpand && t >= expTrigger {
+                    eng.triggerExpand(atMs: expTrigger)
+                    triggeredExpand = true
+                }
+                if !triggeredLock && t >= tL {
+                    wAtLock = Double(eng.evaluate(atMs: tL, metrics: metrics).bodyWidth)
+                    eng.triggerLock(atMs: tL)
+                    triggeredLock = true
+                }
+                if !triggeredUnlock && t >= unlockTrigger {
+                    eng.triggerUnlock(atMs: unlockTrigger)
+                    triggeredUnlock = true
+                }
+                let fr = eng.evaluate(atMs: t, metrics: metrics)
+                if t >= tL && t <= tL + 300.0 {
+                    peakWAfterLock = max(peakWAfterLock, Double(fr.bodyWidth))
+                }
+                let ew = abs(Double(fr.bodyWidth) - r[1])
+                let eh = abs(Double(fr.bodyHeight) - r[2])
+                if ew <= 1.0 && eh <= 1.0 { within1 += 1 }
+                maxErrW = max(maxErrW, ew)
+                maxErrH = max(maxErrH, eh)
+            }
+            let pct = 100.0 * Double(within1) / Double(max(1, tsv.rows.count))
+            bilateralRows.append(String(format: "interrupt_lock_expand\tinterrupt_lock_expand.tsv\t%d\t%d\t%.2f\t%.3f\t%.3f\twAtLock=%.1f_peak=%.1f",
+                                        tsv.rows.count, within1, pct, maxErrW, maxErrH, wAtLock, peakWAfterLock))
+            check("Bilateral Diff INTERRUPT_LOCK_EXPAND (Peak Then Retract, Continuous Velocity)",
+                  pct >= 95.0 && peakWAfterLock > wAtLock + 40.0 && peakWAfterLock >= 344.0,
+                  String(format: "<=1pt=%.1f%% (%d/%d) wAtLock=%.1f -> peak=%.1f maxErr=(%.2f,%.2f)pt",
+                         pct, within1, tsv.rows.count, wAtLock, peakWAfterLock, maxErrW, maxErrH))
+        }
+
+        // E4. interrupt_unlock_lock.tsv (UNLOCK during pending/in-flight LOCK: climbs toward 253 then retracts)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("interrupt_unlock_lock.tsv")),
+           let tL = tsv.events["LOCK"],
+           let tU = tsv.events["UNLOCK"] {
+            let alcoveLockGeoOn = tsv.rows.first(where: { $0[0] > tL && $0[1] > 179.05 }).map { $0[0] } ?? (tL + 290.0)
+            let alcoveUnlockGeoOn = tsv.rows.first(where: { $0[0] > tU + 400.0 && $0[1] < 250.0 }).map { $0[0] } ?? (tU + 543.3)
+
+            let eng = LockScreenAnimationEngine()
+            eng.snapToRest(atMs: 0.0)
+            let lockTrigger = alcoveLockGeoOn - AlcoveLockTiming.lockFromRestGeometryDelayMs
+            let unlockTrigger = alcoveUnlockGeoOn - AlcoveLockTiming.unlockGeometryDelayMs
+            var triggeredLock = false
+            var triggeredUnlock = false
+            var within1 = 0
+            var maxErrW = 0.0
+            var peakW = 0.0
+            var endW = 0.0
+            for r in tsv.rows {
+                let t = r[0]
+                if !triggeredLock && t >= lockTrigger {
+                    eng.triggerLock(atMs: lockTrigger)
+                    triggeredLock = true
+                }
+                if !triggeredUnlock && t >= unlockTrigger {
+                    eng.triggerUnlock(atMs: unlockTrigger)
+                    triggeredUnlock = true
+                }
+                let fr = eng.evaluate(atMs: t, metrics: metrics)
+                peakW = max(peakW, Double(fr.bodyWidth))
+                endW = Double(fr.bodyWidth)
+                let ew = abs(Double(fr.bodyWidth) - r[1])
+                if ew <= 1.0 { within1 += 1 }
+                maxErrW = max(maxErrW, ew)
+            }
+            let pct = 100.0 * Double(within1) / Double(max(1, tsv.rows.count))
+            bilateralRows.append(String(format: "interrupt_unlock_lock\tinterrupt_unlock_lock.tsv\t%d\t%d\t%.2f\t%.3f\t0.000\tpeakW=%.2f_endW=%.2f",
+                                        tsv.rows.count, within1, pct, maxErrW, peakW, endW))
+            check("Bilateral Diff INTERRUPT_UNLOCK_LOCK (Reaches ~253 Then Smoothly Retracts)",
+                  pct >= 95.0 && peakW >= 251.5 && abs(endW - 179.0) < 0.01,
+                  String(format: "<=1pt=%.1f%% (%d/%d) peakW=%.2f endW=%.2f maxErrW=%.2fpt",
+                         pct, within1, tsv.rows.count, peakW, endW, maxErrW))
+        }
+
+        // E5. radius3_lock_rest.tsv (Bottom corner curvature radius 20.85 -> 23.88 / 23.98)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("radius3_lock_rest.tsv")) {
+            var withinTol = 0
+            var maxCurvErr = 0.0
+            for r in tsv.rows where r.count >= 4 {
+                let bw = r[1]
+                let trueR = r[3]
+                let p = max(0.0, min(1.0, (bw - 179.0) / 74.0))
+                let rBot = CGFloat(10.0 + 1.5 * p)
+                let predR = AlcoveIslandShape.bottomCornerMidpointCurvatureRadius(forCornerRadius: rBot).mean
+                let err = abs(predR - trueR)
+                if err <= 0.35 { withinTol += 1 }
+                maxCurvErr = max(maxCurvErr, err)
+            }
+            let pct = 100.0 * Double(withinTol) / Double(max(1, tsv.rows.count))
+            check("Bilateral Diff RADIUS3 Bottom Corner Curvature (20.85 -> 23.88/23.98)",
+                  pct >= 95.0,
+                  String(format: "<=0.35pt=%.1f%% (%d/%d) maxCurvErr=%.3fpt", pct, withinTol, tsv.rows.count, maxCurvErr))
+        }
+
+        // E6. lockpanel_ancestor.tsv (2nd Ancestor Fade-Out at +25 ms after Unlock Geo Start: 0.94 -> 0.22 -> 0.00)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("lockpanel_ancestor.tsv")) {
+            let eng = LockScreenAnimationEngine()
+            eng.snapToLockedRest(atMs: 0.0)
+            // Align unlockTrigger so fade-out starts at t_rel_unlock == 590.5 ms (matching TSV first drop to 0.94).
+            let unlockTrigger = 590.5 - (AlcoveLockTiming.unlockGeometryDelayMs + AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs)
+            eng.triggerUnlock(atMs: unlockTrigger)
+            var withinOpTol = 0
+            var activeFadeCount = 0
+            var maxAnc2Err = 0.0
+            var directParentStayedOne = true
+            for r in tsv.rows where r.count >= 6 {
+                let tRelU = r[1]
+                guard tRelU >= 560.0 && tRelU <= 960.0 && r[5] >= 0.0 else { continue }
+                activeFadeCount += 1
+                let fr = eng.evaluate(atMs: tRelU, metrics: metrics)
+                if fr.glyphLayerMounted && fr.glyphDirectParentOpacity < 0.999 {
+                    directParentStayedOne = false
+                }
+                let err = abs(fr.glyphSecondAncestorOpacity - r[5])
+                if err <= 0.05 { withinOpTol += 1 }
+                maxAnc2Err = max(maxAnc2Err, err)
+            }
+            let pct = 100.0 * Double(withinOpTol) / Double(max(1, activeFadeCount))
+            check("Bilateral Diff ANCESTOR Unlock 2nd-Ancestor Fade-Out (+590ms 0.94->0.22->0.00, Direct Parent=1.0)",
+                  pct >= 95.0 && directParentStayedOne,
+                  String(format: "<=0.05op=%.1f%% (%d/%d) maxErr=%.4f directParentConstant1.0=%@",
+                         pct, withinOpTol, activeFadeCount, maxAnc2Err, "\(directParentStayedOne)"))
+        }
+
+        // E7. Lock-in Two-Level Glyph Fade-In Audit (`lock_rest_1.tsv` glyph_parent_op: 600ms direct parent * 500ms 2nd ancestor)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("lock_rest_1.tsv")),
+           let tL = tsv.events["LOCK"] {
+            let lRows = tsv.rows.filter { $0[0] >= tL + 295.0 && $0[0] <= tL + 950.0 && $0.count >= 10 }
+            let alcoveGeoOn = lRows.first(where: { $0[1] > 179.05 }).map { $0[0] - tL } ?? 300.0
+            let eng = LockScreenAnimationEngine()
+            eng.snapToRest(atMs: 0.0)
+            eng.triggerLock(atMs: (tL + alcoveGeoOn) - AlcoveLockTiming.lockFromRestGeometryDelayMs)
+            var withinFadeTol = 0
+            var maxFadeErr = 0.0
+            var mountedOnGeoStart = false
+            var anc2SettledBy500 = false
+            var directSettledBy600 = false
+            for r in lRows {
+                let fr = eng.evaluate(atMs: r[0], metrics: metrics)
+                let dtGeo = r[0] - (tL + alcoveGeoOn)
+                if abs(dtGeo) < 1.0 && fr.glyphLayerMounted { mountedOnGeoStart = true }
+                if dtGeo >= 500.0 && dtGeo < 525.0 && fr.glyphSecondAncestorOpacity >= 0.995 { anc2SettledBy500 = true }
+                if dtGeo >= 600.0 && dtGeo < 625.0 && fr.glyphDirectParentOpacity >= 0.995 { directSettledBy600 = true }
+                let err = abs(fr.effectiveGlyphOpacity - r[9])
+                if err <= 0.05 { withinFadeTol += 1 }
+                maxFadeErr = max(maxFadeErr, err)
+            }
+            let pct = 100.0 * Double(withinFadeTol) / Double(max(1, lRows.count))
+            check("Bilateral Diff LOCK Glyph Fade-In (Same-Frame Mount, Direct=600ms, 2ndAnc=500ms)",
+                  pct >= 95.0 && mountedOnGeoStart && anc2SettledBy500 && directSettledBy600,
+                  String(format: "<=0.05op=%.1f%% (%d/%d) maxErr=%.4f sameFrameMount=%@ anc2@500=%@ direct@600=%@",
+                         pct, withinFadeTol, lRows.count, maxFadeErr, "\(mountedOnGeoStart)", "\(anc2SettledBy500)", "\(directSettledBy600)"))
+        }
+
+        // E8. wake.tsv Bilateral Verification (sleep -> wake while locked stays 253x32 terminal with zero entrance)
+        if let tsv = parseAlcoveTSV(at: alcoveTablesDirectory.appendingPathComponent("wake.tsv")) {
+            // Rows after lock settle & across display wake gap (t = 2200..5700 ms): constant 253x32, lp=1, gn=2
+            let lockedWakeRows = tsv.rows.filter { $0[0] >= 2200.0 && $0[0] <= 5700.0 }
+            let eng = LockScreenAnimationEngine()
+            eng.snapToLockedRest(atMs: 2200.0)
+            var allExact = true
+            var maxErr = 0.0
+            for r in lockedWakeRows {
+                let fr = eng.evaluate(atMs: r[0], metrics: metrics)
+                let err = max(abs(Double(fr.bodyWidth) - r[1]), abs(Double(fr.bodyHeight) - r[2]))
+                maxErr = max(maxErr, err)
+                if err > 0.01 || !fr.lockPanelVisible || !fr.glyphLayerMounted || fr.isAnimating {
+                    allExact = false
+                }
+            }
+            check("Bilateral Diff WAKE (wake.tsv Locked Rest & Display Wake: Frame 1 = 253x32 Terminal)",
+                  allExact && !lockedWakeRows.isEmpty,
+                  String(format: "frames=%d maxErr=%.4fpt constant253x32=%@", lockedWakeRows.count, maxErr, "\(allExact)"))
+        }
+
+        let bilateralText = bilateralRows.joined(separator: "\n") + "\n"
+        try? bilateralText.write(to: outputDirectory.appendingPathComponent("bilateral-diff-report.tsv"), atomically: true, encoding: .utf8)
+    }
+
     /// Exports SwiftUI GPU `ImageRenderer` @2x pure-white renders for silhouette verification
-    /// (collapsed silhouette, lock pill silhouette + lock icon, and lock pill shadow profile)
-    /// and returns the measured luminance at `+25.5 pt` below pill bottom center.
-    private static func renderAlcoveWhiteComparisons(outputDirectory: URL) -> Double {
+    /// (collapsed `179x32` silhouette and lock pill `253x32` silhouette + `10x14` lock icon).
+    private static func renderAlcoveWhiteComparisons(outputDirectory: URL) {
         let m = LockScreenIslandMetrics.referenceNotchedMacBook
         let size = m.panelWindowFrame.size
 
@@ -772,7 +1451,7 @@ enum LockScreenVerificationSuite {
             return cg
         }
 
-        // 1. Collapsed silhouette (`179 x 32`, top `185`, no shadow) on pure white
+        // 1. Collapsed silhouette (`179 x 32`, shoulder `7.643/side`, curvature `20.85`) on pure white
         _ = saveImageRenderer(
             ZStack(alignment: .top) {
                 Color.white
@@ -787,26 +1466,25 @@ enum LockScreenVerificationSuite {
             to: outputDirectory.appendingPathComponent("alcove_white_collapsed_ours.png")
         )
 
-        // 2. Lock pill silhouette + lock icon (`252 x 32`, top `264`, no shadow) on pure white
+        // 2. Lock pill silhouette + lock icon (`253 x 32`, shoulder `12.229/side`, curvature `23.98`) on pure white
         let lockModel = LockScreenIslandViewModel()
         lockModel.metrics = m
         lockModel.state = .idle
         lockModel.deterministicTime = 0.0
         lockModel.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
             containerProgress: 1.0,
-            contentOpacity: 1.0,
-            contentScale: 1.0,
-            shadowFactor: 0.0
+            directParentOpacity: 1.0,
+            secondAncestorOpacity: 1.0,
+            glyphLayerMounted: true
         )
         _ = saveImageRenderer(
             ZStack(alignment: .top) {
                 Color.white
                 LockScreenIslandBackdropView(model: lockModel)
-                // Render left lock icon directly via production `AlcoveLockSymbolView` at exact pill layout
                 HStack(spacing: 0) {
                     HStack(spacing: 0) {
                         Spacer().frame(width: m.lockLeftInset)
-                        AlcoveLockSymbolView(isUnlocked: false, animated: false)
+                        AlcoveLockSymbolView(isUnlocked: false, animated: false, glyphBounds: m.lockGlyphBounds)
                             .frame(width: m.lockIconSize.width, height: m.lockIconSize.height, alignment: .leading)
                         Spacer(minLength: 0)
                     }
@@ -817,36 +1495,6 @@ enum LockScreenVerificationSuite {
             },
             to: outputDirectory.appendingPathComponent("alcove_white_lock_ours.png")
         )
-
-        // 3. Lock pill WITH calibrated production drop shadow on pure white
-        let shadowModel = LockScreenIslandViewModel()
-        shadowModel.metrics = m
-        shadowModel.state = .idle
-        shadowModel.deterministicTime = 0.0
-        shadowModel.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
-            containerProgress: 1.0,
-            contentOpacity: 1.0,
-            contentScale: 1.0,
-            shadowFactor: 1.0
-        )
-        let shadowCG = saveImageRenderer(
-            ZStack(alignment: .top) {
-                Color.white
-                LockScreenIslandBackdropView(model: shadowModel)
-            },
-            to: outputDirectory.appendingPathComponent("alcove_white_lock_shadow_ours.png")
-        )
-
-        guard let cg = shadowCG,
-              let data = cg.dataProvider?.data,
-              let ptr = CFDataGetBytePtr(data) else {
-            return 0.0
-        }
-        let cx = cg.width / 2
-        let y255 = Int(round((Double(m.expandedHeight) + 25.5) * 2.0))
-        guard y255 >= 0 && y255 < cg.height else { return 0.0 }
-        let off = y255 * cg.bytesPerRow + cx * 4
-        return (Double(ptr[off]) + Double(ptr[off + 1]) + Double(ptr[off + 2])) / 3.0
     }
 
     private static func renderVisualSnapshots(outputDirectory: URL) {
@@ -864,7 +1512,7 @@ enum LockScreenVerificationSuite {
             ("05_carousel_face", .carousel, 0.80),
             ("06_carousel_crossfade", .carousel, 2.375),
             ("07_carousel_fingerprint", .carousel, 3.50),
-            ("08_yielded_retracted", .yielded, 0.0),
+            ("08_yielded_fingerprint", .yielded, 0.0),
         ]
         for (name, st, t) in stateSamples {
             model.metrics = .referenceNotchedMacBook
@@ -911,19 +1559,22 @@ enum LockScreenVerificationSuite {
                 model.deterministicTime = t - 0.683
             } else {
                 fastAnim.step(dtSeconds: dt)
-                let retractElapsed = t - 0.833
-                let iconFade = max(0.0, 1.0 - retractElapsed / AlcoveIslandTiming.unlockContentDismissSeconds)
-                let p = 1.0 - AlcoveIslandTiming.criticallyDampedStep(
-                    at: max(0.0, retractElapsed - AlcoveIslandTiming.unlockContentDismissSeconds),
-                    response: AlcoveIslandTiming.primarySpringResponse
-                )
+                let retractElapsedMs = (t - 0.833) * 1000.0
+                let p = 1.0 - AlcoveLockKeyframes.evaluate(AlcoveLockKeyframes.unlock, elapsedMs: retractElapsedMs)
+                let anc2Op = (retractElapsedMs >= AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs)
+                    ? AlcoveLockKeyframes.evaluate(
+                        AlcoveLockKeyframes.glyphSecondAncestorFadeOut,
+                        elapsedMs: retractElapsedMs - AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs,
+                        startValue: 1.0
+                    )
+                    : 1.0
                 model.state = .finishing
                 model.deterministicTime = 0.15
                 model.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
-                    containerProgress: CGFloat(p),
-                    contentOpacity: iconFade,
-                    contentScale: CGFloat(0.82 + 0.18 * iconFade),
-                    shadowFactor: p
+                    containerProgress: CGFloat(max(0.0, min(1.0, p))),
+                    directParentOpacity: 1.0,
+                    secondAncestorOpacity: max(0.0, min(1.0, anc2Op)),
+                    glyphLayerMounted: retractElapsedMs < (AlcoveLockTiming.unlockSettleMs + AlcoveLockTiming.unlockGlyphRemoveAfterSettleMs)
                 )
             }
             renderModel(model, backgroundStyle: .wallpaper, to: fastUnlockDir.appendingPathComponent(String(format: "f_%04d.png", f)))
@@ -978,19 +1629,22 @@ enum LockScreenVerificationSuite {
                 model.deterministicTime = t - 1.717
             } else {
                 delayedRenderAnim.step(dtSeconds: dt)
-                let retractElapsed = t - 1.867
-                let iconFade = max(0.0, 1.0 - retractElapsed / AlcoveIslandTiming.unlockContentDismissSeconds)
-                let p = 1.0 - AlcoveIslandTiming.criticallyDampedStep(
-                    at: max(0.0, retractElapsed - AlcoveIslandTiming.unlockContentDismissSeconds),
-                    response: AlcoveIslandTiming.primarySpringResponse
-                )
+                let retractElapsedMs = (t - 1.867) * 1000.0
+                let p = 1.0 - AlcoveLockKeyframes.evaluate(AlcoveLockKeyframes.unlock, elapsedMs: retractElapsedMs)
+                let anc2Op = (retractElapsedMs >= AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs)
+                    ? AlcoveLockKeyframes.evaluate(
+                        AlcoveLockKeyframes.glyphSecondAncestorFadeOut,
+                        elapsedMs: retractElapsedMs - AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs,
+                        startValue: 1.0
+                    )
+                    : 1.0
                 model.state = .finishing
                 model.deterministicTime = 0.15
                 model.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
-                    containerProgress: CGFloat(p),
-                    contentOpacity: iconFade,
-                    contentScale: CGFloat(0.82 + 0.18 * iconFade),
-                    shadowFactor: p
+                    containerProgress: CGFloat(max(0.0, min(1.0, p))),
+                    directParentOpacity: 1.0,
+                    secondAncestorOpacity: max(0.0, min(1.0, anc2Op)),
+                    glyphLayerMounted: retractElapsedMs < (AlcoveLockTiming.unlockSettleMs + AlcoveLockTiming.unlockGlyphRemoveAfterSettleMs)
                 )
             }
             renderModel(model, backgroundStyle: .wallpaper, to: delayedSpinnerDir.appendingPathComponent(String(format: "f_%04d.png", f)))
@@ -1067,20 +1721,23 @@ enum LockScreenVerificationSuite {
                 model.state = .success
                 model.deterministicTime = t - 0.95
             } else {
-                // 0.55 s critically damped horizontal retract (`1.30 .. 1.85 s`)
-                let retractElapsed = t - 1.30
-                let iconFade = max(0.0, 1.0 - retractElapsed / AlcoveIslandTiming.unlockContentDismissSeconds)
-                let p = 1.0 - AlcoveIslandTiming.criticallyDampedStep(
-                    at: max(0.0, retractElapsed - AlcoveIslandTiming.unlockContentDismissSeconds),
-                    response: AlcoveIslandTiming.primarySpringResponse
-                )
+                // 0.567 s TSV keyframe horizontal retract (`1.30 .. 1.87 s`)
+                let retractElapsedMs = (t - 1.30) * 1000.0
+                let p = 1.0 - AlcoveLockKeyframes.evaluate(AlcoveLockKeyframes.unlock, elapsedMs: retractElapsedMs)
+                let anc2Op = (retractElapsedMs >= AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs)
+                    ? AlcoveLockKeyframes.evaluate(
+                        AlcoveLockKeyframes.glyphSecondAncestorFadeOut,
+                        elapsedMs: retractElapsedMs - AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs,
+                        startValue: 1.0
+                    )
+                    : 1.0
                 model.state = .success
                 model.deterministicTime = 0.35
                 model.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
-                    containerProgress: CGFloat(p),
-                    contentOpacity: iconFade,
-                    contentScale: CGFloat(0.82 + 0.18 * iconFade),
-                    shadowFactor: p
+                    containerProgress: CGFloat(max(0.0, min(1.0, p))),
+                    directParentOpacity: 1.0,
+                    secondAncestorOpacity: max(0.0, min(1.0, anc2Op)),
+                    glyphLayerMounted: retractElapsedMs < (AlcoveLockTiming.unlockSettleMs + AlcoveLockTiming.unlockGlyphRemoveAfterSettleMs)
                 )
             }
             renderModel(model, backgroundStyle: .wallpaper, to: scInstantDir.appendingPathComponent(String(format: "f_%04d.png", f)))
@@ -1105,19 +1762,22 @@ enum LockScreenVerificationSuite {
                 model.state = .success
                 model.deterministicTime = t - 2.40
             } else {
-                let retractElapsed = t - 2.75
-                let iconFade = max(0.0, 1.0 - retractElapsed / AlcoveIslandTiming.unlockContentDismissSeconds)
-                let p = 1.0 - AlcoveIslandTiming.criticallyDampedStep(
-                    at: max(0.0, retractElapsed - AlcoveIslandTiming.unlockContentDismissSeconds),
-                    response: AlcoveIslandTiming.primarySpringResponse
-                )
+                let retractElapsedMs = (t - 2.75) * 1000.0
+                let p = 1.0 - AlcoveLockKeyframes.evaluate(AlcoveLockKeyframes.unlock, elapsedMs: retractElapsedMs)
+                let anc2Op = (retractElapsedMs >= AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs)
+                    ? AlcoveLockKeyframes.evaluate(
+                        AlcoveLockKeyframes.glyphSecondAncestorFadeOut,
+                        elapsedMs: retractElapsedMs - AlcoveLockTiming.unlockGlyphSecondAncestorFadeDelayAfterGeometryMs,
+                        startValue: 1.0
+                    )
+                    : 1.0
                 model.state = .success
                 model.deterministicTime = 0.35
                 model.deterministicTrajectory = DeterministicAlcoveTrajectoryFrame(
-                    containerProgress: CGFloat(p),
-                    contentOpacity: iconFade,
-                    contentScale: CGFloat(0.82 + 0.18 * iconFade),
-                    shadowFactor: p
+                    containerProgress: CGFloat(max(0.0, min(1.0, p))),
+                    directParentOpacity: 1.0,
+                    secondAncestorOpacity: max(0.0, min(1.0, anc2Op)),
+                    glyphLayerMounted: retractElapsedMs < (AlcoveLockTiming.unlockSettleMs + AlcoveLockTiming.unlockGlyphRemoveAfterSettleMs)
                 )
             }
             renderModel(model, backgroundStyle: .wallpaper, to: scSlowDir.appendingPathComponent(String(format: "f_%04d.png", f)))

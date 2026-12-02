@@ -32,7 +32,7 @@
 <body>
   <h2>Privacy &amp; On-Device Encryption</h2>
   <ul>
-    <li><strong>100% Offline</strong>: Face detection, feature extraction, and anti-spoofing run strictly on Apple Silicon with zero network traffic or telemetry.</li>
+    <li><strong>Local Biometric Processing</strong>: Face detection, feature extraction, and anti-spoofing run strictly on Apple Silicon with zero telemetry; the sole purpose of network access is checking signed updates via Sparkle.</li>
     <li><strong>AES-256-GCM Encrypted Template Store</strong>: Face templates are stored encrypted on disk alongside an immutable original baseline that can be restored in one click.</li>
     <li><strong>Keychain-Backed Secrets</strong>: Encryption keys and your escrowed login password are stored in the macOS Keychain rather than plaintext files. Diagnostic logs and settings do not record images, embeddings, or passwords.</li>
   </ul>

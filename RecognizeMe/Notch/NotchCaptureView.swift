@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  NotchCaptureView.swift
 //  RecognizeMe
@@ -19,7 +20,7 @@ import SwiftUI
 
 struct NotchCaptureView: View {
     let coordinator: CaptureCoordinator
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     var immediateForSnapshot: Bool = false
     /// Optional explicit presentation override for deterministic frame-by-frame recording.
     var ringPresentationOverride: RingPresentation? = nil

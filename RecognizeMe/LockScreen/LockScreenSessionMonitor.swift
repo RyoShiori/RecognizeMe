@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenSessionMonitor.swift
 //  RecognizeMe
@@ -39,6 +40,9 @@ final class LockScreenSessionMonitor {
 
     private let lockDebounceInterval: TimeInterval
     private let unlockDebounceInterval: TimeInterval
+    private let sessionLockedProvider: @Sendable () -> Bool
+    private let lockUIShowingProvider: @Sendable () -> Bool
+    private let screenSaverRunningProvider: @Sendable () -> Bool
 
     private(set) var snapshot: LockScreenSessionSnapshot
     var onChange: Handler?
@@ -47,15 +51,23 @@ final class LockScreenSessionMonitor {
     nonisolated(unsafe) private var distributedObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var debounceWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var followUpRecalibrateWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var calibrationTimer: Timer?
     private var calibrationTimerIsLockedCadence: Bool?
+    /// Monotonic timestamp when `CGSSessionScreenIsLocked` first flipped to `false` while waiting for
+    /// `loginwindow` to tear down the Lock UI (`screenLockUIIsShowing -> 0`).
+    private var sessionUnlockedSinceMediaTime: CFTimeInterval?
 
     /// Low-power fallback cadence when unlocked (lock events arrive immediately via DistributedNotificationCenter).
     private static let unlockedCalibrationInterval: TimeInterval = 5.0
     private static let unlockedCalibrationTolerance: TimeInterval = 1.5
     /// Tighter safety cadence while locked so a dropped unlock notification never leaves a lingering panel.
-    private static let lockedCalibrationInterval: TimeInterval = 0.5
-    private static let lockedCalibrationTolerance: TimeInterval = 0.1
+    private static let lockedCalibrationInterval: TimeInterval = 0.25
+    private static let lockedCalibrationTolerance: TimeInterval = 0.05
+    /// Single bounded retry when a notification arrives slightly ahead of WindowServer state propagation.
+    private static let postNotificationRecalibrateDelay: TimeInterval = 0.06
+    /// Safety ceiling waiting for `screenLockUIIsShowing` to clear after `CGSSessionScreenIsLocked == false`.
+    private static let maxPostUnlockShieldWaitSeconds: TimeInterval = 1.5
 
     nonisolated private static let screenIsLockedNotifyKey = "com.apple.sessionagent.screenIsLocked"
     nonisolated private static let screenLockUIIsShowingNotifyKey = "com.apple.sessionagent.screenLockUIIsShowing"
@@ -63,12 +75,18 @@ final class LockScreenSessionMonitor {
     init(
         lockDebounce: TimeInterval = 0.08,
         unlockDebounce: TimeInterval = 0.08,
-        deferInitialQuery: Bool = false
+        deferInitialQuery: Bool = false,
+        sessionLockedProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.queryCGSessionIsLocked() },
+        lockUIShowingProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.queryLockUIIsShowing() },
+        screenSaverRunningProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.isSystemScreenSaverRunning() }
     ) {
         self.lockDebounceInterval = lockDebounce
         self.unlockDebounceInterval = unlockDebounce
-        let initialLocked = deferInitialQuery ? false : Self.queryCGSessionIsLocked()
-        let initialUIShown = initialLocked ? Self.queryLockUIIsShowing() : false
+        self.sessionLockedProvider = sessionLockedProvider
+        self.lockUIShowingProvider = lockUIShowingProvider
+        self.screenSaverRunningProvider = screenSaverRunningProvider
+        let initialLocked = deferInitialQuery ? false : sessionLockedProvider()
+        let initialUIShown = initialLocked ? lockUIShowingProvider() : false
         self.snapshot = LockScreenSessionSnapshot(
             isSessionLocked: initialLocked,
             isLockUIShown: initialUIShown,
@@ -78,6 +96,7 @@ final class LockScreenSessionMonitor {
 
     deinit {
         debounceWorkItem?.cancel()
+        followUpRecalibrateWorkItem?.cancel()
         calibrationTimer?.invalidate()
         let dnc = DistributedNotificationCenter.default()
         for token in distributedObservers {
@@ -103,15 +122,32 @@ final class LockScreenSessionMonitor {
         return false
     }
 
-    /// Reads a Darwin `notifyd` boolean state key published by `loginwindow`'s `SessionAgentNotificationCenter`.
+    nonisolated private static let notifyTokenLock = NSLock()
+    nonisolated(unsafe) private static var cachedNotifyTokens: [String: Int32] = [:]
+
+    /// Reads a Darwin `notifyd` boolean state key published by `loginwindow`'s `SessionAgentNotificationCenter`,
+    /// reusing a long-lived shared-memory registration token per key to avoid Mach IPC churn during lock polling.
     nonisolated private static func queryNotifyBool(_ name: String) -> Bool? {
-        var token: Int32 = 0
-        guard notify_register_check(name, &token) == NOTIFY_STATUS_OK else {
-            return nil
+        let token: Int32? = notifyTokenLock.withLock {
+            if let existing = cachedNotifyTokens[name] {
+                return existing
+            }
+            var newToken: Int32 = 0
+            guard notify_register_check(name, &newToken) == NOTIFY_STATUS_OK else {
+                return nil
+            }
+            cachedNotifyTokens[name] = newToken
+            return newToken
         }
-        defer { _ = notify_cancel(token) }
+        guard let token else { return nil }
         var state: UInt64 = 0
         guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else {
+            notifyTokenLock.withLock {
+                if cachedNotifyTokens[name] == token {
+                    _ = notify_cancel(token)
+                    cachedNotifyTokens.removeValue(forKey: name)
+                }
+            }
             return nil
         }
         return state != 0
@@ -137,14 +173,31 @@ final class LockScreenSessionMonitor {
         return true
     }
 
+    /// Checks whether the SIP-protected macOS ScreenSaver host process is currently running.
+    nonisolated static func isSystemScreenSaverRunning() -> Bool {
+        let bundleIDs = [
+            "com.apple.ScreenSaver.Engine",
+            "com.apple.ScreenSaver.Engine.legacyScreenSaver",
+        ]
+        for id in bundleIDs {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            where !app.isTerminated {
+                if let path = app.bundleURL?.path, path.hasPrefix("/System/Library/") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     func start() {
         guard !isMonitoring else { return }
         isMonitoring = true
 
         let dnc = DistributedNotificationCenter.default()
-        let names: [(Notification.Name, (LockScreenSessionMonitor) -> Void)] = [
+        let names: [(Notification.Name, @MainActor @Sendable (LockScreenSessionMonitor) -> Void)] = [
             (Self.screenIsLockedName, { $0.handleNotificationLocked(true, uiShown: nil) }),
-            (Self.screenIsUnlockedName, { $0.handleNotificationLocked(false, uiShown: false) }),
+            (Self.screenIsUnlockedName, { $0.handleNotificationLocked(false, uiShown: nil) }),
             (Self.screenLockUIIsShownName, { $0.handleNotificationLocked(true, uiShown: true) }),
             (Self.screenLockUIIsHiddenName, { $0.handleNotificationLocked(nil, uiShown: false) }),
             (Self.screenSaverDidStartName, { $0.handleScreenSaverChanged(true) }),
@@ -186,9 +239,12 @@ final class LockScreenSessionMonitor {
 
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
+        followUpRecalibrateWorkItem?.cancel()
+        followUpRecalibrateWorkItem = nil
         calibrationTimer?.invalidate()
         calibrationTimer = nil
         calibrationTimerIsLockedCadence = nil
+        sessionUnlockedSinceMediaTime = nil
 
         let dnc = DistributedNotificationCenter.default()
         for token in distributedObservers {
@@ -203,14 +259,42 @@ final class LockScreenSessionMonitor {
         workspaceObservers.removeAll()
     }
 
+    /// Checks whether `loginwindow`'s Lock UI (`com.apple.sessionagent.screenLockUIIsShowing`) is still
+    /// covering the desktop right after `CGSSessionScreenIsLocked` flips to `false`, bounded by `1.5 s`.
+    private func resolvePostUnlockLockUIShowing() -> Bool {
+        guard snapshot.isSessionLocked || snapshot.isLockUIShown else {
+            sessionUnlockedSinceMediaTime = nil
+            return false
+        }
+        let now = CACurrentMediaTime()
+        let unlockedSince = sessionUnlockedSinceMediaTime ?? now
+        sessionUnlockedSinceMediaTime = unlockedSince
+
+        guard (now - unlockedSince) < Self.maxPostUnlockShieldWaitSeconds else {
+            sessionUnlockedSinceMediaTime = nil
+            return false
+        }
+        if Self.queryNotifyBool(Self.screenLockUIIsShowingNotifyKey) == true {
+            return true
+        }
+        sessionUnlockedSinceMediaTime = nil
+        return false
+    }
+
     func recalibrateNow() {
-        let locked = Self.queryCGSessionIsLocked()
-        let uiShown = locked ? Self.queryLockUIIsShowing() : false
+        let locked = sessionLockedProvider()
+        let uiShown: Bool
+        if locked {
+            sessionUnlockedSinceMediaTime = nil
+            uiShown = lockUIShowingProvider()
+        } else {
+            uiShown = resolvePostUnlockLockUIShowing()
+        }
         let saverActive: Bool
         if !locked || uiShown {
             saverActive = false
         } else {
-            saverActive = snapshot.isScreenSaverActive
+            saverActive = snapshot.isScreenSaverActive || screenSaverRunningProvider()
         }
         let next = LockScreenSessionSnapshot(
             isSessionLocked: locked,
@@ -243,41 +327,50 @@ final class LockScreenSessionMonitor {
         let isLockingEvent = (lockedOverride == true) || (uiShown == true)
         let delay = isLockingEvent ? lockDebounceInterval : unlockDebounceInterval
 
-        let candidateLocked = lockedOverride ?? snapshot.isSessionLocked
-        let candidateUI = uiShown ?? snapshot.isLockUIShown
         let candidateSaver: Bool
-        if !candidateLocked || uiShown == true {
+        if lockedOverride == false || uiShown == true {
             candidateSaver = false
         } else {
             candidateSaver = snapshot.isScreenSaverActive
         }
 
         debounceWorkItem?.cancel()
+        followUpRecalibrateWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let calibratedLocked = Self.queryCGSessionIsLocked()
-                let resolvedLocked = candidateLocked || calibratedLocked
+                // Anchor strictly to WindowServer ground truth so spoofed DistributedNotifications
+                // from unprivileged local processes can never force camera startup or lock-island UI.
+                let resolvedLocked = self.sessionLockedProvider()
+
                 let resolvedUI: Bool
-                if !resolvedLocked || (lockedOverride == false && !calibratedLocked) {
-                    resolvedUI = false
-                } else {
-                    let calibratedUI = Self.queryLockUIIsShowing()
-                    if uiShown == true {
-                        resolvedUI = true
-                    } else if uiShown == false {
-                        resolvedUI = calibratedUI
+                if !resolvedLocked {
+                    if uiShown == false {
+                        self.sessionUnlockedSinceMediaTime = nil
+                        resolvedUI = false
                     } else {
-                        resolvedUI = candidateUI || calibratedUI
+                        resolvedUI = self.resolvePostUnlockLockUIShowing()
                     }
+                } else {
+                    self.sessionUnlockedSinceMediaTime = nil
+                    resolvedUI = self.lockUIShowingProvider()
                 }
-                let resolvedSaver = (resolvedLocked && !resolvedUI) ? candidateSaver : false
+                let resolvedSaver = (resolvedLocked && !resolvedUI)
+                    ? (candidateSaver || self.screenSaverRunningProvider())
+                    : false
                 let finalSnapshot = LockScreenSessionSnapshot(
                     isSessionLocked: resolvedLocked,
                     isLockUIShown: resolvedUI,
                     isScreenSaverActive: resolvedSaver
                 )
                 self.commitIfChanged(finalSnapshot)
+
+                let needsFollowUp = (isLockingEvent && !resolvedLocked)
+                    || (lockedOverride == false && resolvedLocked)
+                    || (resolvedLocked && uiShown != nil && resolvedUI != uiShown)
+                if needsFollowUp {
+                    self.scheduleFollowUpRecalibration()
+                }
             }
         }
         debounceWorkItem = item
@@ -285,12 +378,50 @@ final class LockScreenSessionMonitor {
     }
 
     private func handleScreenSaverChanged(_ active: Bool) {
-        let next = LockScreenSessionSnapshot(
-            isSessionLocked: snapshot.isSessionLocked,
-            isLockUIShown: active ? false : snapshot.isLockUIShown,
-            isScreenSaverActive: active
-        )
-        commitIfChanged(next)
+        let locked = sessionLockedProvider()
+        guard locked else {
+            if snapshot.isScreenSaverActive {
+                recalibrateNow()
+            }
+            return
+        }
+        let uiShown = lockUIShowingProvider()
+        if active {
+            // Only honor screensaver activation while locked when Lock UI is actually down or the
+            // system ScreenSaverEngine process is verified running; retry once if notifyd lags.
+            guard !uiShown || screenSaverRunningProvider() else {
+                scheduleFollowUpRecalibration()
+                return
+            }
+            let next = LockScreenSessionSnapshot(
+                isSessionLocked: true,
+                isLockUIShown: false,
+                isScreenSaverActive: true
+            )
+            commitIfChanged(next)
+        } else {
+            let stillSaver = !uiShown && screenSaverRunningProvider()
+            let next = LockScreenSessionSnapshot(
+                isSessionLocked: true,
+                isLockUIShown: uiShown,
+                isScreenSaverActive: stillSaver
+            )
+            commitIfChanged(next)
+            if !uiShown {
+                scheduleFollowUpRecalibration()
+            }
+        }
+    }
+
+    private func scheduleFollowUpRecalibration() {
+        followUpRecalibrateWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.recalibrateNow()
+            }
+        }
+        followUpRecalibrateWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.postNotificationRecalibrateDelay, execute: work)
     }
 
     private func commitIfChanged(_ next: LockScreenSessionSnapshot) {

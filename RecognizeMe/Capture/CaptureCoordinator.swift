@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CaptureCoordinator.swift
 //  RecognizeMe
@@ -50,7 +51,7 @@ final class CaptureCoordinator {
     /// Controls demo backdrop face silhouette visibility during `ring_verification` demo.
     var simulatedFacePresent: Bool = true
 
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     /// Target face slot for the current/upcoming enrollment session (Primary or Alternate, new or in-place replace).
     var enrollmentTarget: FaceEnrollmentTarget = .newPrimary
     /// Template UUID registered by the most recent completed enrollment (used by "Set Up Again" to replace in-place).
@@ -64,7 +65,7 @@ final class CaptureCoordinator {
     @ObservationIgnored private var captureEngine: FaceCaptureEngine?
     @ObservationIgnored private var lazyRuntimeConsumer: LazyRuntimeEnrollmentConsumer?
     @ObservationIgnored private var sampleConsumer: (any FaceEnrollmentSampleConsumer)?
-    @ObservationIgnored private weak var hostAppWindow: NSWindow?
+    @ObservationIgnored private(set) weak var hostAppWindow: NSWindow?
 
     @ObservationIgnored private var activeRunID = UUID()
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
@@ -75,7 +76,7 @@ final class CaptureCoordinator {
 
     init(
         initialStep: EnrollmentFlowStep = .tutorial(.welcome),
-        language: TutorialStrings.Language? = nil,
+        language: AppLocaleOverride? = nil,
         pipelineRuntime: RecognitionPipelineRuntime = RecognitionPipelineRuntime(),
         sampleConsumer: (any FaceEnrollmentSampleConsumer)? = nil,
         initialTarget: FaceEnrollmentTarget = .newPrimary
@@ -126,7 +127,7 @@ final class CaptureCoordinator {
         returnToTutorial(.welcome)
     }
 
-    func resolvedGuidance(language: TutorialStrings.Language? = nil) -> GuidanceDisplayContent {
+    func resolvedGuidance(language: AppLocaleOverride? = nil) -> GuidanceDisplayContent {
         CaptureStrings.resolveGuidance(
             feedback: activeFeedback,
             instruction: currentInstruction,
@@ -146,8 +147,11 @@ final class CaptureCoordinator {
         activeRunID = runID
         lazyRuntimeConsumer?.setTarget(enrollmentTarget)
 
-        // Resolve notch metrics for the screen currently hosting the App window.
-        let targetScreen = hostAppWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        // Resolve notch metrics preferring the built-in camera display (matching lock-screen island).
+        let targetScreen = LockScreenIslandMetrics.preferredTargetScreen()
+            ?? hostAppWindow?.screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
         notchMetrics = NotchPanelMetrics.resolve(for: targetScreen)
 
         // Reset capture visual & bucket state before expansion.
@@ -169,7 +173,7 @@ final class CaptureCoordinator {
         installCancelKeyMonitor()
 
         // Show & smoothly expand the Notch Black Panel anchored to the MacBook notch / top bezel.
-        presentAndExpandNotchPanel()
+        presentAndExpandNotchPanel(runID: runID)
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -201,8 +205,8 @@ final class CaptureCoordinator {
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.retractAndHideNotchPanel()
-            guard self.activeRunID == runID else { return }
+            await self.retractAndHideNotchPanel(runID: runID)
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
             self.step = .tutorial(.welcome)
         }
     }
@@ -252,6 +256,9 @@ final class CaptureCoordinator {
         soundPlayer.unloadAll()
         stopEngine(clearRetainedSamples: true)
         notchController.closeAndRelease()
+        isNotchExpanded = false
+        isNotchContentVisible = false
+        step = .tutorial(.welcome)
     }
 
     // MARK: - Pure Event Subscription (`FaceCaptureEngine -> UI`)
@@ -350,12 +357,9 @@ final class CaptureCoordinator {
     // MARK: - Completion, Timeout & Failure Transitions
 
     private func beginSavingVisualTransition(runID: UUID) {
-        removeCancelKeyMonitor()
-
         // Enter `.saving` ("Look straight ahead.") while keeping the live camera feed sharp/unblurred.
-        // First let the 4th segment finish blooming blue, then fuse the 4 arcs into ONE full-size
-        // seamless 360° blue Liquid Glass circle (`.connected`) — shrinking, blur, and checkmark wait
-        // until ALL enrollment finishes and trigger simultaneously at `.saved`.
+        // Keep Escape/⌘. active during `.saving` and arm a 15 s watchdog so a stalled persistence step
+        // can never trap the user with an active camera LED.
         phase = .saving
         activeFeedback = nil
         currentInstruction = .savingEnrollment
@@ -367,12 +371,14 @@ final class CaptureCoordinator {
             try? await Task.sleep(for: .milliseconds(360))
             guard self.activeRunID == runID, !Task.isCancelled else { return }
             self.ringStage = .connected
+
+            try? await Task.sleep(for: .seconds(15.0))
+            guard self.activeRunID == runID, !Task.isCancelled, self.phase == .saving else { return }
+            self.transitionToFailure(.sessionInterrupted)
         }
     }
 
     private func beginSavingAndCompletionSequence(runID: UUID) {
-        removeCancelKeyMonitor()
-
         if phase != .saving && phase != .saved {
             phase = .saving
             activeFeedback = nil
@@ -406,11 +412,11 @@ final class CaptureCoordinator {
             }
             guard self.activeRunID == runID, !Task.isCancelled else { return }
 
-            // 3. All enrollment finished -> trigger ALL THREE simultaneously on the exact same transition:
+            // 3. All enrollment finished -> disable Escape and trigger ALL THREE simultaneously:
             //    (a) Full-size connected blue ring shrinks smoothly (`212 pt -> 134 pt`, `.contracted`)
             //    (b) Live camera preview smoothly Gaussian-blurs (`phase = .saved`)
             //    (c) Liquid Glass StrokedCheckmark draws inside the shrinking ring (`showCheckmark = true`)
-            //    Once settled at 134 pt, ring + checkmark hold completely steady with NO further shrinking.
+            self.removeCancelKeyMonitor()
             self.phase = .saved
             self.ringStage = .contracted
             self.showCheckmark = true
@@ -421,14 +427,18 @@ final class CaptureCoordinator {
             guard self.activeRunID == runID, !Task.isCancelled else { return }
 
             self.stopEngine(clearRetainedSamples: true)
-            await self.retractAndHideNotchPanel()
-            guard self.activeRunID == runID else { return }
+            await self.retractAndHideNotchPanel(runID: runID)
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
+            self.soundPlayer.unloadAll()
             self.step = .completed(usedFewerAngles: false)
         }
     }
 
     private func runFewerAnglesCompletionChoreography(runID: UUID) {
-        let targetScreen = hostAppWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetScreen = LockScreenIslandMetrics.preferredTargetScreen()
+            ?? hostAppWindow?.screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
         notchMetrics = NotchPanelMetrics.resolve(for: targetScreen)
 
         showsSimulatedCameraBackdrop = false
@@ -442,7 +452,7 @@ final class CaptureCoordinator {
         showCheckmark = false
 
         step = .capturing
-        presentAndExpandNotchPanel()
+        presentAndExpandNotchPanel(runID: runID)
 
         lifecycleTask?.cancel()
         lifecycleTask = Task { @MainActor [weak self] in
@@ -460,8 +470,9 @@ final class CaptureCoordinator {
             try? await Task.sleep(for: .seconds(CaptureConstants.completionDwellDurationSeconds))
             guard self.activeRunID == runID, !Task.isCancelled else { return }
 
-            await self.retractAndHideNotchPanel()
-            guard self.activeRunID == runID else { return }
+            await self.retractAndHideNotchPanel(runID: runID)
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
+            self.soundPlayer.unloadAll()
             self.step = .completed(usedFewerAngles: true)
         }
     }
@@ -478,8 +489,8 @@ final class CaptureCoordinator {
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.retractAndHideNotchPanel()
-            guard self.activeRunID == runID else { return }
+            await self.retractAndHideNotchPanel(runID: runID)
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
             self.step = .cardinalTimeout
         }
     }
@@ -493,15 +504,15 @@ final class CaptureCoordinator {
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.retractAndHideNotchPanel()
-            guard self.activeRunID == runID else { return }
+            await self.retractAndHideNotchPanel(runID: runID)
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
             self.step = .failed(reason)
         }
     }
 
     // MARK: - Notch Panel Expand / Retract Choreography
 
-    private func presentAndExpandNotchPanel() {
+    private func presentAndExpandNotchPanel(runID: UUID) {
         isNotchExpanded = false
         isNotchContentVisible = false
 
@@ -516,16 +527,20 @@ final class CaptureCoordinator {
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled, self.activeRunID == runID else { return }
             self.isNotchExpanded = true
             self.isNotchContentVisible = true
         }
     }
 
-    private func retractAndHideNotchPanel() async {
+    private func retractAndHideNotchPanel(runID: UUID) async {
+        guard !Task.isCancelled, activeRunID == runID else { return }
         isNotchContentVisible = false
         try? await Task.sleep(for: .milliseconds(110))
+        guard !Task.isCancelled, activeRunID == runID else { return }
         isNotchExpanded = false
         try? await Task.sleep(for: .milliseconds(360))
+        guard !Task.isCancelled, activeRunID == runID else { return }
         notchController.orderOut()
     }
 
@@ -686,7 +701,7 @@ final class CaptureCoordinator {
         currentInstruction = .captureCenter
         showCheckmark = false
         installCancelKeyMonitor()
-        presentAndExpandNotchPanel()
+        presentAndExpandNotchPanel(runID: runID)
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }

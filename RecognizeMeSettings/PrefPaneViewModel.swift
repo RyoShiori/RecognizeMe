@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  PrefPaneViewModel.swift
 //  RecognizeMeSettings (RecognizeMe.prefPane)
@@ -32,7 +33,10 @@ final class PrefPaneViewModel {
 
     private(set) var status: RecognizeMeAgentStatusSnapshot? = RecognizeMeSettingsStore.loadStatusSnapshot()
     private(set) var offlineVault: VaultOfflineSummary = RecognizeMeSettingsStore.probeOfflineVaultSummary()
-    private(set) var isAgentProcessAlive: Bool = false
+    private(set) var isAgentProcessAlive: Bool = RecognizeMeSettingsStore.isMainAppRunning()
+    private(set) var antiSpoofModelManifest: AntiSpoofModelManifest? = AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
+        primaryBundle: Bundle(for: RecognizeMePrefPane.self)
+    )
     var statusBannerMessage: String? = nil
     private(set) var isPerformingUninstall: Bool = false
     var pendingConfirmation: PrefPaneConfirmation? = nil
@@ -196,6 +200,19 @@ final class PrefPaneViewModel {
         return RecognizeMeSettingsStore.currentBundleVersionString(bundle: Bundle(for: RecognizeMePrefPane.self))
     }
 
+    var isAntiSpoofModelManifestLoaded: Bool {
+        antiSpoofModelManifest != nil
+    }
+
+    /// Displays the bundled anti-spoofing model version read directly from `manifest.json` (e.g. `v1.0.0`).
+    /// Never hardcodes a model version string.
+    var antiSpoofModelVersionDisplay: String {
+        if let version = antiSpoofModelManifest?.displayVersionString, !version.isEmpty {
+            return version
+        }
+        return L10n.string("pane.security.antiSpoofModelUnavailable")
+    }
+
     // MARK: - Lifecycle & Observation
 
     func activate() {
@@ -268,11 +285,17 @@ final class PrefPaneViewModel {
         refreshTask?.cancel()
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            let prefPaneBundle = Bundle(for: RecognizeMePrefPane.self)
             let loaded = await Task.detached(priority: .utility) {
-                (
+                let loadedStatus = RecognizeMeSettingsStore.loadStatusSnapshot()
+                return (
                     settings: RecognizeMeSettingsStore.loadSettings(),
-                    status: RecognizeMeSettingsStore.loadStatusSnapshot(),
-                    offlineVault: RecognizeMeSettingsStore.probeOfflineVaultSummary()
+                    status: loadedStatus,
+                    offlineVault: RecognizeMeSettingsStore.probeOfflineVaultSummary(),
+                    antiSpoofManifest: AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
+                        primaryBundle: prefPaneBundle,
+                        lastReportedAppPath: loadedStatus?.appBundlePath
+                    )
                 )
             }.value
 
@@ -299,6 +322,9 @@ final class PrefPaneViewModel {
             }
             if self.offlineVault != loaded.offlineVault {
                 self.offlineVault = loaded.offlineVault
+            }
+            if self.antiSpoofModelManifest != loaded.antiSpoofManifest {
+                self.antiSpoofModelManifest = loaded.antiSpoofManifest
             }
             let alive = RecognizeMeSettingsStore.isMainAppRunning()
             if self.isAgentProcessAlive != alive {
@@ -351,6 +377,12 @@ final class PrefPaneViewModel {
         }
     }
 
+    func setDelayUnlockAfterLock(_ enabled: Bool) {
+        guard settings.delayUnlockAfterLock != enabled else { return }
+        settings.delayUnlockAfterLock = enabled
+        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+    }
+
     func setLoginItemEnabled(_ enabled: Bool) {
         sendOrLaunchAgentCommand(.setLoginItem, extra: ["enabled": enabled ? "1" : "0"])
     }
@@ -382,10 +414,36 @@ final class PrefPaneViewModel {
         RecognizeMeSettingsStore.saveSettings(settings, notify: true)
     }
 
+    func setReauthTimeout(_ seconds: TimeInterval) {
+        let clean: TimeInterval = (seconds.isFinite && seconds > 0) ? max(60, min(86400, seconds)) : 0
+        guard settings.reauthTimeoutSeconds != clean else { return }
+        settings.reauthTimeoutSeconds = clean
+        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+    }
+
     // MARK: - App Window & Vault Actions
 
     func openSetupWindow() {
         openAppWindowOrCommand(.openSetup, launchArguments: ["--open-setup"])
+    }
+
+    func checkForUpdates() {
+        statusBannerMessage = nil
+        if RecognizeMeSettingsStore.isMainAppRunning() {
+            RecognizeMeIPC.postCommand(.checkForUpdates)
+        } else {
+            RecognizeMeSettingsStore.launchMainApp(
+                arguments: ["--background", "--check-for-updates"],
+                lastReportedPath: status?.appBundlePath
+            ) { [weak self] ok in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    if !ok {
+                        self.statusBannerMessage = L10n.string("pane.banner.appNotFound")
+                    }
+                }
+            }
+        }
     }
 
     func openPasscodeSetup() {
@@ -567,11 +625,34 @@ final class PrefPaneViewModel {
 
     static let projectRepositoryURL = "https://github.com/RyouDYFZ/RecognizeMe"
     static let projectRepositoryDisplayLabel = "RecognizeMe"
+    static let defaultAntiSpoofModelRepositoryURL = "https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness"
+    static let defaultAntiSpoofModelRepositoryDisplayLabel = "RecognizeMe-AntiSpoofLiveness"
     static let authorProfileURL = "https://github.com/RyouDYFZ"
     static let authorProfileDisplayLabel = "RyouDYFZ"
 
+    var antiSpoofModelRepositoryURL: String {
+        if let repo = antiSpoofModelManifest?.repository?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !repo.isEmpty {
+            return repo
+        }
+        return Self.defaultAntiSpoofModelRepositoryURL
+    }
+
+    var antiSpoofModelRepositoryDisplayLabel: String {
+        if let url = URL(string: antiSpoofModelRepositoryURL),
+           !url.lastPathComponent.isEmpty,
+           url.lastPathComponent != "/" {
+            return url.lastPathComponent
+        }
+        return Self.defaultAntiSpoofModelRepositoryDisplayLabel
+    }
+
     func openProjectRepository() {
         openURL(Self.projectRepositoryURL)
+    }
+
+    func openAntiSpoofModelRepository() {
+        openURL(antiSpoofModelRepositoryURL)
     }
 
     func openAuthorProfile() {
@@ -607,10 +688,14 @@ final class PrefPaneViewModel {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // Step 1: Instruct running RecognizeMe.app to stop agent, unregister SMAppService login item,
-            // and purge app-owned Keychain entries before bundle removal.
+            // Step 1: Instruct RecognizeMe.app to stop agent, unregister SMAppService login item,
+            // and purge app-owned Keychain entries before bundle removal (even if the agent is stopped).
+            var preparedViaIPC = false
             if RecognizeMeSettingsStore.isMainAppRunning() {
-                await self.requestAppPrepareUninstallAndWait(timeoutSeconds: 2.5)
+                preparedViaIPC = await self.requestAppPrepareUninstallAndWait(timeoutSeconds: 2.5)
+            }
+            if !preparedViaIPC {
+                await Self.runHeadlessAppPrepareUninstall(timeoutSeconds: 4.0)
             }
 
             // Launch a detached self-cleaning bash runner so quitting System Settings in Step 2
@@ -634,8 +719,37 @@ final class PrefPaneViewModel {
         }
     }
 
-    private func requestAppPrepareUninstallAndWait(timeoutSeconds: TimeInterval) async {
-        _ = await RecognizeMeIPC.sendCommandAndWait(.prepareUninstall, timeoutSeconds: timeoutSeconds)
+    private func requestAppPrepareUninstallAndWait(timeoutSeconds: TimeInterval) async -> Bool {
+        await RecognizeMeIPC.sendCommandAndWait(.prepareUninstall, timeoutSeconds: timeoutSeconds)
+    }
+
+    private static func runHeadlessAppPrepareUninstall(timeoutSeconds: TimeInterval) async {
+        let executableURL = RecognizeMeSharedPaths.installedAppURL
+            .appendingPathComponent("Contents/MacOS/RecognizeMe")
+        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = executableURL
+                proc.arguments = ["--prepare-uninstall"]
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    let deadline = Date().addingTimeInterval(timeoutSeconds)
+                    while proc.isRunning && Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    if proc.isRunning {
+                        proc.terminate()
+                    }
+                } catch {
+                    // Best-effort pre-cleanup; detached script still runs below.
+                }
+                continuation.resume()
+            }
+        }
     }
 
     private static func writeDetachedUninstallScript() throws -> URL {
@@ -688,63 +802,61 @@ final class PrefPaneViewModel {
         }
         trap cleanup_self EXIT
 
-        # Step 1 (belt-and-suspenders): ensure RecognizeMe agent is completely stopped.
-        /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
+        TARGET_USER='\(qUser)'
+
+        # Step 1 (belt-and-suspenders): ensure current user's RecognizeMe agent is completely stopped.
+        if [ -n "$TARGET_USER" ]; then
+            /usr/bin/pkill -u "$TARGET_USER" -x RecognizeMe >/dev/null 2>&1 || true
+        else
+            /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
+        fi
 
         # Step 2a: Quit System Settings BEFORE removing RecognizeMe.prefPane so the active pane is never pulled out mid-render.
         /usr/bin/osascript -e 'tell application "System Settings" to quit' >/dev/null 2>&1 || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if ! /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
+            if [ -n "$TARGET_USER" ]; then
+                if ! /usr/bin/pgrep -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1; then
+                    break
+                fi
+            elif ! /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
                 break
             fi
             /bin/sleep 0.25
         done
-        if /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
-            /usr/bin/pkill -KILL -x "System Settings" >/dev/null 2>&1 || true
-        fi
-        for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
-            /usr/bin/pkill -KILL -x "$LOADER" >/dev/null 2>&1 || true
-        done
-
-        # Single administrator authorization block executing Steps 2b -> 3 -> 4 -> 5 in strict order.
-        read -r -d '' ADMIN_CMD <<'\(heredocMarker)' || true
-        set -u
-        TARGET_USER='\(qUser)'
-        TARGET_HOME='\(qHome)'
-        APP_SUPPORT_DIR='\(qAppSupport)'
-        USER_PREFPANE='\(qUserPrefPane)'
-
-        # 1. Final check: no RecognizeMe process alive
-        /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
-
-        # 2. Remove prefPane (system & user)
-        /bin/rm -rf "/Library/PreferencePanes/RecognizeMe.prefPane"
-        if [ -n "$USER_PREFPANE" ] && [ "$USER_PREFPANE" != "/" ]; then
-            /bin/rm -rf "$USER_PREFPANE"
-        fi
-
-        # 3. Remove RecognizeMe.app
-        /bin/rm -rf "/Applications/RecognizeMe.app"
-
-        # 4. Remove encrypted face templates, Application Support data, preferences & Keychain credentials
-        if [ -n "$APP_SUPPORT_DIR" ] && [ "$APP_SUPPORT_DIR" != "/" ]; then
-            if [ -d "$APP_SUPPORT_DIR/Vault" ]; then
-                /usr/bin/find "$APP_SUPPORT_DIR/Vault" -type f -exec /bin/rm -fP {} + >/dev/null 2>&1 || true
-            fi
-            /bin/rm -rf "$APP_SUPPORT_DIR"
-        fi
-        if [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != "/" ]; then
-            /bin/rm -f "$TARGET_HOME/Library/Preferences/ryo.RecognizeMe.plist"
-        fi
         if [ -n "$TARGET_USER" ]; then
-            for SVC in "ryo.RecognizeMe.adjudicator.escrow" "ryo.RecognizeMe.adjudicator.lockout" "ryo.RecognizeMe.adjudicator.template-key" "ryo.RecognizeMe.capture.sample-key" "ryo.RecognizeMe.enrollment-crop-key"; do
-                for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-                    /usr/bin/sudo -u "$TARGET_USER" /usr/bin/security delete-generic-password -s "$SVC" >/dev/null 2>&1 || break
-                done
+            if /usr/bin/pgrep -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1; then
+                /usr/bin/pkill -KILL -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1 || true
+            fi
+            for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+                /usr/bin/pkill -KILL -u "$TARGET_USER" -x "$LOADER" >/dev/null 2>&1 || true
+            done
+        else
+            if /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
+                /usr/bin/pkill -KILL -x "System Settings" >/dev/null 2>&1 || true
+            fi
+            for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+                /usr/bin/pkill -KILL -x "$LOADER" >/dev/null 2>&1 || true
             done
         fi
 
-        # 5. Forget all installer package receipts
+        # Single administrator authorization block strictly restricted to root-owned system paths
+        # (NEVER traverses or deletes paths inside unprivileged `$HOME`, eliminating symlink TOCTOU / CWE-59).
+        read -r -d '' ADMIN_CMD <<'\(heredocMarker)' || true
+        set -u
+        TARGET_USER='\(qUser)'
+
+        # 1. Final check: no RecognizeMe process alive
+        if [ -n "$TARGET_USER" ]; then
+            /usr/bin/pkill -u "$TARGET_USER" -x RecognizeMe >/dev/null 2>&1 || true
+        else
+            /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
+        fi
+
+        # 2. Remove system-wide prefPane & RecognizeMe.app
+        /bin/rm -rf "/Library/PreferencePanes/RecognizeMe.prefPane"
+        /bin/rm -rf "/Applications/RecognizeMe.app"
+
+        # 3. Forget all installer package receipts
         for PKG_ID in "ryo.RecognizeMe.pkg.app" "ryo.RecognizeMe.pkg.prefpane" "ryo.RecognizeMe.pkg"; do
             /usr/sbin/pkgutil --forget "$PKG_ID" >/dev/null 2>&1 || true
         done
@@ -752,6 +864,51 @@ final class PrefPaneViewModel {
 
         export RM_UNINSTALL_CMD="$ADMIN_CMD"
         if /usr/bin/osascript -e 'do shell script (system attribute "RM_UNINSTALL_CMD") with prompt (system attribute "RM_UNINSTALL_PROMPT") with administrator privileges' >/dev/null 2>&1; then
+            # Step 4: Clean user-scoped `$HOME` files & Keychain items strictly as the unprivileged user.
+            TARGET_HOME='\(qHome)'
+            APP_SUPPORT_DIR='\(qAppSupport)'
+            USER_PREFPANE='\(qUserPrefPane)'
+
+            if [ -n "$USER_PREFPANE" ] && [ "$USER_PREFPANE" != "/" ]; then
+                if [ -L "$USER_PREFPANE" ]; then
+                    /bin/rm -f "$USER_PREFPANE"
+                else
+                    /bin/rm -rf "$USER_PREFPANE"
+                fi
+            fi
+
+            if [ -n "$APP_SUPPORT_DIR" ] && [ "$APP_SUPPORT_DIR" != "/" ]; then
+                if [ -L "$APP_SUPPORT_DIR" ]; then
+                    /bin/rm -f "$APP_SUPPORT_DIR"
+                else
+                    if [ ! -L "$APP_SUPPORT_DIR/Vault" ] && [ -d "$APP_SUPPORT_DIR/Vault" ]; then
+                        /usr/bin/find -P "$APP_SUPPORT_DIR/Vault" -type f -exec /bin/rm -fP {} + >/dev/null 2>&1 || true
+                    fi
+                    /bin/rm -rf "$APP_SUPPORT_DIR"
+                fi
+            fi
+
+            if [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != "/" ] && [ ! -L "$TARGET_HOME/Library/Preferences" ]; then
+                /bin/rm -fP "$TARGET_HOME/Library/Preferences/ryo.RecognizeMe.plist" >/dev/null 2>&1 || true
+            fi
+
+            if [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != "/" ]; then
+                for CACHE_REL in "Library/Caches/ryo.RecognizeMe" "Library/HTTPStorages/ryo.RecognizeMe"; do
+                    CACHE_PATH="$TARGET_HOME/$CACHE_REL"
+                    if [ -L "$CACHE_PATH" ]; then
+                        /bin/rm -f "$CACHE_PATH" >/dev/null 2>&1 || true
+                    elif [ -d "$CACHE_PATH" ]; then
+                        /bin/rm -rf "$CACHE_PATH" >/dev/null 2>&1 || true
+                    fi
+                done
+            fi
+
+            for SVC in "ryo.RecognizeMe.adjudicator.escrow" "ryo.RecognizeMe.adjudicator.lockout" "ryo.RecognizeMe.adjudicator.template-key" "ryo.RecognizeMe.capture.sample-key" "ryo.RecognizeMe.enrollment-crop-key"; do
+                for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                    /usr/bin/security delete-generic-password -s "$SVC" >/dev/null 2>&1 || break
+                done
+            done
+
             /usr/bin/osascript -e 'display notification (system attribute "RM_UNINSTALL_NOTIF_BODY") with title (system attribute "RM_UNINSTALL_NOTIF_TITLE")' >/dev/null 2>&1 || true
         fi
         """

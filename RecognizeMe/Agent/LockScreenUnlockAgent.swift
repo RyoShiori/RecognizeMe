@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenUnlockAgent.swift
 //  RecognizeMe
@@ -20,6 +21,7 @@
 //
 
 import AppKit
+import CoreGraphics
 import Foundation
 import Observation
 import os
@@ -43,6 +45,8 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     /// Safety idle ceiling (seconds) if the lock screen stays awake unattended with no face detected
     /// (normally macOS display sleep turns the camera off much earlier).
     var attemptTimeoutSeconds: TimeInterval = 120.0
+    /// Optional reauthentication timeout in seconds since the last manual Touch ID / password unlock (`0` = disabled).
+    var reauthTimeoutSeconds: TimeInterval = 0.0
     /// Horizontal shake settling wait (~1.11 s) matching `LAUIShakeAnimationBuilder.analyticalSettlingDuration()`.
     var failureShakeDurationSeconds: TimeInterval = LAUIShakeParameters.springBeginTime + LAUIShakeAnimationBuilder.analyticalSettlingDuration()
     /// `5.50 s` Face <-> Fingerprint carousel dwell duration before yielding once failure limit is reached.
@@ -51,6 +55,8 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     var postInjectionUnlockWatchdogSeconds: TimeInterval = 4.0
     /// Brief delay after lock notification before starting camera/focus checks so loginwindow finishes mounting its password box.
     var lockAppearSettleSeconds: TimeInterval = 0.12
+    /// Continuous face-free duration required after manual lock before a returning face unlocks (Trigger A).
+    var absenceThresholdSeconds: TimeInterval = LockScreenUnlockGateDefaults.absenceThresholdSeconds
     /// Path for safe non-secret JSONL telemetry logs.
     var eventLogURL: URL = LockScreenUnlockAgentConfiguration.defaultEventLogURL()
 
@@ -65,6 +71,7 @@ nonisolated enum AgentUnlockPhase: String, Codable, Equatable, Sendable {
     case stopped
     case standbyUnlocked
     case preflightRejected
+    case observingUnlockGate
     case authenticating
     case injectingPassword
     case unlockedRetracting
@@ -160,15 +167,25 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored let sessionMonitor: LockScreenSessionMonitor
     @ObservationIgnored private let cameraFeed: LockScreenCameraFeed
     @ObservationIgnored private let passwordInjector: LockScreenPasswordInjector
+    @ObservationIgnored private let facePresenceDetector: any LockScreenFacePresenceDetecting
+    @ObservationIgnored private let hidInputReader: any LockScreenHIDInputReading
 
     // MARK: - Lock-Session Runtime Bookkeeping
 
     @ObservationIgnored private var lockCycleID = UUID()
     @ObservationIgnored private var lockSessionStartMediaTime: CFTimeInterval?
     @ObservationIgnored private var lockUIShownMediaTime: CFTimeInterval?
+    @ObservationIgnored private var unlockGate: LockScreenUnlockGate
+    @ObservationIgnored private var intentInputDetector = LockScreenHIDIntentDetector()
+    @ObservationIgnored private var intentInputMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var isObservingUnlockGate: Bool = false
+    @ObservationIgnored private var observationGeneration: UInt64 = 0
+    @ObservationIgnored private var isDisplayAsleep: Bool = false
+    @ObservationIgnored private var lastSleepWakeMediaTime: CFTimeInterval? = nil
     @ObservationIgnored private var authSession: AuthenticationSession?
     @ObservationIgnored private var activeAttemptTask: Task<Void, Never>?
     @ObservationIgnored private var attemptTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var reauthTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var postInjectionWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var failedAttemptsInCurrentLock: Int = 0
     @ObservationIgnored private var didInjectInCurrentLock: Bool = false
@@ -191,7 +208,9 @@ final class LockScreenUnlockAgent {
         pipelineRuntime: RecognitionPipelineRuntime = RecognitionPipelineRuntime(),
         permissions: AgentSystemPermissions? = nil,
         passwordInjector: LockScreenPasswordInjector = LockScreenPasswordInjector(),
-        cameraFeed: LockScreenCameraFeed = LockScreenCameraFeed()
+        cameraFeed: LockScreenCameraFeed = LockScreenCameraFeed(),
+        facePresenceDetector: any LockScreenFacePresenceDetecting = VisionLockScreenFacePresenceDetector(),
+        hidInputReader: any LockScreenHIDInputReading = SystemLockScreenHIDInputReader()
     ) {
         self.configuration = configuration
         var loadedSettings = initialSettings ?? RecognizeMeSettingsStore.loadSettings()
@@ -200,11 +219,15 @@ final class LockScreenUnlockAgent {
         if !preserveConfigurationLimits {
             self.configuration.maxFailedAttempts = loadedSettings.maxFailedAttempts
             self.configuration.attemptTimeoutSeconds = loadedSettings.idleTimeoutSeconds
+            self.configuration.reauthTimeoutSeconds = loadedSettings.reauthTimeoutSeconds
         }
         self.pipelineRuntime = pipelineRuntime
         self.permissions = permissions ?? AgentSystemPermissions()
         self.passwordInjector = passwordInjector
         self.cameraFeed = cameraFeed
+        self.facePresenceDetector = facePresenceDetector
+        self.hidInputReader = hidInputReader
+        self.unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
 
         // Agent explicitly owns `LockScreenSessionMonitor` and drives `LockScreenIslandController`
         // (`followSystemLockState: false`) to prevent lock notification storms from resetting active
@@ -240,7 +263,7 @@ final class LockScreenUnlockAgent {
         let reclaimed = lastSpaceAudit?.reclaimedLiveSpaceIDs ?? []
         recordEvent(
             event: "agent_started",
-            detail: "spaceLevel=\(configuration.spaceAbsoluteLevel) activeSpace=\(activeSpaceID.map(String.init) ?? "nil") staleFound=\(staleCount) reclaimed=\(reclaimed) maxFailures=\(configuration.maxFailedAttempts)"
+            detail: "spaceLevel=\(configuration.spaceAbsoluteLevel) activeSpace=\(activeSpaceID.map(String.init) ?? "nil") staleFound=\(staleCount) reclaimed=\(reclaimed) maxFailures=\(configuration.maxFailedAttempts) reauthTimeout=\(Int(configuration.reauthTimeoutSeconds))s"
         )
 
         // 2. Observe display sleep/wake so camera turns off immediately on display sleep.
@@ -254,15 +277,17 @@ final class LockScreenUnlockAgent {
             guard let self else { return }
             await self.pipelineRuntime.adjudicator.updateRuntimePolicy(
                 maxConsecutiveFailures: self.configuration.maxFailedAttempts,
-                driftCosineFloor: self.currentSettings.templateEvolutionDriftFloor
+                driftCosineFloor: self.currentSettings.templateEvolutionDriftFloor,
+                reauthTimeoutSeconds: self.configuration.reauthTimeoutSeconds
             )
             await self.refreshReadinessState()
             guard self.isRunning else { return }
 
-            // Background warm-up of CoreML FacePrint ANE weights when an enrolled template exists,
-            // eliminating cold model-load latency on the first lock screen.
+            // Background warm-up of CoreML FacePrint ANE weights & Vision face-presence detector when an
+            // enrolled template exists, eliminating cold model-load latency on the first lock screen.
             if self.enrolledUserCount > 0 {
                 let runtime = self.pipelineRuntime
+                let presenceDetector = self.facePresenceDetector
                 Task.detached(priority: .utility) {
                     if let provider = try? runtime.resolveProvider() {
                         let dummy = GrayscaleFaceCrop(
@@ -272,11 +297,19 @@ final class LockScreenUnlockAgent {
                         )
                         _ = try? provider.extractFacePrint(from: dummy)
                     }
+                    presenceDetector.warmUpIfNeeded()
                 }
             }
 
             if self.currentSettings.agentEnabled && self.sessionMonitor.snapshot.shouldPresentLockIsland && !self.previousLockPresented {
-                self.handleLockSessionSnapshotChanged(self.sessionMonitor.snapshot)
+                self.previousLockPresented = true
+                self.isScreenLocked = true
+                self.beginLockScreenUnlockCycle(
+                    trigger: "startup_already_locked",
+                    lockUIShownInitially: self.sessionMonitor.snapshot.isLockUIShown,
+                    alreadyLockedOnWake: true,
+                    gateEntryMode: .strictObservation
+                )
             }
         }
     }
@@ -286,6 +319,9 @@ final class LockScreenUnlockAgent {
         isRunning = false
         perceptionSyncTask?.cancel()
         perceptionSyncTask = nil
+        isDisplayAsleep = false
+        displayPausedForSleep = false
+        lastSleepWakeMediaTime = nil
         cancelActiveLockCycle(dismissIsland: false)
         sessionMonitor.stop()
         removeWorkspaceObservers()
@@ -311,14 +347,17 @@ final class LockScreenUnlockAgent {
         currentSettings = clean
         configuration.maxFailedAttempts = clean.maxFailedAttempts
         configuration.attemptTimeoutSeconds = clean.idleTimeoutSeconds
+        configuration.reauthTimeoutSeconds = clean.reauthTimeoutSeconds
 
         await pipelineRuntime.adjudicator.updateRuntimePolicy(
             maxConsecutiveFailures: clean.maxFailedAttempts,
-            driftCosineFloor: clean.templateEvolutionDriftFloor
+            driftCosineFloor: clean.templateEvolutionDriftFloor,
+            reauthTimeoutSeconds: clean.reauthTimeoutSeconds
         )
 
         if !clean.agentEnabled {
-            cancelActiveLockCycle(dismissIsland: true)
+            cancelActiveLockCycle(dismissIsland: false)
+            islandController.hideSilently()
             phase = .standbyUnlocked
             lastStatusNote = "Disabled in System Settings"
             if wasEnabled {
@@ -329,6 +368,39 @@ final class LockScreenUnlockAgent {
             recordEvent(event: "agent_enabled_by_settings", detail: "lock_monitoring_resumed")
         }
 
+        if clean.agentEnabled && isScreenLocked && (isObservingUnlockGate || isScanningActive) && !isHandlingAttemptOutcome {
+            let activeCycleID = lockCycleID
+            if let remaining = await pipelineRuntime.adjudicator.reauthWindowRemainingSeconds() {
+                if isCycleActive(activeCycleID) {
+                    if remaining <= 0 {
+                        readinessState = .lockedOut(reason: .reauthTimeout)
+                        publishStatusSnapshot()
+                        failClosedYield(
+                            cycleID: activeCycleID,
+                            phase: .yieldedToPasscode,
+                            event: "reauth_timeout_reached_yield",
+                            detail: "timeoutSeconds=\(Int(configuration.reauthTimeoutSeconds))s(settings_updated)"
+                        )
+                    } else {
+                        scheduleReauthTimeoutWatchdog(cycleID: activeCycleID, remainingSeconds: remaining)
+                    }
+                }
+            } else {
+                reauthTimeoutTask?.cancel()
+                reauthTimeoutTask = nil
+            }
+        }
+
+        if clean.agentEnabled && !clean.delayUnlockAfterLock && unlockGate.isObserving {
+            if case .opened(let trigger) = unlockGate.openBecauseDisabledInSettings(), isObservingUnlockGate {
+                openUnlockGateAndStartAuthentication(
+                    cycleID: lockCycleID,
+                    trigger: trigger,
+                    initialFrame: nil
+                )
+            }
+        }
+
         await refreshReadinessState()
     }
 
@@ -337,11 +409,13 @@ final class LockScreenUnlockAgent {
     ///   Step 4 (app-owned Keychain items): Clear Keychain escrow + template vault keys cleanly
     ///           while `RecognizeMe.app` still holds Keychain ACL ownership.
     func prepareForUninstall() async {
-        cancelActiveLockCycle(dismissIsland: true)
+        cancelActiveLockCycle(dismissIsland: false)
+        islandController.hideSilently()
         permissions.setLoginItemEnabled(false)
         await clearAllEnrolledTemplates()
         await clearEscrowedPasscode()
         await pipelineRuntime.adjudicator.clearPersistedLockoutState()
+        RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
         stop()
     }
 
@@ -461,6 +535,7 @@ final class LockScreenUnlockAgent {
             throw EscrowVaultError.secretNotConfigured
         }
         try await pipelineRuntime.adjudicator.storeEscrowedSecret(bytes)
+        await pipelineRuntime.adjudicator.recordManualAuthWatermark()
         recordEvent(event: "escrow_secret_updated", detail: "keychain_stored")
         await refreshReadinessState()
     }
@@ -531,31 +606,88 @@ final class LockScreenUnlockAgent {
         isScreenLocked = shouldPresent
 
         if shouldPresent && !previousLockPresented {
+            if isDisplayAsleep {
+                if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+                    // Display is already asleep as the session locks (e.g. Apple Menu -> Sleep / Hot Corner Display Sleep).
+                    // Defer camera startup until `screensDidWakeNotification` arrives with wake-passthrough.
+                    previousLockPresented = true
+                    pausedForScreenSaver = false
+                    displayPausedForSleep = true
+                    recordEvent(
+                        event: "lock_detected_while_display_asleep",
+                        detail: "deferred_until_wake(locked=\(snapshot.isSessionLocked),ui=\(snapshot.isLockUIShown))"
+                    )
+                    return
+                }
+                isDisplayAsleep = false
+            }
+
             previousLockPresented = true
             pausedForScreenSaver = false
+
+            let now = CACurrentMediaTime()
+            let manualLockShortcutHeld = CGEventSource.flagsState(.hidSystemState)
+                .contains([.maskControl, .maskCommand])
+            let isRecentSleepWake: Bool
+            if !manualLockShortcutHeld,
+               let wakeAt = lastSleepWakeMediaTime,
+               (now - wakeAt) <= LockScreenUnlockGateDefaults.sleepWakePassthroughWindowSeconds {
+                isRecentSleepWake = true
+                lastSleepWakeMediaTime = nil
+            } else {
+                isRecentSleepWake = false
+            }
+
             beginLockScreenUnlockCycle(
-                trigger: "lock_detected(locked=\(snapshot.isSessionLocked),ui=\(snapshot.isLockUIShown),saver=\(snapshot.isScreenSaverActive))",
-                lockUIShownInitially: snapshot.isLockUIShown
+                trigger: isRecentSleepWake
+                    ? "lock_detected_after_sleep_wake(locked=\(snapshot.isSessionLocked),ui=\(snapshot.isLockUIShown),saver=\(snapshot.isScreenSaverActive))"
+                    : "lock_detected(locked=\(snapshot.isSessionLocked),ui=\(snapshot.isLockUIShown),saver=\(snapshot.isScreenSaverActive))",
+                lockUIShownInitially: snapshot.isLockUIShown,
+                alreadyLockedOnWake: isRecentSleepWake,
+                gateEntryMode: isRecentSleepWake ? .wakePassthrough : .strictObservation
             )
         } else if !shouldPresent && previousLockPresented {
             previousLockPresented = false
             pausedForScreenSaver = false
             handleScreenUnlocked()
-        } else if shouldPresent && snapshot.isScreenSaverActive && (cameraFeed.isRunning || isScanningActive) {
-            // If screensaver takes over while scanning, pause camera until screensaver ends / wakes.
+        } else if shouldPresent && snapshot.isScreenSaverActive && (cameraFeed.isRunning || isScanningActive || isObservingUnlockGate) {
+            // If screensaver takes over while observing or scanning, pause camera until screensaver ends / wakes
+            // while keeping the Notch lock visible.
             pausedForScreenSaver = true
             cancelActiveLockCycle(dismissIsland: false)
+            if islandController.isVisibleOnLockScreen && islandController.state != .yielded {
+                islandController.transition(to: .idle)
+            }
             recordEvent(event: "screensaver_paused_camera", detail: "screensaver_active")
         } else if shouldPresent && !snapshot.isScreenSaverActive && pausedForScreenSaver {
             pausedForScreenSaver = false
             beginLockScreenUnlockCycle(
                 trigger: "screensaver_ended_while_locked",
-                lockUIShownInitially: snapshot.isLockUIShown
+                lockUIShownInitially: snapshot.isLockUIShown,
+                alreadyLockedOnWake: true,
+                gateEntryMode: .wakePassthrough
             )
         } else if shouldPresent {
+            if !snapshot.isSessionLocked {
+                // `CGSSessionScreenIsLocked` just became `false` while `loginwindow` is still dismissing
+                // the Lock UI to enter the desktop: shut off the camera & watchdogs immediately while
+                // keeping the Notch lock visible until the desktop actually appears (`!shouldPresent`).
+                attemptTimeoutTask?.cancel()
+                attemptTimeoutTask = nil
+                reauthTimeoutTask?.cancel()
+                reauthTimeoutTask = nil
+                postInjectionWatchdogTask?.cancel()
+                postInjectionWatchdogTask = nil
+                isScanningActive = false
+                isObservingUnlockGate = false
+                cameraFeed.stop()
+            }
             if snapshot.isLockUIShown {
                 if lockUIShownMediaTime == nil {
                     lockUIShownMediaTime = CACurrentMediaTime()
+                }
+                if isObservingUnlockGate, !intentInputDetector.armed, let lockStart = lockSessionStartMediaTime {
+                    armIntentInputDetectorNow(lockMediaTime: lockStart)
                 }
             } else {
                 lockUIShownMediaTime = nil
@@ -565,7 +697,9 @@ final class LockScreenUnlockAgent {
 
     private func beginLockScreenUnlockCycle(
         trigger: String,
-        lockUIShownInitially: Bool
+        lockUIShownInitially: Bool,
+        alreadyLockedOnWake: Bool = false,
+        gateEntryMode: LockScreenUnlockGateEntryMode = .strictObservation
     ) {
         guard currentSettings.agentEnabled else {
             recordEvent(event: "lock_cycle_skipped_disabled", detail: trigger)
@@ -573,32 +707,34 @@ final class LockScreenUnlockAgent {
         }
         cancelActiveLockCycle(dismissIsland: false)
 
+        let effectiveGateEntryMode: LockScreenUnlockGateEntryMode =
+            (gateEntryMode == .strictObservation && !currentSettings.delayUnlockAfterLock)
+            ? .gateDisabled
+            : gateEntryMode
+
         let cycleID = UUID()
         let now = CACurrentMediaTime()
         lockCycleID = cycleID
         lockSessionStartMediaTime = now
         lockUIShownMediaTime = lockUIShownInitially ? now : nil
+        unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
+        _ = unlockGate.beginCycle(lockTime: now, entryMode: effectiveGateEntryMode)
         failedAttemptsInCurrentLock = 0
         didInjectInCurrentLock = false
         pendingEvolutionMatchInfo = nil
         displayPausedForSleep = false
         pausedForScreenSaver = false
+        isObservingUnlockGate = false
         isScanningActive = false
         isHandlingAttemptOutcome = false
         isFrameInFlight = false
 
-        recordEvent(event: "lock_cycle_begin", detail: trigger, includeLockElapsed: true)
+        recordEvent(event: "lock_cycle_begin", detail: "\(trigger) gateMode=\(effectiveGateEntryMode.rawValue)", includeLockElapsed: true)
 
         activeAttemptTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
-            // Allow macOS loginwindow a brief beat to present & focus its secure password box.
-            if self.configuration.lockAppearSettleSeconds > 0 {
-                try? await Task.sleep(for: .seconds(self.configuration.lockAppearSettleSeconds))
-            }
-            guard self.isCycleActive(cycleID) else { return }
-
-            // 1. Strict fail-closed preflight (zero prompts, zero stray windows on failure).
+            // 1. Strict fail-closed preflight (zero prompts, zero camera activation on failure).
             let cameraAuth = AgentSystemPermissions.currentCameraAuthorization()
             let axTrusted = AgentSystemPermissions.currentAccessibilityTrusted()
             let readiness = await self.pipelineRuntime.adjudicator.syncState()
@@ -606,37 +742,29 @@ final class LockScreenUnlockAgent {
 
             self.readinessState = readiness
 
-            guard axTrusted else {
-                self.failClosedYield(
-                    cycleID: cycleID,
-                    phase: .preflightRejected,
-                    event: "preflight_failed_no_accessibility",
-                    detail: "AXIsProcessTrusted=false -> fail-closed yield"
-                )
-                return
+            let readyUserCount: Int?
+            if case .ready(let count) = readiness {
+                readyUserCount = count
+            } else {
+                readyUserCount = nil
             }
-            guard cameraAuth.isGranted else {
-                self.failClosedYield(
-                    cycleID: cycleID,
-                    phase: .preflightRejected,
-                    event: "preflight_failed_no_camera",
-                    detail: "cameraAuth=\(cameraAuth.rawValue) -> fail-closed yield"
-                )
-                return
+            let canRunFaceAuth = axTrusted && cameraAuth.isGranted && (readyUserCount != nil)
+            if !canRunFaceAuth {
+                self.publishStatusSnapshot()
             }
-            guard case .ready(let userCount) = readiness else {
-                self.failClosedYield(
-                    cycleID: cycleID,
-                    phase: .preflightRejected,
-                    event: "preflight_failed_adjudicator_not_ready",
-                    detail: "readiness=\(String(describing: readiness)) -> fail-closed yield"
-                )
-                return
-            }
+            let initialIslandState: LockScreenIslandState = canRunFaceAuth ? .idle : .yielded
 
-            // 2. Preflight passed -> wait for validated physical-notch geometry (never show a placeholder frame!)
-            //    then expand lock-screen island from exact notch coordinates (left padlock + right face).
-            let presented = await self.islandController.presentForLockScreenAwaitingGeometry()
+            // 2. Always keep the lock visible on the Notch while the Mac is locked (showing fingerprint-only
+            //    immediately if Face ID is locked out or unavailable).
+            let presented: Bool
+            if alreadyLockedOnWake {
+                presented = await self.islandController.presentAlreadyLockedForWakeAwaitingGeometry(targetState: initialIslandState)
+            } else {
+                presented = await self.islandController.presentForLockScreenAwaitingGeometry(
+                    targetState: initialIslandState,
+                    eventMediaTime: now
+                )
+            }
             guard self.isCycleActive(cycleID) else { return }
             guard presented, self.islandController.isVisibleOnLockScreen else {
                 self.failClosedYield(
@@ -648,21 +776,223 @@ final class LockScreenUnlockAgent {
                 return
             }
             self.activeSpaceID = self.islandController.spaceManager.activeSpaceID
+
+            guard axTrusted else {
+                self.failClosedYield(
+                    cycleID: cycleID,
+                    phase: .preflightRejected,
+                    event: "preflight_failed_no_accessibility",
+                    detail: "AXIsProcessTrusted=false -> fingerprint-only on notch"
+                )
+                return
+            }
+            guard cameraAuth.isGranted else {
+                self.failClosedYield(
+                    cycleID: cycleID,
+                    phase: .preflightRejected,
+                    event: "preflight_failed_no_camera",
+                    detail: "cameraAuth=\(cameraAuth.rawValue) -> fingerprint-only on notch"
+                )
+                return
+            }
+            guard let userCount = readyUserCount else {
+                self.failClosedYield(
+                    cycleID: cycleID,
+                    phase: .preflightRejected,
+                    event: "preflight_failed_adjudicator_not_ready",
+                    detail: "readiness=\(String(describing: readiness)) -> fingerprint-only on notch"
+                )
+                return
+            }
+
             self.recordEvent(
-                event: "island_expanded",
+                event: alreadyLockedOnWake ? "island_wake_terminal_ready" : "island_expanded",
                 detail: "users=\(userCount) space=\(self.activeSpaceID.map(String.init) ?? "nil")@\(self.configuration.spaceAbsoluteLevel)",
                 includeLockElapsed: true
             )
 
-            // 3. Start continuous face scanning (Attempt #1).
-            await self.startAuthenticationAttempt(cycleID: cycleID, attemptNumber: 1, preserveCarouselVisual: false)
+            // Allow macOS loginwindow the remainder of `lockAppearSettleSeconds` (if any) before starting camera/focus checks.
+            let elapsedSinceLock = CACurrentMediaTime() - now
+            let remainingSettle = self.configuration.lockAppearSettleSeconds - elapsedSinceLock
+            if !alreadyLockedOnWake && remainingSettle > 0.005 {
+                try? await Task.sleep(for: .seconds(remainingSettle))
+                guard self.isCycleActive(cycleID) else { return }
+            }
+
+            // Arm live reauthentication-timeout deadline watchdog if enabled so a lock screen that
+            // stays awake across the timeout boundary yields quietly to fingerprint-only without shaking.
+            if let remainingReauth = await self.pipelineRuntime.adjudicator.reauthWindowRemainingSeconds() {
+                guard self.isCycleActive(cycleID) else { return }
+                if remainingReauth <= 0 {
+                    self.readinessState = .lockedOut(reason: .reauthTimeout)
+                    self.publishStatusSnapshot()
+                    self.failClosedYield(
+                        cycleID: cycleID,
+                        phase: .yieldedToPasscode,
+                        event: "reauth_timeout_reached_yield",
+                        detail: "timeoutSeconds=\(Int(self.configuration.reauthTimeoutSeconds))s"
+                    )
+                    return
+                }
+                self.scheduleReauthTimeoutWatchdog(cycleID: cycleID, remainingSeconds: remainingReauth)
+            }
+
+            // 3. Enforce unlock release gate:
+            //    - Wake passthrough (sleep/display/screensaver wake): open immediately -> start scanning.
+            //    - Strict manual lock: enter observation period until continuous absence >= 1.5 s followed
+            //      by face arrival (Trigger A), or explicit user key press / mouse click (Trigger B).
+            if let openTrigger = self.unlockGate.activeTrigger {
+                self.recordEvent(
+                    event: "unlock_gate_opened",
+                    detail: openTrigger.telemetrySummary,
+                    includeLockElapsed: true
+                )
+                await self.startAuthenticationAttempt(cycleID: cycleID, attemptNumber: 1, preserveCarouselVisual: false)
+            } else {
+                self.startUnlockGateObservation(cycleID: cycleID, lockMediaTime: now)
+            }
+        }
+    }
+
+    // MARK: - Post-Lock Unlock Gate Observation (Trigger A: Absence->Arrival, Trigger B: Key/Click)
+
+    private func startUnlockGateObservation(cycleID: UUID, lockMediaTime: CFTimeInterval) {
+        guard isCycleActive(cycleID), unlockGate.isObserving else { return }
+
+        isObservingUnlockGate = true
+        observationGeneration &+= 1
+        isScanningActive = false
+        isHandlingAttemptOutcome = false
+        isFrameInFlight = false
+        phase = .observingUnlockGate
+        lastStatusNote = "Locked — waiting for absence or key/click"
+
+        recordEvent(
+            event: "unlock_gate_observing",
+            detail: String(format: "absenceThreshold=%.2fs", unlockGate.absenceThresholdSeconds),
+            includeLockElapsed: true
+        )
+
+        startIntentInputMonitor(cycleID: cycleID, lockMediaTime: lockMediaTime)
+        scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+
+        // Start camera feed freshly for post-lock absence/presence observation.
+        if !cameraFeed.isRunning {
+            cameraFeed.start(
+                onFrame: { [weak self] frame in
+                    Task { @MainActor [weak self] in
+                        self?.handleCameraFrame(frame, cycleID: cycleID)
+                    }
+                },
+                onError: { [weak self] camError in
+                    Task { @MainActor [weak self] in
+                        self?.handleCameraFeedError(camError, cycleID: cycleID)
+                    }
+                }
+            )
+        } else {
+            cameraFeed.setConsumerBusy(false)
+        }
+    }
+
+    private func armIntentInputDetectorNow(lockMediaTime: CFTimeInterval) {
+        guard !intentInputDetector.armed else { return }
+        if lockUIShownMediaTime == nil {
+            lockUIShownMediaTime = CACurrentMediaTime()
+        }
+        let baseline = hidInputReader.readSnapshot()
+        let minimumEventTime = max(
+            baseline.mediaTime,
+            lockMediaTime + LockScreenUnlockGateDefaults.postLockInputGraceSeconds
+        )
+        intentInputDetector.arm(baseline: baseline, minimumEventMediaTime: minimumEventTime)
+    }
+
+    private func startIntentInputMonitor(cycleID: UUID, lockMediaTime: CFTimeInterval) {
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+        intentInputDetector.reset()
+
+        if lockUIShownMediaTime != nil || LockScreenSessionMonitor.queryLockUIIsShowing() {
+            armIntentInputDetectorNow(lockMediaTime: lockMediaTime)
+        }
+
+        let pollInterval = LockScreenUnlockGateDefaults.inputPollIntervalSeconds
+        intentInputMonitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pollInterval))
+                guard let self,
+                      self.isCycleActive(cycleID),
+                      self.isObservingUnlockGate,
+                      !Task.isCancelled else {
+                    return
+                }
+
+                if !self.intentInputDetector.armed {
+                    if self.lockUIShownMediaTime != nil || LockScreenSessionMonitor.queryLockUIIsShowing() {
+                        self.armIntentInputDetectorNow(lockMediaTime: lockMediaTime)
+                    }
+                    continue
+                }
+
+                let snapshot = self.hidInputReader.readSnapshot()
+                if let detected = self.intentInputDetector.poll(snapshot: snapshot) {
+                    let transition = self.unlockGate.recordUserIntentInput(
+                        kind: detected.kind,
+                        eventMediaTime: detected.eventMediaTime
+                    )
+                    if case .opened(let trigger) = transition {
+                        self.openUnlockGateAndStartAuthentication(
+                            cycleID: cycleID,
+                            trigger: trigger,
+                            initialFrame: nil
+                        )
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func openUnlockGateAndStartAuthentication(
+        cycleID: UUID,
+        trigger: LockScreenUnlockGateTrigger,
+        initialFrame: LockScreenCameraFrame?
+    ) {
+        guard isCycleActive(cycleID), isObservingUnlockGate else { return }
+
+        isObservingUnlockGate = false
+        observationGeneration &+= 1
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+        intentInputDetector.reset()
+        attemptTimeoutTask?.cancel()
+        attemptTimeoutTask = nil
+        isFrameInFlight = true
+        cameraFeed.setConsumerBusy(true)
+
+        recordEvent(
+            event: "unlock_gate_opened",
+            detail: trigger.telemetrySummary,
+            includeLockElapsed: true
+        )
+
+        activeAttemptTask?.cancel()
+        activeAttemptTask = Task { @MainActor [weak self] in
+            await self?.startAuthenticationAttempt(
+                cycleID: cycleID,
+                attemptNumber: 1,
+                preserveCarouselVisual: false,
+                initialFrame: initialFrame
+            )
         }
     }
 
     private func startAuthenticationAttempt(
         cycleID: UUID,
         attemptNumber: Int,
-        preserveCarouselVisual: Bool
+        preserveCarouselVisual: Bool,
+        initialFrame: LockScreenCameraFrame? = nil
     ) async {
         guard isCycleActive(cycleID) else { return }
 
@@ -733,14 +1063,20 @@ final class LockScreenUnlockAgent {
                     }
                 }
             )
+        } else if let initialFrame {
+            handleCameraFrame(initialFrame, cycleID: cycleID)
         } else {
+            // Brief post-arrival settle so a user stepping/leaning back into view finishes moving
+            // before the 3-frame neural PAD quorum window starts (prevents arrival-frame motion blur).
+            try? await Task.sleep(for: .milliseconds(180))
+            guard isCycleActive(cycleID), self.authSession === session else { return }
             cameraFeed.setConsumerBusy(false)
         }
     }
 
     private func scheduleUnattendedIdleWatchdog(cycleID: UUID) {
         attemptTimeoutTask?.cancel()
-        let idleLimitSec = max(15.0, configuration.attemptTimeoutSeconds)
+        let idleLimitSec = max(0.5, configuration.attemptTimeoutSeconds)
         attemptTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(idleLimitSec))
             guard let self, self.isCycleActive(cycleID), !Task.isCancelled else { return }
@@ -748,11 +1084,107 @@ final class LockScreenUnlockAgent {
         }
     }
 
+    private func scheduleReauthTimeoutWatchdog(cycleID: UUID, remainingSeconds: TimeInterval) {
+        reauthTimeoutTask?.cancel()
+        let delaySec = max(0.05, remainingSeconds)
+        reauthTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delaySec))
+            guard let self, self.isCycleActive(cycleID), !Task.isCancelled else { return }
+            let latestReadiness = await self.pipelineRuntime.adjudicator.syncState()
+            guard self.isCycleActive(cycleID), !Task.isCancelled else { return }
+            guard case .lockedOut(let reason) = latestReadiness, reason == .reauthTimeout else {
+                if let updatedRemaining = await self.pipelineRuntime.adjudicator.reauthWindowRemainingSeconds(),
+                   updatedRemaining > 0,
+                   self.isCycleActive(cycleID) {
+                    self.scheduleReauthTimeoutWatchdog(cycleID: cycleID, remainingSeconds: updatedRemaining)
+                }
+                return
+            }
+            guard (self.isScanningActive || self.isObservingUnlockGate), !self.isHandlingAttemptOutcome else { return }
+            self.readinessState = latestReadiness
+            self.publishStatusSnapshot()
+            self.failClosedYield(
+                cycleID: cycleID,
+                phase: .yieldedToPasscode,
+                event: "reauth_timeout_reached_yield",
+                detail: "timeoutSeconds=\(Int(self.configuration.reauthTimeoutSeconds))s"
+            )
+        }
+    }
+
     private func handleCameraFrame(_ frame: LockScreenCameraFrame, cycleID: UUID) {
         guard isCycleActive(cycleID),
-              isScanningActive,
               !isHandlingAttemptOutcome,
-              !isFrameInFlight,
+              !isFrameInFlight else {
+            return
+        }
+
+        // Strictly reject any frame captured prior to the current lock moment.
+        guard let lockStart = lockSessionStartMediaTime,
+              frame.mediaTimestamp >= lockStart else {
+            return
+        }
+
+        // Phase A: Post-lock observation period (gate closed -> evaluate face presence / continuous absence only).
+        if isObservingUnlockGate && unlockGate.isObserving {
+            isFrameInFlight = true
+            cameraFeed.setConsumerBusy(true)
+            let expectedObsGen = observationGeneration
+            let detector = facePresenceDetector
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let facePresent = detector.detectFacePresent(in: frame.image)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    guard self.isCycleActive(cycleID),
+                          self.isObservingUnlockGate,
+                          self.observationGeneration == expectedObsGen,
+                          !self.isHandlingAttemptOutcome else {
+                        return
+                    }
+
+                    let transition = self.unlockGate.ingestObservationFrame(
+                        facePresent: facePresent,
+                        timestamp: frame.mediaTimestamp
+                    )
+                    switch transition {
+                    case .absenceWindowSatisfied(let observedAbsenceSec):
+                        self.recordEvent(
+                            event: "unlock_gate_absence_satisfied",
+                            detail: String(
+                                format: "observedAbsenceSec=%.2f threshold=%.2fs",
+                                observedAbsenceSec,
+                                self.unlockGate.absenceThresholdSeconds
+                            ),
+                            includeLockElapsed: true
+                        )
+                        // Nobody is present -> arm unattended idle watchdog so camera shuts off cleanly
+                        // if the user never returns and display sleep is disabled.
+                        self.scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+                        self.isFrameInFlight = false
+                        self.cameraFeed.setConsumerBusy(false)
+
+                    case .opened(let trigger):
+                        // Discard the initial arrival-transition frame (typically motion-blurred as the user
+                        // leans/walks back into view) so neural PAD evaluates settled subsequent frames.
+                        self.openUnlockGateAndStartAuthentication(
+                            cycleID: cycleID,
+                            trigger: trigger,
+                            initialFrame: nil
+                        )
+
+                    case .unchanged, .ignoredPreLockFrame, .ignoredAlreadyAllowed:
+                        self.isFrameInFlight = false
+                        self.cameraFeed.setConsumerBusy(false)
+                    }
+                }
+            }
+            return
+        }
+
+        // Phase B: Gate open -> feed frames directly into the unmodified Dual-Verdict recognition session.
+        guard isScanningActive,
+              unlockGate.isAllowed,
               let session = authSession else {
             return
         }
@@ -828,6 +1260,8 @@ final class LockScreenUnlockAgent {
             isScanningActive = false
             attemptTimeoutTask?.cancel()
             attemptTimeoutTask = nil
+            reauthTimeoutTask?.cancel()
+            reauthTimeoutTask = nil
             cameraFeed.stop()
             authSession = nil
 
@@ -851,13 +1285,54 @@ final class LockScreenUnlockAgent {
             cameraFeed.setConsumerBusy(true)
 
             let isTerminalLockout: Bool
+            let mayBeReauthExpiry: Bool
             switch reason {
-            case .adjudicatorSpoofSuspected, .adjudicatorBlocked(.lockedOut), .adjudicatorBlocked(.noSecret):
+            case .adjudicatorBlocked(.lockedOut):
                 isTerminalLockout = true
+                mayBeReauthExpiry = (configuration.reauthTimeoutSeconds > 0)
+            case .adjudicatorBlocked(.noSecret):
+                isTerminalLockout = true
+                mayBeReauthExpiry = false
+            case .adjudicatorSpoofSuspected(.engaged), .adjudicatorSpoofSuspected(.alreadyEngaged):
+                isTerminalLockout = true
+                mayBeReauthExpiry = false
             case .adjudicatorNoMatch(.engaged), .adjudicatorNoMatch(.alreadyEngaged):
                 isTerminalLockout = true
+                mayBeReauthExpiry = false
+            case .verdictDisagreement:
+                isTerminalLockout = false
+                mayBeReauthExpiry = (configuration.reauthTimeoutSeconds > 0)
             default:
                 isTerminalLockout = false
+                mayBeReauthExpiry = false
+            }
+
+            if mayBeReauthExpiry {
+                let reasonSummary = Self.safeRejectionSummary(reason)
+                activeAttemptTask?.cancel()
+                activeAttemptTask = Task { @MainActor [weak self] in
+                    guard let self, self.isCycleActive(cycleID) else { return }
+                    let latestReadiness = await self.pipelineRuntime.adjudicator.syncState()
+                    guard self.isCycleActive(cycleID) else { return }
+                    if case .lockedOut(.reauthTimeout) = latestReadiness {
+                        self.readinessState = latestReadiness
+                        self.publishStatusSnapshot()
+                        self.failClosedYield(
+                            cycleID: cycleID,
+                            phase: .yieldedToPasscode,
+                            event: "reauth_timeout_reached_yield",
+                            detail: "timeoutSeconds=\(Int(self.configuration.reauthTimeoutSeconds))s"
+                        )
+                        return
+                    }
+                    self.handleFailedAttempt(
+                        cycleID: cycleID,
+                        attemptNumber: attemptNumber,
+                        reasonSummary: reasonSummary,
+                        forceYieldAfterCarousel: isTerminalLockout
+                    )
+                }
+                return
             }
 
             handleFailedAttempt(
@@ -870,7 +1345,7 @@ final class LockScreenUnlockAgent {
     }
 
     private func handleUnattendedIdleCeiling(cycleID: UUID, idleSeconds: TimeInterval) {
-        guard isCycleActive(cycleID), isScanningActive, !isHandlingAttemptOutcome else { return }
+        guard isCycleActive(cycleID), (isScanningActive || isObservingUnlockGate), !isHandlingAttemptOutcome else { return }
         // Quietly yield if the lock screen stays awake completely unattended for the full idle ceiling
         // (no shake, no sound, turns off camera cleanly).
         failClosedYield(
@@ -892,9 +1367,15 @@ final class LockScreenUnlockAgent {
         // 1. Pre-check Accessibility & password-box focus off `@MainActor` BEFORE playing success animation or touching Keychain.
         //    When an idle ScreenSaver is active (`screenLockUIIsShowing == 0`), allow pending Lock UI so `redeemAndInject`
         //    can wake the ScreenSaver first and then strictly verify `AXSecureTextField` focus before reading Keychain.
+        let intentKeyDownAt = unlockGate.intentTriggerKeyDownMediaTime
+        let isWakePassthrough = (unlockGate.activeTrigger == .wakeFromSleep)
+        let maxExistingChars = (intentKeyDownAt != nil || isWakePassthrough) ? 1 : 0
         let injector = passwordInjector
         let focusCheck = await Task.detached(priority: .userInitiated) {
-            injector.preflightFocusCheck(allowPendingLockUI: true)
+            injector.preflightFocusCheck(
+                allowPendingLockUI: true,
+                maxAllowedExistingCharacters: maxExistingChars
+            )
         }.value
         guard isCycleActive(cycleID) else { return }
         guard focusCheck.isReadyForInjection else {
@@ -944,7 +1425,9 @@ final class LockScreenUnlockAgent {
         let outcome = await passwordInjector.redeemAndInject(
             receipt: matchInfo.receipt,
             adjudicator: pipelineRuntime.adjudicator,
-            lockUIShownAt: lockUIShownMediaTime
+            lockUIShownAt: lockUIShownMediaTime,
+            intentTriggerKeyDownAt: intentKeyDownAt,
+            isWakePassthrough: isWakePassthrough
         )
         deferredSpinnerTask?.cancel()
         guard isCycleActive(cycleID) else { return }
@@ -954,9 +1437,12 @@ final class LockScreenUnlockAgent {
             didInjectInCurrentLock = true
             pendingEvolutionMatchInfo = matchInfo
             phase = .unlockedRetracting
-            // On exact result frame: immediately exit Spinner (if active) -> `3 Matched` (same-frame
-            // `_successColor` + checkmark + `unlock.caf`) -> `6 Finishing` -> `0.55 s` horizontal retract!
-            islandController.triggerSuccess(autoRetractAfter: LAUIGlyphStateMinimumDuration.defaultStateSeconds)
+            lastStatusNote = "Password submitted — awaiting macOS desktop unlock…"
+            // Keep the lock closed on the Notch until macOS actually unlocks and enters the desktop
+            // (`handleScreenUnlocked()`). Only spin if `loginwindow` takes >200 ms to verify credentials.
+            if islandController.state == .authenticating {
+                islandController.scheduleSpinnerIfStillWaiting(after: 0.20)
+            }
             recordEvent(
                 event: "password_injected_ok",
                 detail: "unicode_per_char_plus_return \(diag.summary)",
@@ -964,7 +1450,7 @@ final class LockScreenUnlockAgent {
             )
 
             // Fail-closed watchdog: if loginwindow stays locked (e.g., outdated escrowed password),
-            // NEVER retry — immediately yield to manual password entry!
+            // NEVER retry — switch right wing to fingerprint-only while keeping the Notch lock visible!
             postInjectionWatchdogTask?.cancel()
             let watchdogSec = configuration.postInjectionUnlockWatchdogSeconds
             postInjectionWatchdogTask = Task { @MainActor [weak self] in
@@ -990,7 +1476,7 @@ final class LockScreenUnlockAgent {
         }
     }
 
-    // MARK: - Failure Flow (Silent Shake -> 5.5 s Carousel + Continuous Background Scanning)
+    // MARK: - Failure Flow (Silent Shake -> Carousel + Continuous Scan Until Limit/Timeout -> Fingerprint Only)
 
     private func handleFailedAttempt(
         cycleID: UUID,
@@ -1003,7 +1489,7 @@ final class LockScreenUnlockAgent {
 
         phase = .failureShakingAndCarousel
         lastStatusNote = reachedLimit
-            ? "Face not matched (\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)) — yielding to password"
+            ? "Face not matched (\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)) — fingerprint only"
             : "Face not matched (\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)) — continuing scan"
 
         if reachedLimit {
@@ -1015,8 +1501,10 @@ final class LockScreenUnlockAgent {
             cameraFeed.setConsumerBusy(true)
         }
 
-        // Trigger silent horizontal shake; LockScreenIslandController enters the 5.5 s carousel after shake.
-        islandController.triggerFailure(autoEnterCarousel: true)
+        // Trigger silent horizontal shake:
+        // - Below limit: enters Face<->Fingerprint alternating carousel while continuous face scan resumes.
+        // - At limit   : transitions directly from shake to fingerprint-only (lock remains visible on Notch).
+        islandController.triggerFailure(autoEnterCarousel: !reachedLimit, terminalFingerprintOnly: reachedLimit)
 
         recordEvent(
             event: "auth_attempt_failed",
@@ -1025,26 +1513,16 @@ final class LockScreenUnlockAgent {
         )
 
         let shakeWait = configuration.failureShakeDurationSeconds
-        let carouselWait = configuration.carouselCycleDurationSeconds
 
         activeAttemptTask?.cancel()
         activeAttemptTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
-            // Wait for silent horizontal shake (~1.11 s) to settle before entering carousel.
+            // Wait for silent horizontal shake (~1.11 s) to settle.
             try? await Task.sleep(for: .seconds(shakeWait))
             guard self.isCycleActive(cycleID), !Task.isCancelled else { return }
-            self.recordEvent(
-                event: "carousel_entered",
-                detail: reachedLimit
-                    ? "terminalYieldAfter=\(String(format: "%.2f", carouselWait))s"
-                    : "continuousBackgroundScan=true",
-                includeLockElapsed: true
-            )
 
             if reachedLimit {
-                try? await Task.sleep(for: .seconds(carouselWait))
-                guard self.isCycleActive(cycleID), !Task.isCancelled else { return }
                 self.failClosedYield(
                     cycleID: cycleID,
                     phase: .yieldedToPasscode,
@@ -1052,6 +1530,11 @@ final class LockScreenUnlockAgent {
                     detail: "failedAttempts=\(self.failedAttemptsInCurrentLock)/\(self.configuration.maxFailedAttempts)"
                 )
             } else {
+                self.recordEvent(
+                    event: "carousel_entered",
+                    detail: "continuousBackgroundScan=true",
+                    includeLockElapsed: true
+                )
                 // Resume continuous face scanning immediately while the Face<->Fingerprint carousel runs.
                 // Any subsequent face match unlocks right away without waiting for a 5.5 s timer.
                 await self.startAuthenticationAttempt(
@@ -1070,8 +1553,12 @@ final class LockScreenUnlockAgent {
         let wasFaceUnlock = didInjectInCurrentLock
         let matchInfoForEvolution = pendingEvolutionMatchInfo
         pendingEvolutionMatchInfo = nil
+        isDisplayAsleep = false
+        displayPausedForSleep = false
+        lastSleepWakeMediaTime = nil
 
-        cancelActiveLockCycle(dismissIsland: true)
+        cancelActiveLockCycle(dismissIsland: false)
+        islandController.completeUnlockIntoDesktop(showFaceSuccess: wasFaceUnlock)
         phase = .standbyUnlocked
 
         if wasFaceUnlock, let elapsedMs {
@@ -1179,10 +1666,18 @@ final class LockScreenUnlockAgent {
         guard isCycleActive(cycleID) else { return }
         lockCycleID = UUID() // invalidate any further callbacks from this cycle
         didInjectInCurrentLock = false
+        isObservingUnlockGate = false
+        observationGeneration &+= 1
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+        intentInputDetector.reset()
+        unlockGate.reset()
         isScanningActive = false
         isFrameInFlight = false
         attemptTimeoutTask?.cancel()
         attemptTimeoutTask = nil
+        reauthTimeoutTask?.cancel()
+        reauthTimeoutTask = nil
         postInjectionWatchdogTask?.cancel()
         postInjectionWatchdogTask = nil
         activeAttemptTask?.cancel()
@@ -1205,12 +1700,20 @@ final class LockScreenUnlockAgent {
 
     private func cancelActiveLockCycle(dismissIsland: Bool) {
         lockCycleID = UUID()
+        isObservingUnlockGate = false
+        observationGeneration &+= 1
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+        intentInputDetector.reset()
+        unlockGate.reset()
         isScanningActive = false
         isFrameInFlight = false
         activeAttemptTask?.cancel()
         activeAttemptTask = nil
         attemptTimeoutTask?.cancel()
         attemptTimeoutTask = nil
+        reauthTimeoutTask?.cancel()
+        reauthTimeoutTask = nil
         postInjectionWatchdogTask?.cancel()
         postInjectionWatchdogTask = nil
         cameraFeed.stop()
@@ -1228,43 +1731,124 @@ final class LockScreenUnlockAgent {
         lockUIShownMediaTime = nil
     }
 
-    // MARK: - Display Sleep / Wake Handling
+    // MARK: - Display & System Sleep / Wake Handling
 
     private func installWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
-        let sleepObs = nc.addObserver(
+        let displaySleepObs = nc.addObserver(
             forName: NSWorkspace.screensDidSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isRunning, self.isScreenLocked else { return }
-                self.displayPausedForSleep = true
-                self.cancelActiveLockCycle(dismissIsland: false)
-                self.recordEvent(event: "display_slept_camera_stopped", detail: "paused_while_locked")
+                self?.handleSleepNotification(isDisplaySleep: true)
             }
         }
 
-        let wakeObs = nc.addObserver(
+        let systemSleepObs = nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleSleepNotification(isDisplaySleep: false)
+            }
+        }
+
+        let displayWakeObs = nc.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isRunning else { return }
-                let stillLocked = LockScreenSessionMonitor.queryCGSessionIsLocked()
-                if stillLocked && self.displayPausedForSleep {
-                    self.displayPausedForSleep = false
-                    self.previousLockPresented = true
-                    self.beginLockScreenUnlockCycle(
-                        trigger: "display_wake_while_locked",
-                        lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowing()
+                self?.handleWakeNotification(isDisplayWake: true)
+            }
+        }
+
+        let systemWakeObs = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWakeNotification(isDisplayWake: false)
+            }
+        }
+
+        workspaceObservers = [displaySleepObs, systemSleepObs, displayWakeObs, systemWakeObs]
+    }
+
+    private func handleSleepNotification(isDisplaySleep: Bool) {
+        guard isRunning else { return }
+        if isDisplaySleep {
+            isDisplayAsleep = true
+        }
+        lastSleepWakeMediaTime = nil
+
+        guard isScreenLocked else { return }
+        let alreadyPaused = displayPausedForSleep
+        displayPausedForSleep = true
+        cancelActiveLockCycle(dismissIsland: false)
+        if !alreadyPaused {
+            recordEvent(
+                event: isDisplaySleep ? "display_slept_camera_stopped" : "system_slept_camera_stopped",
+                detail: "paused_while_locked"
+            )
+        }
+    }
+
+    private func handleWakeNotification(isDisplayWake: Bool) {
+        guard isRunning else { return }
+        let now = CACurrentMediaTime()
+        lastSleepWakeMediaTime = now
+
+        if isDisplayWake {
+            isDisplayAsleep = false
+        } else if isDisplayAsleep && CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+            // System woke while display is still powered off; wait for `screensDidWakeNotification`.
+            return
+        } else {
+            isDisplayAsleep = false
+        }
+
+        let stillLocked = LockScreenSessionMonitor.queryCGSessionIsLocked()
+        guard stillLocked else { return }
+
+        if displayPausedForSleep {
+            displayPausedForSleep = false
+            previousLockPresented = true
+            isScreenLocked = true
+            lastSleepWakeMediaTime = nil
+            beginLockScreenUnlockCycle(
+                trigger: isDisplayWake ? "display_wake_while_locked" : "system_wake_while_locked",
+                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowing(),
+                alreadyLockedOnWake: true,
+                gateEntryMode: .wakePassthrough
+            )
+        } else if !previousLockPresented {
+            previousLockPresented = true
+            isScreenLocked = true
+            pausedForScreenSaver = false
+            lastSleepWakeMediaTime = nil
+            beginLockScreenUnlockCycle(
+                trigger: isDisplayWake ? "display_wake_into_lock" : "system_wake_into_lock",
+                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowing(),
+                alreadyLockedOnWake: true,
+                gateEntryMode: .wakePassthrough
+            )
+        } else if unlockGate.isObserving {
+            // Wake notification arrived slightly after `com.apple.screenIsLocked`: promote immediately.
+            lastSleepWakeMediaTime = nil
+            if case .opened(let trigger) = unlockGate.promoteForWakeFromSleep() {
+                if isObservingUnlockGate {
+                    openUnlockGateAndStartAuthentication(
+                        cycleID: lockCycleID,
+                        trigger: trigger,
+                        initialFrame: nil
                     )
                 }
             }
         }
-
-        workspaceObservers = [sleepObs, wakeObs]
     }
 
     private func removeWorkspaceObservers() {
@@ -1301,6 +1885,12 @@ final class LockScreenUnlockAgent {
         case .verdictDisagreement(let m, let a, _):
             return "verdict_disagreement(matcher=\(m),adjudicator=\(a))"
         }
+    }
+
+    /// Appends a non-secret external subsystem audit event (e.g. Sparkle update verification failure)
+    /// into `agent-events.jsonl` without altering lock-screen or recognition state.
+    func recordExternalAuditEvent(event: String, detail: String) {
+        recordEvent(event: event, detail: detail)
     }
 
     private func recordEvent(

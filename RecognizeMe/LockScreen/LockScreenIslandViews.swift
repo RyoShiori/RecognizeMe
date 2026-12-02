@@ -1,16 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenIslandViews.swift
 //  RecognizeMe
 //
 //  Dual-layer SwiftUI presentation views for the Lock-Screen Notch Island:
 //    - `LockScreenIslandBackdropView` (`CGShieldingWindowLevel()` = 2147483628):
-//      Pure opaque `#000000` `AlcoveIslandShape` (continuous bottom corners + concave top
-//      shoulders, zero stroke/outline) with drop shadow. Expands and collapses purely horizontally
-//      (`height` constant = `notchHeight = 32 pt`) with critically damped `.spring(response: 0.35, dampingFraction: 1.0)`.
+//      Pure opaque `#000000` `AlcoveIslandShape` (continuous bottom corners + concave top shoulders,
+//      zero stroke/outline, ZERO in-layer `.shadow(...)` animation — visual shadow is provided by
+//      standard WindowServer window shadow on the primary `NSPanel` per Report 67 §2 & 2026-12-02 brief).
+//      Driven frame-by-frame by `LockScreenAnimationEngine` (zero SwiftUI implicit double-animation).
 //    - `LockScreenIslandForegroundView` (`CGShieldingWindowLevel() + 1` = 2147483629):
-//      Independent per-element opacity/scale animations: left lock symbol (`12 pt` left inset,
-//      vertically centered) + right `BiometricGlyphCAStageView` (vertically centered and
-//      baseline-aligned with the lock icon), supporting failure shake and `5.5 s` carousel.
+//      Preserves RecognizeMe's left-lock + right-biometric layout (`10x14` lock glyph bounds inside `16x16`
+//      direct parent slot + right `BiometricGlyphCAStageView`), hosted inside Alcove's exact two-level
+//      ancestor opacity hierarchy:
+//        * Mounts on the exact lock geometry start frame (+313 ms rest / +298 ms expanded).
+//        * Direct parent opacity fades 0->1 over ~600 ms on lock; stays 1.0 on unlock (never fades out).
+//        * 2nd ancestor opacity fades 0->1 over ~500 ms on lock; fades 1->0 starting +25 ms after unlock
+//          geometry onset (+590 ms: 0.94 -> 0.22 -> 0.00).
+//        * Layer is removed (not faded) at unlock settle + 266 ms.
 //    - `LockScreenIslandCompositeView`: combined view for deterministic offscreen verification renders.
 //
 
@@ -30,56 +37,88 @@ nonisolated enum LockScreenIslandState: String, CaseIterable, Equatable, Hashabl
     case spinner
     /// Transition / convergence (view state 5 -> t=4 `coplanar<false>`, Z-axis `1000 ms`).
     case converging
-    /// Match succeeded (view state 3 -> t=5, immediate ring stop + checkmark + `unlock.caf` + `0.55 s` horizontal retract).
+    /// Match succeeded (view state 3 -> t=5, immediate ring stop + checkmark + unlock choreography).
     case success
-    /// Match failed (view state 4 -> t=0, immediate ring stop + silent horizontal shake, `0.5 s` fallback).
+    /// Match failed (view state 4 -> t=0, immediate ring stop + right-wing Duo A5 shake; pill container unchanged).
     case failure
-    /// Post-failure dual-biometric carousel: 5.50 s Face <-> Fingerprint loop.
+    /// Post-failure dual-biometric carousel: 5.50 s Face <-> Fingerprint loop (pill container unchanged).
     case carousel
-    /// Finishing / tail state (view state 6/7 -> t=5/6; runs one-shot `coplanar<true>` ≤1000 ms if exiting coplanar).
+    /// Finishing / tail state (view state 6/7 -> t=5/6; runs one-shot `coplanar<true>` <=1000 ms if exiting coplanar).
     case finishing
-    /// Max failures / timeout yield: pure horizontal retract flush into notch, leaving password box untouched.
+    /// Max failures / timeout / unavailable Face ID while still locked: keeps 253x32 lock pill with left padlock and right fingerprint only.
     case yielded
 }
 
-/// Container silhouette target driven independently of inner glyph opacity/scale.
+/// Container silhouette target driven by `LockScreenAnimationEngine`.
 nonisolated enum LockScreenContainerMorphState: String, Equatable, Hashable, Sendable {
-    /// Exact system notch silhouette (`179 x 32`, top shoulder `185`, zero shadow).
+    /// Exact system notch silhouette (`179 x 32`, top shoulder `7.643 pt/side`, bottom curvature `20.85 pt`).
     case collapsed
-    /// Active lock-screen pill (`252 x 32`, top shoulder `264`, calibrated drop shadow).
+    /// Active lock-screen pill (`253 x 32`, top shoulder `12.229 pt/side`, bottom curvature `23.98 pt`).
     case lockPill
+    /// Desktop expanded modal (`345 x 175`, used for `lock_expanded` and `interrupt_lock_expand` continuity).
+    case expanded
 }
 
-/// Optional deterministic trajectory override used by 60 fps offscreen verification harness
-/// to inspect container expansion/collapse and independent icon reveal/dismiss frame-by-frame.
+/// Optional deterministic trajectory override used by 60 fps offscreen verification renders.
 nonisolated struct DeterministicAlcoveTrajectoryFrame: Equatable, Sendable {
-    /// Continuous container morph progress `0.0` (collapsed `179x32`) ... `1.0` (lock pill `252x32`).
+    /// Continuous container morph progress `0.0` (collapsed `179x32`) ... `1.0` (lock pill `253x32`).
     let containerProgress: CGFloat
-    /// Independent per-element icon opacity `0.0 ... 1.0`.
-    let contentOpacity: Double
-    /// Independent per-element icon scale (`0.82 ... 1.0`).
-    let contentScale: CGFloat
-    /// Shadow opacity factor `0.0 ... 1.0`.
-    let shadowFactor: Double
+    /// Direct parent opacity `0.0 ... 1.0`.
+    let directParentOpacity: Double
+    /// 2nd ancestor opacity `0.0 ... 1.0`.
+    let secondAncestorOpacity: Double
+    /// Whether the glyph layer tree is mounted on this frame.
+    let glyphLayerMounted: Bool
+
+    init(
+        containerProgress: CGFloat,
+        directParentOpacity: Double,
+        secondAncestorOpacity: Double = 1.0,
+        glyphLayerMounted: Bool = true
+    ) {
+        self.containerProgress = containerProgress
+        self.directParentOpacity = directParentOpacity
+        self.secondAncestorOpacity = secondAncestorOpacity
+        self.glyphLayerMounted = glyphLayerMounted
+    }
 }
 
-/// Observable presentation model driving both primary & companion panels in lockstep.
+/// Observable presentation model driving both primary & companion panels in frame-exact lockstep.
 @MainActor
 @Observable
 final class LockScreenIslandViewModel {
     var state: LockScreenIslandState = .hidden
     var metrics: LockScreenIslandMetrics = .referenceNotchedMacBook
 
-    /// Independent container morphology (animates purely horizontally with `0.35 / 1.0` critically damped spring).
+    /// Current target container state (`collapsed`, `lockPill`, or `expanded`).
     var containerMorphState: LockScreenContainerMorphState = .collapsed
-    /// Independent foreground icon visibility (enters at ~90% pill width over `~0.30 s`; hides in `1–2 frames` on unlock).
-    var contentVisible: Bool = false
-    /// Active animation curve for the current content reveal/dismiss transition (independent of container spring).
-    var contentAnimation: Animation? = LockScreenIslandViewModel.contentEntrySpring
-    /// Active animation curve for the current container morph (0.35/1.0 horizontal expand/retract, or 0.28s inter-state).
-    var containerAnimation: Animation? = LockScreenIslandViewModel.horizontalMorphSpring
 
-    /// Incremented each time a failure shake should fire on the glyph backing layer.
+    // MARK: - Frame-Exact Live Geometry & Two-Level Opacity (Driven by `LockScreenAnimationEngine`)
+
+    /// Live rendered silhouette dimensions (single-driven by `LockScreenAnimationEngine`; zero SwiftUI double-animation).
+    var liveBodyWidth: CGFloat = 179.0
+    var liveBodyHeight: CGFloat = 32.0
+    var liveTopShoulderRadius: CGFloat = 5.0
+    var liveBottomCornerRadius: CGFloat = 10.0
+
+    /// Instantaneous LockPanel visibility flag (+60/+25 ms lock, +199 ms unlock).
+    var lockPanelVisible: Bool = false
+
+    /// Lock + biometric glyph layer mount state (mounts on lock geometry start; removed without fading at settle + 266 ms).
+    var glyphLayerMounted: Bool = false
+    /// Direct parent opacity (~600 ms fade-in on lock; stays 1.0 on unlock).
+    var glyphDirectParentOpacity: Double = 0.0
+    /// 2nd ancestor opacity (~500 ms fade-in on lock; fades out starting +25 ms after unlock geometry onset).
+    var glyphSecondAncestorOpacity: Double = 0.0
+
+    /// Original expanded content visibility (stays mounted during `lock_expanded` shrink; dismissed strictly after settle).
+    var expandedContentMounted: Bool = false
+    /// Selects `metrics.expandedPanelWindowFrame` when rendering expanded (`345x175`) transitions.
+    var useExpandedPanelFrame: Bool = false
+    /// `true` once macOS has unlocked and the island is opening its padlock & retracting into the Notch.
+    var isUnlocking: Bool = false
+
+    /// Incremented each time a right-wing biometric failure shake should fire.
     var shakeNonce: UInt64 = 0
     /// Selected glyph style (`0...9`; defaults to `style = 0` -> `speed0` + 4-stop color band).
     var glyphStyle: LAUIGlyphStyle = .recognizeMeDefault
@@ -89,71 +128,36 @@ final class LockScreenIslandViewModel {
     var diagnosticBadgeText: String? = nil
     /// Non-nil overrides live timers for deterministic 60 fps offscreen verification rendering.
     var deterministicTime: TimeInterval? = nil
-    /// Optional stateful `LAUIDualRingAnimator` supplied by the verification harness for continuous
-    /// multi-state 60 fps transition captures (nil in production).
+    /// Optional stateful `LAUIDualRingAnimator` supplied by the verification harness for continuous captures.
     var deterministicAnimator: LAUIDualRingAnimator? = nil
-    /// Optional explicit frame override for deterministic trajectory verification (nil uses discrete `containerMorphState`).
+    /// Optional full `LockScreenAnimationFrame` override for exact deterministic frame rendering.
+    var deterministicFrame: LockScreenAnimationFrame? = nil
+    /// Optional compact trajectory override for deterministic offscreen renders.
     var deterministicTrajectory: DeterministicAlcoveTrajectoryFrame? = nil
     /// Callback forwarding newly constructed shake animations for unit inspection.
     var onShakeApplied: ((BuiltLAUIShakeAnimation) -> Void)? = nil
 
-    // MARK: - Transition Springs
-
-    /// Primary horizontal expand & retract spring: critically damped `response: 0.35, dampingFraction: 1.0`
-    /// (~0.55 s monotonic, zero overshoot).
-    static let horizontalMorphSpring: Animation = .spring(
-        response: AlcoveIslandTiming.primarySpringResponse,
-        dampingFraction: AlcoveIslandTiming.primarySpringDampingFraction,
-        blendDuration: 0.0
-    )
-
-    /// Foreground content fade/scale-in spring (`~0.30 s` settle starting at ~90% width).
-    static let contentEntrySpring: Animation = .spring(
-        response: AlcoveIslandTiming.contentEntrySpringResponse,
-        dampingFraction: 1.0,
-        blendDuration: 0.0
-    )
-
-    /// Unlock icon fast dismiss (`1–2 frames <= 33 ms`).
-    static let contentDismissFast: Animation = .linear(
-        duration: AlcoveIslandTiming.unlockContentDismissSeconds
-    )
-
-    /// Convenience alias preserved for callers referencing the primary morph curve.
-    static let morphSpring: Animation = horizontalMorphSpring
-
     // MARK: - Derived Properties
 
     var isExpanded: Bool {
-        switch state {
-        case .idle, .authenticating, .spinner, .converging, .success, .failure, .carousel, .finishing:
-            return true
-        case .hidden, .yielded:
-            return false
-        }
+        state != .hidden
     }
 
     var isRetracted: Bool {
-        state == .hidden || state == .yielded
+        state == .hidden
     }
 
     var isLockUnlocked: Bool {
-        state == .success || state == .finishing
+        state == .success || state == .finishing || isUnlocking
     }
 
-    var iconsVisible: Bool {
-        if let traj = deterministicTrajectory {
-            return traj.contentOpacity > 0.001
-        }
-        if deterministicTime != nil {
-            return !isRetracted
-        }
-        return contentVisible
+    var activePanelFrame: CGRect {
+        useExpandedPanelFrame ? metrics.expandedPanelWindowFrame : metrics.panelWindowFrame
     }
 
     var biometricStageMode: BiometricStageMode {
         switch state {
-        case .hidden, .yielded: return .hidden
+        case .hidden: return .hidden
         case .idle: return .idleBreathing
         case .authenticating: return .authenticating
         case .spinner: return .spinner
@@ -162,85 +166,164 @@ final class LockScreenIslandViewModel {
         case .failure: return .failure
         case .carousel: return .carousel
         case .finishing: return .finishing
+        case .yielded: return .fingerprintOnly
         }
     }
 
-    /// Continuous container interpolation factor `0` (collapsed) ... `1` (lock pill).
-    var resolvedContainerProgress: CGFloat {
+    var resolvedBodyWidth: CGFloat {
+        if let frame = deterministicFrame { return frame.bodyWidth }
         if let traj = deterministicTrajectory {
-            return max(0.0, min(1.0, traj.containerProgress))
+            let p = max(0.0, min(1.0, traj.containerProgress))
+            return metrics.retractedBodyWidth + (metrics.expandedBodyWidth - metrics.retractedBodyWidth) * p
         }
         if deterministicTime != nil {
-            return isRetracted ? 0.0 : 1.0
+            return isRetracted ? metrics.retractedBodyWidth : metrics.expandedBodyWidth
         }
-        return containerMorphState == .lockPill ? 1.0 : 0.0
+        return liveBodyWidth
     }
 
-    var resolvedContentOpacity: Double {
+    var resolvedBodyHeight: CGFloat {
+        if let frame = deterministicFrame { return frame.bodyHeight }
         if let traj = deterministicTrajectory {
-            return max(0.0, min(1.0, traj.contentOpacity))
+            if metrics.anchorMode == .physicalNotch { return metrics.expandedHeight }
+            let p = max(0.0, min(1.0, traj.containerProgress))
+            return metrics.retractedHeight + (metrics.expandedHeight - metrics.retractedHeight) * p
         }
         if deterministicTime != nil {
-            return isRetracted ? 0.0 : 1.0
+            if metrics.anchorMode == .physicalNotch { return metrics.expandedHeight }
+            return isRetracted ? metrics.retractedHeight : metrics.expandedHeight
         }
-        return contentVisible ? 1.0 : 0.0
+        return liveBodyHeight
     }
 
-    var resolvedContentScale: CGFloat {
+    var resolvedTopShoulderRadius: CGFloat {
+        if let frame = deterministicFrame { return frame.topShoulderRadius }
         if let traj = deterministicTrajectory {
-            return traj.contentScale
+            let p = max(0.0, min(1.0, traj.containerProgress))
+            return metrics.retractedEarRadius + (metrics.expandedEarRadius - metrics.retractedEarRadius) * p
         }
         if deterministicTime != nil {
-            return isRetracted ? AlcoveIslandTiming.contentHiddenScale : 1.0
+            return isRetracted ? metrics.retractedEarRadius : metrics.expandedEarRadius
         }
-        return contentVisible ? 1.0 : AlcoveIslandTiming.contentHiddenScale
+        return liveTopShoulderRadius
     }
 
-    var resolvedShadowFactor: Double {
+    var resolvedBottomCornerRadius: CGFloat {
+        if let frame = deterministicFrame { return frame.bottomCornerRadius }
         if let traj = deterministicTrajectory {
-            return max(0.0, min(1.0, traj.shadowFactor))
+            let p = max(0.0, min(1.0, traj.containerProgress))
+            return metrics.retractedBottomCornerRadius + (metrics.expandedBottomCornerRadius - metrics.retractedBottomCornerRadius) * p
         }
-        return Double(resolvedContainerProgress)
-    }
-
-    var targetBodyWidth: CGFloat {
-        let p = resolvedContainerProgress
-        return metrics.retractedBodyWidth + (metrics.expandedBodyWidth - metrics.retractedBodyWidth) * p
-    }
-
-    /// Strictly constant `notchHeight` (`32 pt`) on physical notch displays — ZERO vertical suck-back!
-    var targetHeight: CGFloat {
-        if metrics.anchorMode == .physicalNotch {
-            return metrics.expandedHeight
+        if deterministicTime != nil {
+            return isRetracted ? metrics.retractedBottomCornerRadius : metrics.expandedBottomCornerRadius
         }
-        let p = resolvedContainerProgress
-        return metrics.retractedHeight + (metrics.expandedHeight - metrics.retractedHeight) * p
+        return liveBottomCornerRadius
     }
 
-    var targetEarRadius: CGFloat {
-        let p = resolvedContainerProgress
-        return metrics.retractedEarRadius + (metrics.expandedEarRadius - metrics.retractedEarRadius) * p
+    var resolvedGlyphLayerMounted: Bool {
+        if let frame = deterministicFrame { return frame.glyphLayerMounted }
+        if let traj = deterministicTrajectory { return traj.glyphLayerMounted }
+        if deterministicTime != nil { return !isRetracted }
+        return glyphLayerMounted
     }
 
-    var targetBottomCornerRadius: CGFloat {
-        let p = resolvedContainerProgress
-        return metrics.retractedBottomCornerRadius + (metrics.expandedBottomCornerRadius - metrics.retractedBottomCornerRadius) * p
+    var resolvedGlyphDirectParentOpacity: Double {
+        if let frame = deterministicFrame { return frame.glyphDirectParentOpacity }
+        if let traj = deterministicTrajectory { return max(0.0, min(1.0, traj.directParentOpacity)) }
+        if deterministicTime != nil { return isRetracted ? 0.0 : 1.0 }
+        return glyphDirectParentOpacity
     }
 
-    var targetWingWidth: CGFloat {
-        metrics.expandedWingWidth
+    var resolvedGlyphSecondAncestorOpacity: Double {
+        if let frame = deterministicFrame { return frame.glyphSecondAncestorOpacity }
+        if let traj = deterministicTrajectory { return max(0.0, min(1.0, traj.secondAncestorOpacity)) }
+        if deterministicTime != nil { return isRetracted ? 0.0 : 1.0 }
+        return glyphSecondAncestorOpacity
     }
 
-    /// Directly snaps both container and content state without animation (used for initial mount / deterministic renders).
+    var resolvedExpandedContentMounted: Bool {
+        if let frame = deterministicFrame { return frame.expandedContentMounted }
+        return expandedContentMounted
+    }
+
+    /// Applies an evaluated `LockScreenAnimationFrame` to the observable presentation model with minimal invalidations.
+    func applyAnimationFrame(_ frame: LockScreenAnimationFrame) {
+        if abs(liveBodyWidth - frame.bodyWidth) > 1e-4 { liveBodyWidth = frame.bodyWidth }
+        if abs(liveBodyHeight - frame.bodyHeight) > 1e-4 { liveBodyHeight = frame.bodyHeight }
+        if abs(liveTopShoulderRadius - frame.topShoulderRadius) > 1e-4 { liveTopShoulderRadius = frame.topShoulderRadius }
+        if abs(liveBottomCornerRadius - frame.bottomCornerRadius) > 1e-4 { liveBottomCornerRadius = frame.bottomCornerRadius }
+        if lockPanelVisible != frame.lockPanelVisible { lockPanelVisible = frame.lockPanelVisible }
+        if glyphLayerMounted != frame.glyphLayerMounted { glyphLayerMounted = frame.glyphLayerMounted }
+        if abs(glyphDirectParentOpacity - frame.glyphDirectParentOpacity) > 1e-4 {
+            glyphDirectParentOpacity = frame.glyphDirectParentOpacity
+        }
+        if abs(glyphSecondAncestorOpacity - frame.glyphSecondAncestorOpacity) > 1e-4 {
+            glyphSecondAncestorOpacity = frame.glyphSecondAncestorOpacity
+        }
+        if expandedContentMounted != frame.expandedContentMounted {
+            expandedContentMounted = frame.expandedContentMounted
+        }
+
+        let targetMorph: LockScreenContainerMorphState
+        if frame.expandProgress > 0.05 {
+            targetMorph = .expanded
+        } else if frame.lockProgress > 0.05 {
+            targetMorph = .lockPill
+        } else {
+            targetMorph = .collapsed
+        }
+        if containerMorphState != targetMorph {
+            containerMorphState = targetMorph
+        }
+    }
+
+    /// Directly snaps both container and content state to resting `179 x 32` without animation.
     func snapToCollapsed() {
         containerMorphState = .collapsed
-        contentVisible = false
+        liveBodyWidth = metrics.retractedBodyWidth
+        liveBodyHeight = metrics.retractedHeight
+        liveTopShoulderRadius = metrics.retractedEarRadius
+        liveBottomCornerRadius = metrics.retractedBottomCornerRadius
+        lockPanelVisible = false
+        glyphLayerMounted = false
+        glyphDirectParentOpacity = 0.0
+        glyphSecondAncestorOpacity = 0.0
+        expandedContentMounted = false
+        useExpandedPanelFrame = false
+        isUnlocking = false
     }
 
-    /// Directly snaps to fully presented lock pill (used for deterministic static snapshots).
+    /// Directly snaps to locked terminal state `253 x 32` with full opacity glyphs (used on wake while locked).
     func snapToLockPill() {
         containerMorphState = .lockPill
-        contentVisible = true
+        liveBodyWidth = metrics.expandedBodyWidth
+        liveBodyHeight = metrics.expandedHeight
+        liveTopShoulderRadius = metrics.expandedEarRadius
+        liveBottomCornerRadius = metrics.expandedBottomCornerRadius
+        lockPanelVisible = true
+        glyphLayerMounted = true
+        glyphDirectParentOpacity = 1.0
+        glyphSecondAncestorOpacity = 1.0
+        expandedContentMounted = false
+        useExpandedPanelFrame = false
+        isUnlocking = false
+    }
+
+    /// Directly snaps to settled expanded state `345 x 175` (used for expanded->lock scenarios).
+    func snapToExpanded() {
+        let hScale = max(0.75, metrics.notchHeight / 32.0)
+        containerMorphState = .expanded
+        liveBodyWidth = metrics.retractedBodyWidth + metrics.expandedModalExtraWidth
+        liveBodyHeight = metrics.retractedHeight + metrics.expandedModalExtraHeight
+        liveTopShoulderRadius = 16.5 * hScale
+        liveBottomCornerRadius = 24.0 * hScale
+        lockPanelVisible = false
+        glyphLayerMounted = false
+        glyphDirectParentOpacity = 0.0
+        glyphSecondAncestorOpacity = 0.0
+        expandedContentMounted = true
+        useExpandedPanelFrame = true
+        isUnlocking = false
     }
 }
 
@@ -251,50 +334,38 @@ struct LockScreenIslandBackdropView: View {
 
     var body: some View {
         let m = model.metrics
-        let isDeterministic = (model.deterministicTime != nil || model.deterministicTrajectory != nil)
-        let containerAnim: Animation? = isDeterministic ? nil : model.containerAnimation
-        let shadowFactor = model.resolvedShadowFactor
-        let isHiddenCompletely = (model.state == .hidden && model.resolvedContainerProgress <= 0.001 && model.deterministicTrajectory == nil && model.deterministicTime == nil)
+        let panelSize = model.activePanelFrame.size
+        let bodyW = model.resolvedBodyWidth
+        let bodyH = model.resolvedBodyHeight
+        let topR = model.resolvedTopShoulderRadius
+        let botR = model.resolvedBottomCornerRadius
 
+        // Pure opaque #000000 silhouette with ZERO in-layer `.shadow(...)` animation:
+        // visual shadow is produced exclusively by WindowServer standard window shadow (`primaryPanel.hasShadow = true`).
         ZStack(alignment: .top) {
             if m.anchorMode == .physicalNotch {
                 AlcoveIslandShape(
-                    bodyWidth: model.targetBodyWidth,
-                    height: model.targetHeight,
-                    topShoulderRadius: model.targetEarRadius,
-                    bottomCornerRadius: model.targetBottomCornerRadius
+                    bodyWidth: bodyW,
+                    height: bodyH,
+                    topShoulderRadius: topR,
+                    bottomCornerRadius: botR
                 )
                 .fill(Color.black)
-                .shadow(
-                    color: Color.black.opacity(AlcoveIslandTiming.shadowOpacity * shadowFactor),
-                    radius: AlcoveIslandTiming.shadowRadius,
-                    x: 0,
-                    y: AlcoveIslandTiming.shadowOffsetY
-                )
-                .opacity(isHiddenCompletely ? 0.0 : 1.0)
             } else {
                 // External non-notch floating pill fallback.
-                let pillRect = Capsule(style: .continuous)
-                let retracted = model.resolvedContainerProgress <= 0.001
-                pillRect
+                let retracted = (bodyW <= m.retractedBodyWidth + 0.5 && !model.resolvedGlyphLayerMounted)
+                Capsule(style: .continuous)
                     .fill(Color.black)
-                    .frame(width: model.targetBodyWidth, height: model.targetHeight)
-                    .shadow(
-                        color: Color.black.opacity(retracted ? 0.0 : AlcoveIslandTiming.shadowOpacity),
-                        radius: AlcoveIslandTiming.shadowRadius,
-                        x: 0,
-                        y: AlcoveIslandTiming.shadowOffsetY
-                    )
+                    .frame(width: bodyW, height: bodyH)
                     .padding(.top, m.topEdgeInset)
                     .opacity(retracted ? 0.0 : 1.0)
             }
         }
         .frame(
-            width: m.panelWindowFrame.width,
-            height: m.panelWindowFrame.height,
+            width: panelSize.width,
+            height: panelSize.height,
             alignment: .top
         )
-        .animation(containerAnim, value: model.containerMorphState)
     }
 }
 
@@ -305,100 +376,119 @@ struct LockScreenIslandForegroundView: View {
 
     var body: some View {
         let m = model.metrics
-        let isDeterministic = (model.deterministicTime != nil || model.deterministicTrajectory != nil)
-        let contentAnim: Animation? = isDeterministic ? nil : model.contentAnimation
-        let containerAnim: Animation? = isDeterministic ? nil : model.containerAnimation
+        let panelSize = model.activePanelFrame.size
+        let isDeterministic = (model.deterministicTime != nil || model.deterministicTrajectory != nil || model.deterministicFrame != nil)
         let pillBodyW = m.expandedBodyWidth
+        let bodyW = model.resolvedBodyWidth
         let islandH = m.expandedHeight
-        let contentOpacity = model.resolvedContentOpacity
-        let contentScale = model.resolvedContentScale
+        // Track the pill's outer edges as it expands/retracts between rest (`179`) and lock (`253`) so both
+        // wings glide smoothly inside the moving black pill (`锁字随药丸回缩`) and never float outside in mid-air.
+        // At settled `253x32` (`bodyW >= pillBodyW`), `wingShift == 0` -> zero offset, unclipped Duo A5 shake.
+        let maxWingShift = m.anchorMode == .physicalNotch ? m.expandedWingWidth : max(0.0, (pillBodyW - m.retractedBodyWidth) * 0.5)
+        let wingShift = max(0.0, min(maxWingShift, (pillBodyW - bodyW) * 0.5))
 
         ZStack(alignment: .top) {
-            // Fixed lock-pill coordinate frame (`bodyWidth x notchHeight`, e.g. `252 x 32`) centered at panel top.
-            // Left lock: exact `9 x 13 pt`, left inset `12 pt` from body left wall, vertically centered (`y = 9.5..22.5`).
-            // Center cutout: `179 pt` hardware camera notch — strictly clear.
-            // Right biometric glyph: inside the `36.5 pt` right wing (within the `231 pt` right available region),
-            // vertically centered & baseline-aligned with the lock icon.
-            HStack(spacing: 0) {
-                // Left wing (`36.5 pt` on 1470x956@2x): SF Symbol `lock.fill` / `lock.open.fill`
-                // pinned at `12 pt` left inset, pure `#FFFFFF` white, vertically centered.
-                HStack(spacing: 0) {
-                    Spacer().frame(width: m.lockLeftInset)
-                    AlcoveLockSymbolView(
-                        isUnlocked: model.isLockUnlocked,
-                        animated: !isDeterministic
-                    )
-                    .frame(width: m.lockIconSize.width, height: m.lockIconSize.height, alignment: .leading)
-                    Spacer(minLength: 0)
-                }
-                .frame(width: m.expandedWingWidth, height: islandH, alignment: .leading)
-                .opacity(contentOpacity)
-                .scaleEffect(contentScale, anchor: .center)
-                .animation(contentAnim, value: model.contentVisible)
-
-                // Center physical notch cutout (`179 pt` on 1470x956@2x; zero obstruction).
-                ZStack {
-                    if let badge = model.diagnosticBadgeText, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Color.yellow)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.75), in: Capsule())
-                            .offset(y: m.anchorMode == .physicalNotch ? (islandH * 0.5 + 10) : 0)
-                    }
-                }
-                .frame(width: m.centerCutoutWidth, height: islandH)
-
-                // Right wing (`36.5 pt` on 1470x956@2x): FaceID / TouchID / Completion `.ca` stage.
-                // Optical vertical center matches the `9 x 13` lock icon (`y = 16.0 pt`), with symmetric wing margins.
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    BiometricGlyphCAStageView(
-                        mode: model.biometricStageMode,
-                        shakeNonce: model.shakeNonce,
-                        glyphDiameter: m.biometricGlyphSize,
-                        glyphStyle: model.glyphStyle,
-                        reduceBlurOverride: model.reduceBlurOverride,
-                        deterministicTime: model.deterministicTime,
-                        deterministicAnimator: model.deterministicAnimator,
-                        onShakeApplied: model.onShakeApplied
-                    )
-                    .frame(width: m.biometricGlyphSize, height: m.biometricGlyphSize)
-                    Spacer().frame(width: m.biometricRightInset)
-                }
-                .frame(width: m.expandedWingWidth, height: islandH, alignment: .trailing)
-                .opacity(contentOpacity)
-                .scaleEffect(contentScale, anchor: .center)
-                .animation(contentAnim, value: model.contentVisible)
+            // 1. Optional expanded-state content placeholder (for `lock_expanded` / `interrupt_lock_expand` scenarios):
+            //    remains mounted until strictly AFTER geometry settles (`lock_expanded.tsv`).
+            if model.resolvedExpandedContentMounted {
+                RoundedRectangle(cornerRadius: 6.0, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 25.0, height: 19.0)
+                    .padding(.top, m.topEdgeInset + islandH + 20.0)
             }
-            .frame(width: pillBodyW, height: islandH, alignment: .center)
-            .padding(.top, m.topEdgeInset)
+
+            // 2. Lock + Biometric glyph layer tree:
+            //    - Mounts on the exact lock geometry start frame (+313 ms rest / +298 ms expanded).
+            //    - Direct parent layer (`compositingGroup` + `glyphDirectParentOpacity`):
+            //      fades 0->1 over ~600 ms on lock-in; NEVER fades out on unlock (stays 1.0).
+            //    - 2nd ancestor layer (`compositingGroup` + `glyphSecondAncestorOpacity`):
+            //      fades 0->1 over ~500 ms on lock-in; fades 1->0 starting +25 ms after unlock geometry onset.
+            //    - Removed cleanly from the view/layer tree (not faded) at unlock settle + 266 ms.
+            if model.resolvedGlyphLayerMounted {
+                // Direct parent container (Anc1)
+                HStack(spacing: 0) {
+                    // Left wing (`37.0 pt` on 1470x956@2x): `10 x 14` runtime lock glyph bounds inside `16 x 16` slot.
+                    HStack(spacing: 0) {
+                        Spacer().frame(width: m.lockLeftInset)
+                        AlcoveLockSymbolView(
+                            isUnlocked: model.isLockUnlocked,
+                            animated: !isDeterministic,
+                            glyphBounds: m.lockGlyphBounds
+                        )
+                        .frame(width: m.lockIconSize.width, height: m.lockIconSize.height, alignment: .leading)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: m.expandedWingWidth, height: islandH, alignment: .leading)
+                    .offset(x: wingShift)
+
+                    // Center physical notch cutout (`179 pt` on 1470x956@2x; strictly unobstructed).
+                    ZStack {
+                        if let badge = model.diagnosticBadgeText, !badge.isEmpty {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.yellow)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.75), in: Capsule())
+                                .offset(y: m.anchorMode == .physicalNotch ? (islandH * 0.5 + 10) : 0)
+                        }
+                    }
+                    .frame(width: m.centerCutoutWidth, height: islandH)
+
+                    // Right wing (`37.0 pt` on 1470x956@2x): FaceID / TouchID / Completion `.ca` stage.
+                    // Preserves RecognizeMe's layout, optical alignment, Duo A5 shake, and 5.5 s carousel.
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        BiometricGlyphCAStageView(
+                            mode: model.biometricStageMode,
+                            shakeNonce: model.shakeNonce,
+                            glyphDiameter: m.biometricGlyphSize,
+                            glyphStyle: model.glyphStyle,
+                            reduceBlurOverride: model.reduceBlurOverride,
+                            deterministicTime: model.deterministicTime,
+                            deterministicAnimator: model.deterministicAnimator,
+                            onShakeApplied: model.onShakeApplied
+                        )
+                        .frame(width: m.biometricGlyphSize, height: m.biometricGlyphSize)
+                        Spacer().frame(width: m.biometricRightInset)
+                    }
+                    .frame(width: m.expandedWingWidth, height: islandH, alignment: .trailing)
+                    .offset(x: -wingShift)
+                }
+                .frame(width: pillBodyW, height: islandH, alignment: .center)
+                .padding(.top, m.topEdgeInset)
+                .compositingGroup()
+                .opacity(model.resolvedGlyphDirectParentOpacity)
+                // 2nd ancestor container (Anc2)
+                .compositingGroup()
+                .opacity(model.resolvedGlyphSecondAncestorOpacity)
+            }
         }
         .frame(
-            width: m.panelWindowFrame.width,
-            height: m.panelWindowFrame.height,
+            width: panelSize.width,
+            height: panelSize.height,
             alignment: .top
         )
         .environment(\.colorScheme, .dark)
-        .animation(containerAnim, value: model.containerMorphState)
     }
 }
 
 // MARK: - SF Symbol Padlock View (`lock.fill` / `lock.open.fill`)
 
-/// Pure white native macOS SF Symbol padlock (`.system(size: 14.0, weight: .medium)` at `.imageScale(.medium)`),
-/// vertically centered with native unlock transition.
+/// Pure white native macOS SF Symbol padlock sized to match Report 67 §9 runtime bounds (`10 x 14 pt`),
+/// hosted unclipped inside the `16 x 16 pt` direct parent slot so `lock.open.fill` shackle stays crisp.
 struct AlcoveLockSymbolView: View {
     var isUnlocked: Bool
     var animated: Bool = true
+    var glyphBounds: CGSize = CGSize(width: 10.0, height: 14.0)
 
     var body: some View {
         Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-            .font(.system(size: 14.0, weight: .medium))
+            .font(.system(size: glyphBounds.height, weight: .medium))
             .imageScale(.medium)
             .symbolRenderingMode(.monochrome)
             .foregroundStyle(Color.white)
+            .frame(minWidth: glyphBounds.width, minHeight: glyphBounds.height, alignment: .center)
             .contentTransition(animated ? .symbolEffect(.replace.upUp.byLayer) : .identity)
     }
 }
@@ -409,13 +499,14 @@ struct LockScreenIslandCompositeView: View {
     @Bindable var model: LockScreenIslandViewModel
 
     var body: some View {
+        let panelSize = model.activePanelFrame.size
         ZStack(alignment: .top) {
             LockScreenIslandBackdropView(model: model)
             LockScreenIslandForegroundView(model: model)
         }
         .frame(
-            width: model.metrics.panelWindowFrame.width,
-            height: model.metrics.panelWindowFrame.height,
+            width: panelSize.width,
+            height: panelSize.height,
             alignment: .top
         )
     }

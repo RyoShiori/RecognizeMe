@@ -48,23 +48,26 @@
 </style>
 </head>
 <body>
-  <h1>GNU GENERAL PUBLIC LICENSE (GPL-3.0)</h1>
+  <h1>COMPONENT LICENSES &amp; NON-COMMERCIAL RELEASE TERMS</h1>
 
-  <p><strong>RecognizeMe</strong> (desktop application, System Settings preference pane, bundled on-device model assets, and scripts) is free software copyright &copy; Ryo, licensed under the <strong>GNU General Public License, version 3 (GPL-3.0)</strong>.</p>
+  <p><strong>RecognizeMe</strong> is distributed as an aggregate of separately licensed components. Because this installer bundles two <strong>non-commercial research</strong> machine learning weight packages alongside retained third-party UI/audio reference assets, <strong>this prebuilt distribution as a whole is strictly restricted to personal, educational, and non-commercial research use (non-commercial only)</strong>.</p>
 
   <div class="summary">
-    <h2>Summary &amp; Source Code</h2>
+    <h2>Component License Breakdown &amp; Source Code</h2>
     <ul>
-      <li>You are free to use, study, modify, and redistribute RecognizeMe under the terms of the GNU General Public License v3.0.</li>
-      <li>If you redistribute RecognizeMe or a modified version, you must keep it licensed under GPL-3.0, preserve copyright and license notices, and make the corresponding source code available under GPL-3.0.</li>
-      <li><strong>Corresponding Source Code:</strong> Available at <code>https://github.com/RyouDYFZ/RecognizeMe</code>.</li>
-      <li><strong>No Warranty:</strong> This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.</li>
+      <li><strong>Application, Preference Pane &amp; Script Source Code (<code>GPL-3.0-only</code>):</strong> Original Swift, Python, and Shell code copyright &copy; 2026 Ryo (<code>RyouDYFZ</code>), licensed under the GNU General Public License v3.0. Corresponding source code is available at <code>https://github.com/RyouDYFZ/RecognizeMe</code>.</li>
+      <li><strong><code>AntiSpoofLiveness</code> Model Weights (Non-Commercial Research Only &mdash; NOT GPL-3.0):</strong> Fine-tuned on <strong>CelebA-Spoof</strong> (<code>ZhangYuanhan-AI/CelebA-Spoof</code>) from <strong>ImageNet-1K</strong> pretrained <code>tf_efficientnetv2_b0.in1k</code> via <code>timm</code> (<code>Apache-2.0</code>, Copyright Ross Wightman / Google LLC). Commercial use is strictly prohibited.</li>
+      <li><strong><code>FacePrintArcFace</code> Model Weights (MIT Code + WebFace4M Non-Commercial Terms &mdash; NOT GPL-3.0):</strong> Converted from <code>minchul/cvlface_adaface_ir50_webface4m</code> (<code>mk-minchul/CVLface</code>, MIT License, Copyright &copy; 2022 Minchul Kim; weights governed by <strong>WebFace4M / WebFace260M</strong> academic non-commercial terms). Commercial use is strictly prohibited.</li>
+      <li><strong>Bundled UI Animations, Sounds, Iconography &amp; Verbatim System UI Terms (Excluded from GPL-3.0):</strong> Retained strictly for personal non-commercial evaluation; all rights remain with their respective owners (Apple Inc. / Alcove).</li>
+      <li><strong><code>Sparkle</code> Update Framework (<code>MIT License</code>):</strong> Embedded macOS automatic updater (<code>https://github.com/sparkle-project/Sparkle</code>); full license text installed as <code>Sparkle-LICENSE.txt</code>.</li>
+      <li><strong>Commercial Forks:</strong> Anyone exercising <code>GPL-3.0</code> rights to use or redistribute the source code commercially <strong>must remove and replace</strong> both bundled model weight packages and all non-GPL assets. Full license texts are installed in <code>/Applications/RecognizeMe.app/Contents/Resources/Licenses/</code>.</li>
+      <li><strong>No Warranty:</strong> Provided &ldquo;AS IS&rdquo;, WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.</li>
     </ul>
   </div>
 
   <h2>Privacy &amp; Security Notice</h2>
   <ol>
-    <li><strong>100% Local &amp; Offline.</strong> RecognizeMe does not connect to any remote server, does not perform background online updates, and does not send crash reports or telemetry.</li>
+    <li><strong>Local Biometric Processing &amp; Signed Updates Only.</strong> All face recognition, anti-spoofing, template encryption, and Keychain operations run 100% locally on your Mac with zero telemetry or crash uploads. The only outbound network request is checking the EdDSA-signed Sparkle update feed (<code>appcast.xml</code>) on GitHub Releases (system profiling is disabled).</li>
     <li><strong>On-Device Encryption &amp; Keychain Storage.</strong> Face templates are stored locally with AES-256-GCM encryption alongside an immutable original baseline; encryption keys and your escrowed login password stay strictly in your local macOS Keychain. No raw face images touch disk.</li>
     <li><strong>Security Boundary.</strong> RecognizeMe is a lock-screen convenience utility and is <strong>not</strong> a replacement for Apple Touch ID, Face ID, FileVault, or native macOS password authentication, nor is it affiliated with or endorsed by Apple Inc.</li>
   </ol>

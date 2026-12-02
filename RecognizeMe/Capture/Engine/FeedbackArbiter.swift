@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FeedbackArbiter.swift
 //  RecognizeMe
@@ -159,11 +160,13 @@ nonisolated final class FeedbackArbiter {
             return .eyesClosed
         }
 
-        // Tier 6: Capture quality gate (`>= 0.30`)
-        if conditions.contains(.quality),
-           let quality = metrics.captureQuality,
-           quality < config.minCaptureQuality {
-            return .lowCaptureQuality
+        // Tier 6: Capture quality gate (`>= 0.30`, fail-closed when missing)
+        if conditions.contains(.quality) {
+            guard let quality = metrics.captureQuality,
+                  quality.isFinite,
+                  quality >= config.minCaptureQuality else {
+                return .lowCaptureQuality
+            }
         }
 
         // Tier 7: Ambient lighting (direct hardware ALS with hysteresis, or EXIF + Y-plane fallback)

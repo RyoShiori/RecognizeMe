@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognitionPipelineRuntime.swift
 //  RecognizeMe
@@ -23,17 +24,21 @@ nonisolated final class RecognitionPipelineRuntime: @unchecked Sendable {
     let adjudicator: UnlockAdjudicator
     private let lock = NSLock()
     private var cachedProvider: (any FacePrintModelProvider)?
+    private var cachedAntiSpoofProvider: (any AntiSpoofingModelProvider)?
     private let bundle: Bundle
     private let computeUnits: MLComputeUnits
+    private let antiSpoofAuditLogURL: URL
 
     init(
         adjudicator: UnlockAdjudicator = UnlockAdjudicator(),
         bundle: Bundle = .main,
-        computeUnits: MLComputeUnits = .all
+        computeUnits: MLComputeUnits = .all,
+        antiSpoofAuditLogURL: URL = RecognizeMeSharedPaths.antiSpoofAuditLogFileURL
     ) {
         self.adjudicator = adjudicator
         self.bundle = bundle
         self.computeUnits = computeUnits
+        self.antiSpoofAuditLogURL = antiSpoofAuditLogURL
     }
 
     func resolveProvider() throws -> any FacePrintModelProvider {
@@ -59,21 +64,58 @@ nonisolated final class RecognitionPipelineRuntime: @unchecked Sendable {
         return created
     }
 
+    /// Lazily loads and caches the bundled `AntiSpoofLiveness` CoreML 3-port PAD model.
+    /// Fails closed (throwing and logging a JSONL audit event) if model or manifest cannot be loaded.
+    func resolveAntiSpoofingProvider() throws -> any AntiSpoofingModelProvider {
+        lock.lock()
+        if let existing = cachedAntiSpoofProvider {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let created = try AntiSpoofCoreMLProvider(
+            bundle: bundle,
+            computeUnits: computeUnits,
+            auditLogURL: antiSpoofAuditLogURL
+        )
+
+        lock.lock()
+        if let existing = cachedAntiSpoofProvider {
+            lock.unlock()
+            return existing
+        }
+        cachedAntiSpoofProvider = created
+        lock.unlock()
+        return created
+    }
+
     /// Creates an `EnrollmentSession` bound to the active FacePrint provider and Adjudicator.
     func makeEnrollmentSession() throws -> EnrollmentSession {
         let provider = try resolveProvider()
         return EnrollmentSession(provider: provider, adjudicator: adjudicator)
     }
 
-    /// Creates an `AuthenticationSession` enforcing full Dual-Verdict verification.
+    /// Creates an `AuthenticationSession` enforcing full Dual-Verdict verification with the
+    /// production CoreML neural PAD provider attached (`livenessModelAttached = true`).
     func makeAuthenticationSession(
-        antiSpoofingEvaluator: AntiSpoofingEvaluator = AntiSpoofingEvaluator()
+        antiSpoofingEvaluator: AntiSpoofingEvaluator? = nil
     ) throws -> AuthenticationSession {
         let provider = try resolveProvider()
+        let resolvedEvaluator: AntiSpoofingEvaluator
+        if let explicit = antiSpoofingEvaluator {
+            resolvedEvaluator = explicit
+        } else {
+            let livenessProvider = try resolveAntiSpoofingProvider()
+            resolvedEvaluator = AntiSpoofingEvaluator(
+                modelProvider: livenessProvider,
+                auditLogURL: antiSpoofAuditLogURL
+            )
+        }
         return AuthenticationSession(
             provider: provider,
             adjudicator: adjudicator,
-            antiSpoofingEvaluator: antiSpoofingEvaluator
+            antiSpoofingEvaluator: resolvedEvaluator
         )
     }
 

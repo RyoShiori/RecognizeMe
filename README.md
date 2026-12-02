@@ -1,6 +1,14 @@
-# RecognizeMe
-
-English | [简体中文](README.zh-Hans.md)
+<div align="center">
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/app-icon-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="docs/app-icon-light.png">
+      <img src="docs/app-icon-light.png" alt="RecognizeMe App Icon" width="144" height="144">
+    </picture>
+  </p>
+  <h1 align="center">RecognizeMe</h1>
+  <p>English | <a href="README.zh-Hans.md">简体中文</a></p>
+</div>
 
 RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
 
@@ -41,7 +49,7 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ### First-time setup
 
-Open the setup window (or click **Open Setup…** at the bottom of **System Settings** > **RecognizeMe**) and work through each item:
+Open the setup window (automatically on first install, via **Open Setup…** in the RecognizeMe menu bar menu, or by clicking **Add Face** in **System Settings** > **RecognizeMe**) and work through each item:
 
 1. Enable **Start RecognizeMe automatically at login** if you want it running after reboot.
 2. Grant **Camera** and **Accessibility** permissions.
@@ -50,7 +58,9 @@ Open the setup window (or click **Open Setup…** at the bottom of **System Sett
 
 ### On the lock screen
 
-When your Mac locks, RecognizeMe checks that Camera and Accessibility permissions are granted, a face template is enrolled, and a login password is saved in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) and starts scanning with the front camera.
+When your Mac locks, RecognizeMe checks that Camera and Accessibility permissions are granted, a face template is enrolled, and a login password is saved in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) and starts the front camera.
+
+By default, **Delay unlock after locking screen** is enabled so locking your Mac manually (via shortcut, Apple menu, or hot corner) while seated does not unlock it right back. RecognizeMe stays locked until either you step away (no face detected continuously for 1.5 seconds) and return, or you press any key or click the mouse to signal unlock intent. Waking from sleep or dismissing the screen saver skips this wait and unlocks immediately. You can disable this option in **System Settings** > **RecognizeMe** if you prefer immediate unlock after every lock.
 
 When your face matches, RecognizeMe checks that the loginwindow password field is focused and empty, retrieves your login password from Keychain, types it in character by character as Unicode events, and presses Return. If a non-matching face is detected, the HUD shakes horizontally and keeps scanning until you unlock, the display sleeps, or the failure limit is reached. If no face is in view, scanning does not count as a failed attempt and stops automatically after the idle camera timeout.
 
@@ -61,9 +71,11 @@ All day-to-day options live in **System Settings** > **RecognizeMe**:
 | Setting | Behavior |
 |---|---|
 | **Use RecognizeMe to unlock your Mac** | Master switch for the lock-screen agent |
+| **Delay unlock after locking screen** | Enabled by default. After manually locking your Mac, waits until you step away (≥ 1.5 s with no face) and return, or press a key / click the mouse, before unlocking; waking from sleep still unlocks immediately |
 | **Primary Face / Alternate Face** | Click a face to re-enroll it, or hover and click `×` to remove it. Removing the primary face automatically promotes the alternate face to primary. |
 | **Password** | Update or remove the login password stored in Keychain |
 | **Failed attempts before lockout** | Consecutive non-matching attempts (`1`–`10`, default `5`) before RecognizeMe locks out and yields to manual password entry |
+| **Require Touch ID or password after** | Optional reauthentication window (`Off`, `15` / `30` / `45` minutes, `1` hour, or `4` hours; default `Off`). When enabled, face unlock pauses once this time has elapsed since your last manual Touch ID or password unlock (including login) — face unlocks do not reset the timer, and the lock-screen notch shows the fingerprint icon without turning on the camera until you authenticate with Touch ID or your password again |
 | **Idle camera timeout on lock screen** | Stops the camera on an unattended awake lock screen (`1`, `2`, or `5` minutes; default `2` minutes) |
 | **Gradual template evolution** | Optionally updates a separate evolved template during a short window after a verified unlock to adapt to gradual appearance or lighting changes |
 
@@ -71,9 +83,9 @@ When gradual template evolution is enabled, your original enrolled template is n
 
 ### Security notes
 
-Everything runs locally on your Mac. RecognizeMe makes no network connections and does not send logs, crash reports, or usage data anywhere. Raw face crops stay in memory during enrollment and are never written to disk; only AES-256-GCM encrypted templates are saved.
+All face recognition, anti-spoofing, template encryption, and Keychain operations run locally on your Mac. RecognizeMe never uploads biometrics, logs, crash reports, or usage telemetry. The only outbound network request is checking the EdDSA-signed Sparkle 2 update feed (`appcast.xml`) on GitHub Releases (on agent launch, every 24 hours, or when clicking **Check for Updates…** at the bottom of **System Settings** > **RecognizeMe**, with system profiling disabled). Raw face crops stay in memory during enrollment and are never written to disk; only AES-256-GCM encrypted templates are saved.
 
-RecognizeMe works by keeping your login password in the local macOS Keychain (`ThisDeviceOnly`, never synced via iCloud) and typing it into the lock-screen password box after face verification. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
+RecognizeMe uses standard 2D RGB camera video (strictly restricted on the lock screen to built-in Mac or Apple display camera hardware, rejecting virtual cameras) combined with a bundled CoreML neural presentation-attack detection model (`AntiSpoofLiveness`), multi-frame consistency, and frozen-frame checks; because standard Mac cameras lack depth/infrared sensors, borderless high-definition monitor replays or 3D masks can still pose a presentation risk. When signed with a provisioned App ID, RecognizeMe stores keys and your escrowed login password in the SEP-backed Data Protection Keychain (`ThisDeviceOnly`, never synced via iCloud), falling back to code-signature-scoped items in the local login Keychain on unprofiled local builds. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
 
 ## Common Known Issues
 
@@ -83,7 +95,7 @@ macOS does not launch user background agents until after you sign in once. After
 
 ### Doesn't inject when you've already typed into the password field
 
-By design, RecognizeMe refuses to inject your password if the password box already contains text or is no longer focused by `loginwindow`, so it never clobbers manual typing or types into another window. Clear the field (or finish typing manually) if you started typing before your face was recognized.
+By design, RecognizeMe refuses to inject your password if the password box already contains manual typing or is no longer focused by `loginwindow`, so it never clobbers manual input or types into another window (with **Delay unlock after locking screen** enabled, a single keypress used to trigger unlock is cleared automatically, while continuing to type still yields immediately). Clear the field or finish typing manually if you started entering your password before your face was recognized.
 
 ### Troubleshooting
 
@@ -91,7 +103,7 @@ If RecognizeMe isn't appearing on the lock screen or stops typing your password 
 
 1. Lock and unlock your Mac once, or log out and back in.
 2. Check **System Settings** > **RecognizeMe** to see whether Camera, Accessibility, Password, or Lockout is flagged.
-3. If the lockout state was triggered (too many failed attempts or suspected spoofing), click **Reset** next to **Lockout** in **System Settings** > **RecognizeMe**, or unlock manually once.
+3. If the lockout state was triggered (too many failed attempts or anti-spoofing / static-frame replay detection), click **Reset** next to **Lockout** in **System Settings** > **RecognizeMe**, or unlock manually once.
 
 #### Resetting macOS Camera and Accessibility permissions
 
@@ -114,12 +126,14 @@ You can print a secret-free JSON status snapshot (permissions, enrolled template
 /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --status
 ```
 
-Event and template-evolution logs are written as JSONL under `~/Library/Application Support/RecognizeMe/`:
+Event, anti-spoofing, template-evolution, and Sparkle update logs are written as JSONL under `~/Library/Application Support/RecognizeMe/`:
 
 - `agent-events.jsonl`
+- `anti-spoof-audit.jsonl`
 - `template-evolution-audit.jsonl`
+- `update-audit.jsonl`
 
-Neither file records passwords, images, face embeddings, or raw match scores.
+None of these files record passwords, images, face embeddings, or raw match scores.
 
 ## Preferences & Data Storage
 
@@ -129,7 +143,7 @@ RecognizeMe stores its local files in `~/Library/Application Support/RecognizeMe
 - `agent-status.json` – latest non-secret runtime status reported by the agent
 - `Vault/` – AES-256-GCM encrypted original and evolved face templates (`template_<UUID>_original.enc`, `template_<UUID>_evolved.enc`)
 
-Encryption keys, lockout state, and your escrowed login password are stored in the local macOS Keychain under the `ryo.RecognizeMe.adjudicator.*` services (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false`).
+Encryption keys, lockout state, and your escrowed login password are stored in the local macOS Keychain under the `ryo.RecognizeMe.adjudicator.*` services (`kSecAttrSynchronizable = false`; Data Protection Keychain `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` when provisioned, with automatic local Keychain fallback on unprofiled builds).
 
 ## Uninstallation
 
@@ -155,12 +169,13 @@ Pull requests for translation improvements are welcome.
 
 ### Building from source (for developers)
 
-RecognizeMe has no third-party Swift package dependencies, though the bundled CoreML model weights (`Resources/Models/FacePrintArcFace.mlmodelc/weights/weight.bin`) are stored in Git LFS.
+RecognizeMe links [Sparkle 2](https://github.com/sparkle-project/Sparkle) via Swift Package Manager (`Package.resolved` pinned to `2.10.1`); the bundled CoreML face-recognition weights (`Resources/Models/FacePrintArcFace.mlmodelc/weights/weight.bin`) and the `Models/AntiSpoofLiveness` submodule use Git LFS.
 
 ```bash
-git clone https://github.com/RyouDYFZ/RecognizeMe.git
+git clone --recurse-submodules https://github.com/RyouDYFZ/RecognizeMe.git
 cd RecognizeMe
 git lfs pull
+git submodule update --init --recursive
 ```
 
 `RecognizeMe.xcodeproj/project.xcproj` uses the Xcode 27 JSON project format and macOS 26/27 SDK APIs, so building locally requires Xcode 27+.
@@ -180,4 +195,14 @@ By default `build_pkg.sh` signs with your local Apple Development identity (or `
 
 ## License
 
-RecognizeMe is released under the [GNU General Public License v3.0](LICENSE).
+RecognizeMe uses a **per-component licensing model** (see [LICENSES.md](LICENSES.md) for the path-by-path index):
+
+| Component | License | Notes |
+|---|---|---|
+| **RecognizeMe App, Preference Pane & Scripts** (`RecognizeMe/`, `RecognizeMeSettings/`, `RecognizeMeShared/`, `Packaging/`, `Tools/`, `Models/AntiSpoofLiveness/scripts/`) | [`GPL-3.0-only`](LICENSE) | Original source code copyright © 2026 Ryo (`RyouDYFZ`) |
+| **`AntiSpoofLiveness` Model Weights** (`Models/AntiSpoofLiveness/*.mlpackage`) | [Custom Non-Commercial Research License](Models/AntiSpoofLiveness/LICENSE) + `Apache-2.0` architecture notice | **Not GPL-3.0.** Fine-tuned on **CelebA-Spoof** from **ImageNet-1K** pretrained `tf_efficientnetv2_b0.in1k` (`timm` / Google `automl/efficientnetv2`) |
+| **`FacePrintArcFace` Model Weights** (`Resources/Models/FacePrintArcFace.mlmodelc`) | [MIT Code + WebFace4M Non-Commercial Terms](Resources/Models/LICENSE.md) | **Not GPL-3.0.** Converted from [`minchul/cvlface_adaface_ir50_webface4m`](https://huggingface.co/minchul/cvlface_adaface_ir50_webface4m) (`mk-minchul/CVLface`, Copyright © 2022 Minchul Kim) |
+| **Reference Animations, Sounds, Iconography & Verbatim System UI Terms** | All Rights Reserved by Upstream Owners (Excluded from GPL-3.0) | Rights remain with Apple Inc. / Alcove; retained solely for personal non-commercial evaluation |
+| **`Sparkle` Update Framework** (SPM: `sparkle-project/Sparkle`) | [MIT + External Permissive Notices](Resources/Licenses/Sparkle-LICENSE.txt) | Embedded macOS updater framework (GPL-3.0 compatible) |
+
+**Overall Non-Commercial Release Notice**: Because prebuilt `.pkg` releases and full builds bundle two non-commercial research model weights alongside excluded third-party reference assets, **the bundled release as a whole is strictly non-commercial**. Only the original source code itself is `GPL-3.0-only`; anyone forking RecognizeMe for commercial use **must replace both model weight packages and all non-GPL reference assets**.

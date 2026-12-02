@@ -1,20 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenIslandController.swift
 //  RecognizeMe
 //
 //  Top-level decoupled presentation-layer controller for the Lock-Screen Notch Island.
-//  Manages island expansion/retraction choreography and generation-based transition cancellation:
-//    - Lock-in expand : mounts collapsed (`179 x 32`, top `185`), then expands purely horizontally
-//      to lock pill (`252 x 32`, top `264`, height constant `32`) over `~0.55 s` critically damped
-//      (`.spring(response: 0.35, dampingFraction: 1.0)`). Left lock + right biometric icons begin
-//      independent fade/scale-in at ~90% width (`220 ms`) and settle in `~0.30 s`.
-//    - Success retract: briefly presents open padlock + green checkmark, dismisses icons in `1–2 frames`
-//      (`~33 ms`), then retracts purely horizontally (`264 -> 185`, constant `32 pt` height) over `~0.55 s`
-//      before hiding panels cleanly.
-//    - Inter-state morph: continuous container morph (`0.28 s`), gap (`0.13 s`), content entry (`0.30 s`).
-//    - Cancellation   : monotonic `transitionGeneration` counter invalidates all older tasks immediately
-//      with zero queuing.
-//    - Failure feedback: silent horizontal failure shake (`~1.11 s`) and `5.50 s` biometric carousel.
+//  Rebuilt to match Alcove 1.7.7 runtime presentation-layer choreography (Reports 66 & 67):
+//    - Startup prewarming  : pre-builds LockPanel, SwiftUI hosts, SF Symbol lock hierarchy, `.ca` stage,
+//                            and `unlock.caf` audio player during `start()` while hidden (alpha=0),
+//                            eliminating the ~70 ms cold-start delay (cold/warm delta well within ±20 ms).
+//    - Three-stage lock    : LockPanel instant at +60 ms (rest) / +25 ms (expanded) -> gap -> geometry +
+//                            glyph mount on the exact same frame (+313 ms rest -> 253x32 via TSV keyframes;
+//                            +298 ms expanded -> 253x32 single-driven `lock_expanded.tsv` keyframes).
+//    - Three-stage unlock  : LockPanel instant off at +199 ms -> gap -> horizontal retract at +565 ms
+//                            (253x32 -> 179x32 via TSV keyframes, settle 567 ms); `unlock.caf` fires on
+//                            geometry start frame (TODO(calibrate)); direct parent stays 1.0 while 2nd
+//                            ancestor fades out starting +25 ms after geo start (+590 ms -> 0.00);
+//                            glyph layer removed (not faded) at settle + 266 ms.
+//    - Wake while locked   : `presentAlreadyLockedForWake()` renders terminal `253x32` on frame 1 with
+//                            zero entrance animation and zero rebuild.
+//    - Interrupts          : Never cancels or resets in-flight transitions — position & velocity stay
+//                            continuous across `interrupt_lock_expand` and `interrupt_unlock_lock`.
+//    - Failure             : No failure animation branch on the pill container (keeps 253x32 steady;
+//                            RecognizeMe's right-wing biometric Duo A5 shake & 5.5 s carousel run inside
+//                            the right wing independently).
 //
 
 import AppKit
@@ -31,17 +39,19 @@ protocol LockScreenIslandPresenting: AnyObject {
     func start()
     func stop()
 
-    /// Presents the island for an active lock session (expands horizontally from collapsed notch to lock pill).
+    /// Presents the island for an active lock session (3-stage lock choreography).
     func presentForLockScreen()
-    /// Dismisses the island cleanly when the screen unlocks (pure horizontal retract, zero residual windows).
+    /// Presents the island already in locked terminal state `253x32` on frame 1 (wake while locked).
+    func presentAlreadyLockedForWake()
+    /// Dismisses the island cleanly when the screen unlocks (3-stage unlock choreography, continuous on interrupts).
     func dismissForUnlock()
     /// Direct state transition for test-driver or pipeline control.
     func transition(to newState: LockScreenIslandState)
-    /// Triggers the silent failure shake immediately, optionally advancing into the biometric carousel.
+    /// Triggers RecognizeMe's right-wing biometric failure shake (pill container stays steady at 253x32).
     func triggerFailure(autoEnterCarousel: Bool)
-    /// Triggers success immediately (checkmark + `unlock.caf` + 0.55 s pure horizontal retract).
+    /// Triggers success (checkmark + open padlock + unlock choreography).
     func triggerSuccess(autoRetractAfter delay: TimeInterval)
-    /// Retracts island horizontally flush into notch so the user can enter their password unobstructed.
+    /// Transitions the right wing to Touch ID fingerprint only while keeping the 253x32 lock pill visible on the Notch.
     func yieldToPasscode()
 }
 
@@ -55,10 +65,27 @@ nonisolated struct LockScreenIslandConfiguration: Equatable, Sendable {
     var attachToCGSSpace: Bool = true
     /// Whether to automatically show/dismiss in response to `LockScreenSessionMonitor` lock/unlock events.
     var followSystemLockState: Bool = true
+    /// Whether to keep the static `179x32` resting notch visible after unlock completes (false in RecognizeMe production
+    /// so unlocked desktop has zero residual windows; true available for Alcove-style continuous probe testing).
+    var keepRestingNotchVisible: Bool = false
     /// Mute audio output (for automated tests).
     var muteAudio: Bool? = nil
     /// Optional diagnostic badge shown on the island.
     var diagnosticBadgeText: String? = nil
+}
+
+/// Helper target bridging `CADisplayLink` `@objc` selector callbacks into `@MainActor LockScreenIslandController`.
+@MainActor
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: LockScreenIslandController?
+
+    @objc func handleDisplayLinkTick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.handleDisplayLinkTick()
+    }
 }
 
 @MainActor
@@ -69,23 +96,35 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
     let sessionMonitor: LockScreenSessionMonitor
     let viewModel: LockScreenIslandViewModel
     let soundFeedback: LockScreenSoundFeedback
+    let animationEngine: LockScreenAnimationEngine
 
-    /// Monotonic generation counter for immediate transition cancellation:
-    /// every new container transition bumps `transitionGeneration` and cancels all pending tasks (zero queuing).
-    private(set) var transitionGeneration: UInt64 = 0
-    private var containerTransitionTask: Task<Void, Never>?
-    private var contentTransitionTask: Task<Void, Never>?
+    /// Monotonic counter used ONLY to cancel biometric right-wing lifecycle timers (spinner/shake/carousel/success dwell),
+    /// NEVER to cancel or reset an in-flight container geometry transition (Report 66 §6 E1 interrupt continuity).
+    private(set) var lifecycleGeneration: UInt64 = 0
     private var lifecycleTransitionTask: Task<Void, Never>?
+    private var geometryWaitTask: Task<Void, Never>?
     private(set) var hasPendingSpinnerSchedule: Bool = false
     private var stateEnteredMediaTime: CFTimeInterval = CACurrentMediaTime()
-    private var isRetractingToHidden: Bool = false
     private var isStarted = false
+    private var pendingHideTargetState: LockScreenIslandState = .hidden
+    private var isUnlockChoreographyActive: Bool = false
+    private var allowUnlockSoundOnCurrentDismiss: Bool = true
+
+    // Frame-synchronized display-link driver (automatically stops when settled -> 0% CPU, zero micro-motion).
+    private var displayLink: CADisplayLink?
+    private var displayLinkProxy: DisplayLinkProxy?
+    private var fallbackFrameTimer: Timer?
+    private var lastShadowGeometryWidth: CGFloat = -1
+    private var lastShadowGeometryHeight: CGFloat = -1
 
     private(set) var lastSpaceAudit: SpaceLifecycleAuditReport?
     private(set) var lastPanelDiagnostics: LockScreenPanelDiagnostics?
+    private(set) var lastEvaluatedFrame: LockScreenAnimationFrame?
 
     /// Optional hook fired when system lock state changes (used by test drivers to run scripted scenarios).
     var onSystemLockStateChanged: ((LockScreenSessionSnapshot) -> Void)?
+    /// Optional telemetry hook fired on every live animation tick (nil in production for zero overhead).
+    var onFrameEvaluated: ((LockScreenAnimationFrame) -> Void)?
 
     var state: LockScreenIslandState {
         viewModel.state
@@ -104,6 +143,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         let resolvedMetrics = LockScreenIslandMetrics.resolve(for: nil)
         self.viewModel = LockScreenIslandViewModel()
         self.viewModel.metrics = resolvedMetrics
+        self.viewModel.snapToCollapsed()
         self.viewModel.diagnosticBadgeText = configuration.diagnosticBadgeText
         self.panelController = LockScreenIslandPanelController(
             spaceManager: spaceManager,
@@ -112,6 +152,8 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         )
         self.sessionMonitor = LockScreenSessionMonitor(deferInitialQuery: !configuration.followSystemLockState)
         self.soundFeedback = LockScreenSoundFeedback(muted: configuration.muteAudio)
+        self.animationEngine = LockScreenAnimationEngine()
+        self.animationEngine.snapToRest(atMs: Self.nowMs())
 
         self.panelController.onScreenMetricsChanged = { [weak self] updatedMetrics in
             self?.viewModel.metrics = updatedMetrics
@@ -121,6 +163,8 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         }
     }
 
+    // MARK: - Lifecycle & Prewarming (Report 67 §12)
+
     func start() {
         guard !isStarted else { return }
         isStarted = true
@@ -128,65 +172,310 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         if configuration.attachToCGSSpace {
             lastSpaceAudit = spaceManager.prepareSpace()
         }
+
+        // Prewarm LockPanel, SwiftUI hosts, SF Symbol lock glyphs, `.ca` biometric stage, and `unlock.caf`
+        // strictly offscreen (`alphaValue = 0`) so first lock eliminates the ~70 ms cold-start creation delay.
+        prewarmSubsystems()
+
         if configuration.followSystemLockState {
             sessionMonitor.start()
             if sessionMonitor.snapshot.shouldPresentLockIsland {
-                presentForLockScreen()
+                // Already locked at launch -> frame 1 is immediately terminal 253x32 (no entrance animation).
+                presentAlreadyLockedForWake()
             }
         }
     }
 
     func stop() {
-        invalidateAllTransitions()
+        cancelLifecycleOnly()
+        geometryWaitTask?.cancel()
+        geometryWaitTask = nil
+        stopFrameClock()
         sessionMonitor.stop()
+        isUnlockChoreographyActive = false
+        animationEngine.snapToRest(atMs: Self.nowMs())
         viewModel.state = .hidden
         viewModel.snapToCollapsed()
         panelController.shutdownAndRelease()
         isStarted = false
     }
 
+    /// Eagerly builds panels, warms SwiftUI + SF Symbol lock glyphs + `touch_ID_animation.ca`, and preloads audio
+    /// while strictly invisible (`alphaValue = 0`, ordered out). Guarantees cold and warm lock timings match within ±20 ms.
+    func prewarmSubsystems() {
+        soundFeedback.preloadIfNeeded()
+        BiometricGlyphStageNSView.prewarmAssets(
+            glyphDiameter: viewModel.metrics.biometricGlyphSize,
+            style: viewModel.glyphStyle
+        )
+
+        let metrics = LockScreenIslandMetrics.resolveValidated(for: nil) ?? viewModel.metrics
+        viewModel.metrics = metrics
+
+        // Warm-up pass 1: mount full lock-pill & glyph hierarchy offscreen (alpha=0) so SwiftUI & CoreAnimation
+        // compile shape shaders, rasterize SF Symbol `lock.fill`, and initialize the `.ca` stage once at startup.
+        viewModel.snapToLockPill()
+        viewModel.state = .idle
+        panelController.prewarm(
+            metrics: metrics,
+            backdrop: { [viewModel] in
+                LockScreenIslandBackdropView(model: viewModel)
+            },
+            foreground: { [viewModel] in
+                LockScreenIslandForegroundView(model: viewModel)
+            }
+        )
+
+        // Warm-up pass 2: return cleanly to resting collapsed state (`179x32`, unmounted glyph) while staying hidden.
+        viewModel.state = .hidden
+        viewModel.snapToCollapsed()
+        animationEngine.snapToRest(atMs: Self.nowMs())
+        panelController.flushHiddenLayout()
+    }
+
+    // MARK: - Primary Lock / Wake / Unlock Choreography
+
+    /// Presents the island for a new lock event using Alcove's exact 3-stage choreography:
+    ///   LockPanel instant at +60 ms (or +25 ms from expanded) -> gap -> geometry + glyph mount at +313 ms (+298 ms).
+    /// Never cancels an in-flight expand (velocity & position stay continuous).
     func presentForLockScreen() {
-        beginExpandToLockPill(targetState: .idle)
+        beginLockChoreography(targetState: .idle, eventMediaTime: CACurrentMediaTime())
     }
 
     /// Awaits validated physical-notch geometry (`safeAreaInsets` + `auxiliaryTopLeftArea`/`RightArea`)
-    /// before mounting the island panels. Never presents a placeholder frame first — if screen geometry
-    /// is transiently unsettled on lock/wake, waits 1 frame (`16 ms`) per check (up to ~240 ms).
-    func presentForLockScreenAwaitingGeometry(maxWaitFrames: Int = 15) async -> Bool {
-        let gen = invalidateAllTransitions()
-        isRetractingToHidden = false
+    /// before mounting any panel (first-frame discipline: zero placeholder frame, zero positioning drift).
+    /// Anchors the 3-stage lock choreography to `eventMediaTime` and awaits the instantaneous LockPanel
+    /// mount (+60 ms) so callers can verify fail-closed CGS space attachment immediately upon return.
+    func presentForLockScreenAwaitingGeometry(
+        targetState: LockScreenIslandState = .idle,
+        maxWaitFrames: Int = 15,
+        eventMediaTime: CFTimeInterval? = nil
+    ) async -> Bool {
+        let lockEventTime = eventMediaTime ?? CACurrentMediaTime()
+        let lockEventMs = lockEventTime * 1000.0
+        geometryWaitTask?.cancel()
+        geometryWaitTask = nil
 
         var validated = LockScreenIslandMetrics.resolveValidated(for: nil)
         var attempts = 0
         while validated == nil && attempts < maxWaitFrames {
             attempts += 1
             try? await Task.sleep(for: .milliseconds(16))
-            guard !Task.isCancelled, self.transitionGeneration == gen else { return false }
+            guard !Task.isCancelled else { return false }
             validated = LockScreenIslandMetrics.resolveValidated(for: nil)
         }
         guard let finalMetrics = validated else {
             return false
         }
-        beginExpandToLockPill(targetState: .idle, validatedMetrics: finalMetrics, existingGeneration: gen)
+
+        beginLockChoreography(targetState: targetState, validatedMetrics: finalMetrics, eventMediaTime: lockEventTime)
+
+        // Wait until the instantaneous LockPanel appearance offset (+60 ms from rest / +25 ms from expanded)
+        // so `panelController.show(...)` mounts onto CGS space 401 and fail-closed verification succeeds.
+        let panelDelayMs: Double
+        if case .lockFromExpanded = animationEngine.mode {
+            panelDelayMs = AlcoveLockTiming.lockFromExpandedPanelAppearMs
+        } else {
+            panelDelayMs = AlcoveLockTiming.lockFromRestPanelAppearMs
+        }
+        let targetRevealMs = lockEventMs + panelDelayMs
+        let remainingMs = targetRevealMs - Self.nowMs()
+        if remainingMs > 1.0 && !panelController.isVisible {
+            try? await Task.sleep(for: .milliseconds(Int(ceil(remainingMs))))
+            guard !Task.isCancelled else { return false }
+        }
+        stepAnimationClock(atMs: max(Self.nowMs(), targetRevealMs))
         return isVisibleOnLockScreen
     }
 
-    func dismissForUnlock() {
-        // If a horizontal retract toward `.hidden` is already smoothly in progress (e.g., started by
-        // `triggerSuccess`), let it complete without stuttering; otherwise interrupt immediately.
-        if isRetractingToHidden && panelController.isVisible {
+    /// Wake while already locked (Report 67 §3): frame 1 is IMMEDIATELY terminal `253x32` with full opacity glyphs,
+    /// zero entrance animation, and zero rebuild!
+    func presentAlreadyLockedForWake() {
+        presentAlreadyLockedForWake(targetState: .idle)
+    }
+
+    func presentAlreadyLockedForWake(targetState: LockScreenIslandState) {
+        guard let resolved = LockScreenIslandMetrics.resolveValidated(for: nil) else {
+            geometryWaitTask?.cancel()
+            geometryWaitTask = Task { @MainActor [weak self] in
+                for _ in 0..<15 {
+                    try? await Task.sleep(for: .milliseconds(16))
+                    guard !Task.isCancelled, let self else { return }
+                    if let ready = LockScreenIslandMetrics.resolveValidated(for: nil) {
+                        self.commitAlreadyLockedTerminalFrame(metrics: ready, targetState: targetState)
+                        return
+                    }
+                }
+            }
             return
         }
-        guard panelController.isVisible || viewModel.state != .hidden else {
-            viewModel.state = .hidden
+        commitAlreadyLockedTerminalFrame(metrics: resolved, targetState: targetState)
+    }
+
+    /// Async variant of `presentAlreadyLockedForWake()` awaiting validated physical-notch geometry on display wake.
+    func presentAlreadyLockedForWakeAwaitingGeometry(
+        targetState: LockScreenIslandState = .idle,
+        maxWaitFrames: Int = 15
+    ) async -> Bool {
+        geometryWaitTask?.cancel()
+        geometryWaitTask = nil
+
+        var validated = LockScreenIslandMetrics.resolveValidated(for: nil)
+        var attempts = 0
+        while validated == nil && attempts < maxWaitFrames {
+            attempts += 1
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled else { return false }
+            validated = LockScreenIslandMetrics.resolveValidated(for: nil)
+        }
+        guard let finalMetrics = validated else {
+            return false
+        }
+        commitAlreadyLockedTerminalFrame(metrics: finalMetrics, targetState: targetState)
+        return isVisibleOnLockScreen
+    }
+
+    private func commitAlreadyLockedTerminalFrame(
+        metrics resolved: LockScreenIslandMetrics,
+        targetState: LockScreenIslandState = .idle
+    ) {
+        isUnlockChoreographyActive = false
+        viewModel.isUnlocking = false
+        viewModel.metrics = resolved
+
+        // If already visible and settled at 253x32 terminal state, do ZERO rebuild & ZERO re-animation!
+        if panelController.isVisible,
+           viewModel.lockPanelVisible,
+           viewModel.glyphLayerMounted,
+           viewModel.glyphDirectParentOpacity >= 0.999,
+           viewModel.glyphSecondAncestorOpacity >= 0.999,
+           abs(viewModel.liveBodyWidth - resolved.expandedBodyWidth) < 0.5,
+           abs(viewModel.liveBodyHeight - resolved.expandedHeight) < 0.5,
+           animationEngine.mode == .settled {
+            if viewModel.state == .hidden || viewModel.state != targetState {
+                setViewModelState(targetState)
+            }
+            return
+        }
+
+        stopFrameClock()
+        let nowMs = Self.nowMs()
+        animationEngine.snapToLockedRest(atMs: nowMs)
+        let terminalFrame = animationEngine.evaluate(atMs: nowMs, metrics: resolved)
+        viewModel.useExpandedPanelFrame = false
+        viewModel.applyAnimationFrame(terminalFrame)
+        lastEvaluatedFrame = terminalFrame
+        if viewModel.state == .hidden || viewModel.state != targetState {
+            setViewModelState(targetState)
+        }
+
+        guard ensurePanelsMounted(validatedMetrics: resolved, useExpandedFrame: false) else {
+            setViewModelState(.hidden)
             viewModel.snapToCollapsed()
             return
         }
-        let gen = invalidateAllTransitions()
-        beginHorizontalRetract(targetState: .hidden, generation: gen)
     }
 
-    /// Sets the active view-model state without imposing an artificial scanning dwell before unlock or failure transitions.
+    /// Dismisses the island using Alcove's exact 3-stage unlock choreography:
+    ///   LockPanel instant off at +199 ms -> gap -> horizontal retract at +565 ms (settle +567 ms, `unlock.caf`
+    ///   on geo start frame [TODO(calibrate)]) -> 2nd ancestor fades out at +590 ms (direct parent stays 1.0) ->
+    ///   glyph layer removed (not faded) at settle + 266 ms.
+    /// NEVER cancels or resets an in-flight lock animation (Report 66 §6 E1 interrupt continuity).
+    func dismissForUnlock() {
+        dismissForUnlock(eventMediaTime: CACurrentMediaTime(), terminalState: .hidden, playSound: true)
+    }
+
+    func dismissForUnlock(
+        eventMediaTime: CFTimeInterval,
+        terminalState: LockScreenIslandState = .hidden,
+        playSound: Bool = true
+    ) {
+        cancelLifecycleOnly()
+        pendingHideTargetState = terminalState
+        allowUnlockSoundOnCurrentDismiss = playSound
+
+        // If unlock choreography is already smoothly running toward the same terminal state, avoid restarting it.
+        if isUnlockChoreographyActive && animationEngine.mode != .settled {
+            return
+        }
+
+        let hasPendingLock: Bool
+        switch animationEngine.mode {
+        case .horizontalLockUnlock, .lockFromExpanded, .interruptLockDuringExpand:
+            hasPendingLock = true
+        case .settled, .expanding:
+            hasPendingLock = false
+        }
+
+        guard panelController.isVisible || viewModel.state != .hidden || hasPendingLock else {
+            viewModel.state = terminalState
+            viewModel.snapToCollapsed()
+            return
+        }
+
+        viewModel.isUnlocking = true
+        isUnlockChoreographyActive = true
+        let eventMs = eventMediaTime * 1000.0
+        animationEngine.triggerUnlock(atMs: eventMs)
+        startFrameClockIfNeeded()
+        stepAnimationClock(atMs: Self.nowMs())
+    }
+
+    /// Runs the full post-unlock presentation strictly AFTER macOS has unlocked and entered the desktop:
+    /// opens the left padlock (`lock.open.fill`), draws the green checkmark if unlocked via Face ID (or keeps
+    /// the calm glyph if unlocked via Touch ID / password), plays `unlock.caf` on the desktop, and retracts.
+    func completeUnlockIntoDesktop(showFaceSuccess: Bool) {
+        let now = CACurrentMediaTime()
+        cancelLifecycleOnly()
+
+        if showFaceSuccess {
+            setViewModelState(.success)
+        } else {
+            switch viewModel.state {
+            case .carousel, .failure:
+                setViewModelState(.yielded)
+            case .spinner, .authenticating, .converging:
+                setViewModelState(.idle)
+            default:
+                break
+            }
+        }
+
+        dismissForUnlock(eventMediaTime: now, terminalState: .hidden, playSound: true)
+
+        if showFaceSuccess && isUnlockChoreographyActive {
+            let gen = lifecycleGeneration
+            let matchedMs = max(
+                Int((LAUIGlyphStateMinimumDuration.defaultStateSeconds * 1000.0).rounded()),
+                Int((BiometricGlyphStageNSView.checkmarkDrawDurationSeconds * 1000.0).rounded())
+            )
+            lifecycleTransitionTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(matchedMs))
+                guard !Task.isCancelled,
+                      let self,
+                      self.lifecycleGeneration == gen,
+                      self.viewModel.state == .success else { return }
+                self.setViewModelState(.finishing)
+            }
+        }
+    }
+
+    /// Immediately hides the island with zero unlock sound (used when disabling RecognizeMe in settings or uninstalling).
+    func hideSilently() {
+        cancelLifecycleOnly()
+        geometryWaitTask?.cancel()
+        geometryWaitTask = nil
+        stopFrameClock()
+        isUnlockChoreographyActive = false
+        allowUnlockSoundOnCurrentDismiss = false
+        animationEngine.snapToRest(atMs: Self.nowMs())
+        viewModel.state = .hidden
+        viewModel.snapToCollapsed()
+        panelController.hideImmediately()
+    }
+
+    // MARK: - Biometric State Transitions (Content Layout & Right-Wing Glyphs Preserved)
+
     private func setViewModelState(_ newState: LockScreenIslandState) {
         if viewModel.state != newState {
             viewModel.state = newState
@@ -200,37 +489,35 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             dismissForUnlock()
 
         case .idle:
-            if panelController.isVisible && !isRetractingToHidden && viewModel.containerMorphState == .lockPill {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.idle)
             } else {
-                beginExpandToLockPill(targetState: .idle)
+                beginLockChoreography(targetState: .idle, eventMediaTime: CACurrentMediaTime())
             }
 
         case .authenticating:
-            // Preserve an in-flight lock-in expand & 90%-width content reveal if we just expanded
-            // via `presentForLockScreen()`; otherwise start a clean horizontal expand.
-            if panelController.isVisible && !isRetractingToHidden && (viewModel.containerMorphState == .lockPill || containerTransitionTask != nil) {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.authenticating)
             } else {
-                beginExpandToLockPill(targetState: .authenticating)
+                beginLockChoreography(targetState: .authenticating, eventMediaTime: CACurrentMediaTime())
             }
 
         case .spinner:
-            if panelController.isVisible && !isRetractingToHidden && (viewModel.containerMorphState == .lockPill || containerTransitionTask != nil) {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.spinner)
             } else {
-                beginExpandToLockPill(targetState: .spinner)
+                beginLockChoreography(targetState: .spinner, eventMediaTime: CACurrentMediaTime())
             }
 
         case .converging:
-            if panelController.isVisible && !isRetractingToHidden && viewModel.containerMorphState == .lockPill {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.converging)
             } else {
-                beginExpandToLockPill(targetState: .converging)
+                beginLockChoreography(targetState: .converging, eventMediaTime: CACurrentMediaTime())
             }
 
         case .success:
@@ -240,19 +527,19 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             triggerFailure(autoEnterCarousel: true)
 
         case .carousel:
-            if panelController.isVisible && !isRetractingToHidden && viewModel.containerMorphState == .lockPill {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.carousel)
             } else {
-                beginExpandToLockPill(targetState: .carousel)
+                beginLockChoreography(targetState: .carousel, eventMediaTime: CACurrentMediaTime())
             }
 
         case .finishing:
-            if panelController.isVisible && !isRetractingToHidden && viewModel.containerMorphState == .lockPill {
+            if isActiveLockPresentedOrScheduled {
                 cancelLifecycleOnly()
                 setViewModelState(.finishing)
             } else {
-                beginExpandToLockPill(targetState: .finishing)
+                beginLockChoreography(targetState: .finishing, eventMediaTime: CACurrentMediaTime())
             }
 
         case .yielded:
@@ -260,20 +547,53 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         }
     }
 
-    func triggerFailure(autoEnterCarousel: Bool = true) {
-        cancelLifecycleOnly()
-        ensureExpandedForActiveState(.failure)
-        let gen = transitionGeneration
-        commitFailureNow(autoEnterCarousel: autoEnterCarousel, generation: gen)
+    private var isActiveLockPresentedOrScheduled: Bool {
+        if isUnlockChoreographyActive { return false }
+        if panelController.isVisible && viewModel.state != .hidden {
+            return true
+        }
+        switch animationEngine.mode {
+        case .horizontalLockUnlock(_, let lStart, let uStart):
+            return lStart != nil && uStart == nil
+        case .lockFromExpanded(_, let uStart):
+            return uStart == nil
+        case .interruptLockDuringExpand(_, _, _, _, _, let uStart):
+            return uStart == nil
+        case .settled, .expanding:
+            return false
+        }
     }
 
-    private func commitFailureNow(autoEnterCarousel: Bool, generation gen: UInt64) {
+    /// Triggers RecognizeMe's right-wing Duo A5 horizontal failure shake and optional 5.5 s biometric carousel
+    /// (or terminal fingerprint-only transition once max failed attempts is reached).
+    /// Note (2026-12-02 brief): Alcove's lock-screen pill container has NO failure branch — the pill stays
+    /// strictly steady at `253x32` with zero geometry disturbance.
+    func triggerFailure(autoEnterCarousel: Bool = true) {
+        triggerFailure(autoEnterCarousel: autoEnterCarousel, terminalFingerprintOnly: false)
+    }
+
+    func triggerFailure(autoEnterCarousel: Bool = true, terminalFingerprintOnly: Bool) {
+        cancelLifecycleOnly()
+        ensureMountedAtLockPillIfNeeded(.failure)
+        let gen = lifecycleGeneration
+        commitFailureNow(
+            autoEnterCarousel: autoEnterCarousel,
+            terminalFingerprintOnly: terminalFingerprintOnly,
+            generation: gen
+        )
+    }
+
+    private func commitFailureNow(
+        autoEnterCarousel: Bool,
+        terminalFingerprintOnly: Bool,
+        generation gen: UInt64
+    ) {
         setViewModelState(.failure)
         viewModel.shakeNonce &+= 1
         soundFeedback.playFailureSound()
 
-        if autoEnterCarousel {
-            // Horizontal shake duration (`~1.11 s >= 0.50 s`), followed by the biometric carousel.
+        if terminalFingerprintOnly || autoEnterCarousel {
+            let nextState: LockScreenIslandState = terminalFingerprintOnly ? .yielded : .carousel
             let shakeDuration = max(
                 LAUIGlyphStateMinimumDuration.state5Seconds,
                 LAUIShakeParameters.springBeginTime + LAUIShakeAnimationBuilder.analyticalSettlingDuration()
@@ -283,38 +603,34 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
                 try? await Task.sleep(for: .milliseconds(shakeWaitMs))
                 guard !Task.isCancelled,
                       let self,
-                      self.transitionGeneration == gen,
+                      self.lifecycleGeneration == gen,
                       self.viewModel.state == .failure else { return }
-                self.setViewModelState(.carousel)
+                self.setViewModelState(nextState)
             }
         } else {
-            // Failure falls back to idle (state 0) after `0.50 s`.
             let idleReturnMs = Int((LAUIGlyphStateMinimumDuration.state5Seconds * 1000.0).rounded())
             lifecycleTransitionTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(idleReturnMs))
                 guard !Task.isCancelled,
                       let self,
-                      self.transitionGeneration == gen,
+                      self.lifecycleGeneration == gen,
                       self.viewModel.state == .failure else { return }
                 self.setViewModelState(.idle)
             }
         }
     }
 
-    /// Schedules a generation-guarded transition into `.spinner` (`view state 2`) ONLY if the
-    /// authentication/processing session is still waiting after `delay` seconds (e.g., `0.75 s`
-    /// Reticles state-1 minimum). Cancelled immediately on ANY outcome (`success`/`failure`/`yield`/`dismiss`),
-    /// guaranteeing fast unlocks NEVER display a mandatory Spinner intro!
+    /// Schedules a generation-guarded transition into `.spinner` ONLY if authentication is still waiting past `delay`.
     func scheduleSpinnerIfStillWaiting(after delay: TimeInterval) {
         cancelLifecycleOnly()
-        let gen = transitionGeneration
+        let gen = lifecycleGeneration
         let waitMs = max(1, Int((delay * 1000.0).rounded()))
         hasPendingSpinnerSchedule = true
         lifecycleTransitionTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(waitMs))
             guard !Task.isCancelled,
                   let self,
-                  self.transitionGeneration == gen,
+                  self.lifecycleGeneration == gen,
                   self.viewModel.state == .authenticating else {
                 self?.hasPendingSpinnerSchedule = false
                 return
@@ -324,23 +640,19 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         }
     }
 
+    /// Triggers single-transition biometric success (green checkmark + `lock.open.fill`), then enters
+    /// the 3-stage unlock choreography cleanly (`unlock.caf` fires once on unlock geometry start frame).
     func triggerSuccess(autoRetractAfter delay: TimeInterval = LAUIGlyphStateMinimumDuration.defaultStateSeconds) {
-        let gen = invalidateAllTransitions()
-        ensureExpandedForActiveState(.success)
+        cancelLifecycleOnly()
+        ensureMountedAtLockPillIfNeeded(.success)
+        let gen = lifecycleGeneration
         commitSuccessNow(autoRetractAfter: delay, generation: gen)
     }
 
     private func commitSuccessNow(autoRetractAfter delay: TimeInterval, generation gen: UInt64) {
-        // Single-transition success (`view 3 -> t=5`): stops Spinner immediately (if active),
-        // transitions color to `_successColor` + draws checkmark on the EXACT SAME FRAME + plays `unlock.caf`.
         setViewModelState(.success)
-        viewModel.contentAnimation = LockScreenIslandViewModel.contentEntrySpring
-        viewModel.contentVisible = true
-        soundFeedback.playUnlockClick()
 
         guard delay > 0 else { return }
-        // `.success` (`view 3`) runs for the `0.28 s` checkmark draw (`>= 0.15 s` minimum),
-        // then `.finishing` (`view 6`) holds `0.15 s` before the `0.55 s` horizontal retract.
         let matchedMs = max(
             Int((LAUIGlyphStateMinimumDuration.defaultStateSeconds * 1000.0).rounded()),
             Int((BiometricGlyphStageNSView.checkmarkDrawDurationSeconds * 1000.0).rounded())
@@ -350,52 +662,52 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             try? await Task.sleep(for: .milliseconds(matchedMs))
             guard !Task.isCancelled,
                   let self,
-                  self.transitionGeneration == gen,
+                  self.lifecycleGeneration == gen,
                   self.viewModel.state == .success else { return }
             self.setViewModelState(.finishing)
 
             try? await Task.sleep(for: .milliseconds(finishMs))
             guard !Task.isCancelled,
-                  self.transitionGeneration == gen,
+                  self.lifecycleGeneration == gen,
                   self.viewModel.state == .finishing else { return }
-            self.beginHorizontalRetract(targetState: .hidden, generation: gen)
+            self.dismissForUnlock(eventMediaTime: CACurrentMediaTime(), terminalState: .hidden)
         }
     }
 
     func yieldToPasscode() {
-        guard panelController.isVisible || viewModel.state != .yielded else {
-            viewModel.state = .yielded
-            viewModel.snapToCollapsed()
-            return
+        cancelLifecycleOnly()
+        viewModel.isUnlocking = false
+        if isActiveLockPresentedOrScheduled {
+            setViewModelState(.yielded)
+        } else {
+            beginLockChoreography(targetState: .yielded, eventMediaTime: CACurrentMediaTime())
         }
-        let gen = invalidateAllTransitions()
-        beginHorizontalRetract(targetState: .yielded, generation: gen)
     }
 
-    // MARK: - Transition Choreography Primitives
+    // MARK: - Internal Lock Choreography & Display-Link Tick Engine
 
-    /// Mounts panels in collapsed notch footprint (`179 x 32`, top `185`), then runs:
-    /// 1) Pure horizontal expansion (`179 -> 252`, top `185 -> 264`, height constant `32`) with `0.35 / 1.0` spring (`~0.55 s`).
-    /// 2) Independent icon fade/scale-in triggered when pill reaches ~90% width (`220 ms`), settling in `~0.30 s`.
-    /// Never mounts with placeholder geometry: if `resolveValidated(for: nil)` returns `nil`, waits 1 frame (`16 ms`)
-    /// up to 15 frames before presenting so frame 1 is guaranteed pixel-locked to the physical notch.
-    private func beginExpandToLockPill(
+    private func beginLockChoreography(
         targetState: LockScreenIslandState,
         validatedMetrics: LockScreenIslandMetrics? = nil,
-        existingGeneration: UInt64? = nil
+        eventMediaTime: CFTimeInterval
     ) {
-        let gen = existingGeneration ?? invalidateAllTransitions()
-        isRetractingToHidden = false
+        isUnlockChoreographyActive = false
+        viewModel.isUnlocking = false
         soundFeedback.preloadIfNeeded()
 
         guard let resolved = validatedMetrics ?? LockScreenIslandMetrics.resolveValidated(for: nil) else {
-            // Geometry not yet settled on this tick — defer 1 frame rather than showing a placeholder frame.
-            containerTransitionTask = Task { @MainActor [weak self] in
+            // First-frame discipline: NEVER mount a drifting placeholder frame. Defer 1 frame until validated.
+            geometryWaitTask?.cancel()
+            geometryWaitTask = Task { @MainActor [weak self] in
                 for _ in 0..<15 {
                     try? await Task.sleep(for: .milliseconds(16))
-                    guard !Task.isCancelled, let self, self.transitionGeneration == gen else { return }
+                    guard !Task.isCancelled, let self else { return }
                     if let ready = LockScreenIslandMetrics.resolveValidated(for: nil) {
-                        self.beginExpandToLockPill(targetState: targetState, validatedMetrics: ready, existingGeneration: gen)
+                        self.beginLockChoreography(
+                            targetState: targetState,
+                            validatedMetrics: ready,
+                            eventMediaTime: eventMediaTime
+                        )
                         return
                     }
                 }
@@ -403,99 +715,49 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             return
         }
 
-        let alreadyVisible = panelController.isVisible
-        if !alreadyVisible {
-            viewModel.containerAnimation = nil
-            viewModel.contentAnimation = nil
-            viewModel.snapToCollapsed()
-        }
         viewModel.metrics = resolved
         setViewModelState(targetState)
 
-        guard ensurePanelsMounted(validatedMetrics: resolved) else {
-            setViewModelState(.hidden)
-            viewModel.snapToCollapsed()
-            return
-        }
-
-        // Trigger the 0.35/1.0 critically damped horizontal expand on the very next frame after the
-        // collapsed notch silhouette commits at exact notch coordinates (`179 x 32`), guaranteeing
-        // smooth horizontal expansion `185 -> 264` with zero cold-start snap or positioning drift.
-        containerTransitionTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(16))
-            guard !Task.isCancelled, let self, self.transitionGeneration == gen else { return }
-            self.viewModel.containerAnimation = LockScreenIslandViewModel.horizontalMorphSpring
-            self.viewModel.containerMorphState = .lockPill
-        }
-
-        // Start left-lock + right-face independent fade/scale-in when pill reaches ~90% width (~220 ms),
-        // settling in ~0.30 s (`contentEntrySpring`).
-        let revealDelayMs = Int((AlcoveIslandTiming.contentRevealTriggerDelaySeconds * 1000.0).rounded()) + 16
-        contentTransitionTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(revealDelayMs))
-            guard !Task.isCancelled, let self, self.transitionGeneration == gen else { return }
-            self.viewModel.contentAnimation = LockScreenIslandViewModel.contentEntrySpring
-            self.viewModel.contentVisible = true
-        }
+        let eventMs = eventMediaTime * 1000.0
+        animationEngine.triggerLock(atMs: eventMs)
+        startFrameClockIfNeeded()
+        stepAnimationClock(atMs: Self.nowMs())
     }
 
-    /// Unlock / yield retract sequence:
-    /// 1) Dismiss icons in 1–2 frames (`<= 33 ms`).
-    /// 2) Pure horizontal collapse (`264 -> 185`, constant height `32 pt`) over `~0.55 s`.
-    /// 3) Order panels out cleanly once retraction finishes (`580 ms`), generation-guarded.
-    private func beginHorizontalRetract(targetState: LockScreenIslandState, generation gen: UInt64) {
-        isRetractingToHidden = (targetState == .hidden)
-
-        // Step 1: Fast 1–2 frame icon disappear (`~33 ms`).
-        viewModel.contentAnimation = LockScreenIslandViewModel.contentDismissFast
-        viewModel.contentVisible = false
-
-        let iconDismissMs = Int((AlcoveIslandTiming.unlockContentDismissSeconds * 1000.0).rounded())
-        let retractWaitMs = Int((AlcoveIslandTiming.panelHideAfterRetractSeconds * 1000.0).rounded())
-
-        containerTransitionTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(iconDismissMs))
-            guard !Task.isCancelled, let self, self.transitionGeneration == gen else { return }
-
-            // Step 2: Pure horizontal collapse (`0.35 / 1.0` critically damped, ~0.55 s monotonic).
-            self.viewModel.containerAnimation = LockScreenIslandViewModel.horizontalMorphSpring
-            self.viewModel.containerMorphState = .collapsed
-
-            // Step 3: After monotonic retract settles, commit terminal state & hide panels cleanly.
-            try? await Task.sleep(for: .milliseconds(retractWaitMs))
-            guard !Task.isCancelled, self.transitionGeneration == gen else { return }
-            self.isRetractingToHidden = false
-            self.setViewModelState(targetState)
-            self.panelController.hideImmediately()
-        }
-    }
-
-    private func ensureExpandedForActiveState(_ activeState: LockScreenIslandState) {
-        isRetractingToHidden = false
-        guard ensurePanelsMounted() else { return }
-        if viewModel.containerMorphState != .lockPill {
-            viewModel.containerAnimation = LockScreenIslandViewModel.horizontalMorphSpring
-            viewModel.containerMorphState = .lockPill
-        }
-        if !viewModel.contentVisible {
-            viewModel.contentAnimation = LockScreenIslandViewModel.contentEntrySpring
-            viewModel.contentVisible = true
+    private func ensureMountedAtLockPillIfNeeded(_ activeState: LockScreenIslandState) {
+        isUnlockChoreographyActive = false
+        viewModel.isUnlocking = false
+        if !panelController.isVisible {
+            guard let resolved = LockScreenIslandMetrics.resolveValidated(for: nil) else { return }
+            viewModel.metrics = resolved
+            let nowMs = Self.nowMs()
+            animationEngine.snapToLockedRest(atMs: nowMs)
+            let frame = animationEngine.evaluate(atMs: nowMs, metrics: resolved)
+            viewModel.useExpandedPanelFrame = false
+            viewModel.applyAnimationFrame(frame)
+            lastEvaluatedFrame = frame
+            _ = ensurePanelsMounted(validatedMetrics: resolved, useExpandedFrame: false)
         }
         setViewModelState(activeState)
     }
 
     @discardableResult
-    private func ensurePanelsMounted(validatedMetrics: LockScreenIslandMetrics? = nil) -> Bool {
+    private func ensurePanelsMounted(
+        validatedMetrics: LockScreenIslandMetrics? = nil,
+        useExpandedFrame: Bool = false
+    ) -> Bool {
+        guard let resolved = validatedMetrics ?? LockScreenIslandMetrics.resolveValidated(for: nil) else {
+            return false
+        }
         if !panelController.isVisible {
-            guard let resolved = validatedMetrics ?? LockScreenIslandMetrics.resolveValidated(for: nil) else {
-                return false
-            }
             if configuration.attachToCGSSpace && spaceManager.activeSpaceID == nil {
                 lastSpaceAudit = spaceManager.prepareSpace()
             }
             viewModel.metrics = resolved
+            viewModel.useExpandedPanelFrame = useExpandedFrame
             let diag = panelController.show(
                 metrics: resolved,
+                useExpandedFrame: useExpandedFrame,
                 backdrop: { [viewModel] in
                     LockScreenIslandBackdropView(model: viewModel)
                 },
@@ -507,25 +769,105 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             if diag == nil && configuration.attachToCGSSpace {
                 return false
             }
+        } else {
+            viewModel.useExpandedPanelFrame = useExpandedFrame
+            panelController.setExpandedFrameEnabled(useExpandedFrame)
         }
         return true
     }
 
-    @discardableResult
-    private func invalidateAllTransitions() -> UInt64 {
-        transitionGeneration &+= 1
-        containerTransitionTask?.cancel()
-        containerTransitionTask = nil
-        contentTransitionTask?.cancel()
-        contentTransitionTask = nil
-        lifecycleTransitionTask?.cancel()
-        lifecycleTransitionTask = nil
-        hasPendingSpinnerSchedule = false
-        isRetractingToHidden = false
-        return transitionGeneration
+    private func startFrameClockIfNeeded() {
+        guard displayLink == nil && fallbackFrameTimer == nil else { return }
+
+        if let screen = LockScreenIslandMetrics.preferredTargetScreen() {
+            let proxy = DisplayLinkProxy()
+            proxy.owner = self
+            let link = screen.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleDisplayLinkTick(_:)))
+            link.add(to: .main, forMode: .common)
+            self.displayLinkProxy = proxy
+            self.displayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleDisplayLinkTick()
+                }
+            }
+            timer.tolerance = 0.001
+            RunLoop.main.add(timer, forMode: .common)
+            self.fallbackFrameTimer = timer
+        }
+    }
+
+    private func stopFrameClock() {
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+        fallbackFrameTimer?.invalidate()
+        fallbackFrameTimer = nil
+    }
+
+    fileprivate func handleDisplayLinkTick() {
+        stepAnimationClock(atMs: Self.nowMs())
+    }
+
+    /// Evaluates one frame of `animationEngine` and commits panel visibility, geometry, WindowServer shadow
+    /// invalidation, glyph ancestor opacities, provisional `unlock.caf`, and post-unlock teardown cleanly.
+    func stepAnimationClock(atMs nowMs: Double) {
+        let metrics = viewModel.metrics
+        let frame = animationEngine.evaluate(atMs: nowMs, metrics: metrics)
+        lastEvaluatedFrame = frame
+
+        let needsExpandedFrame = (frame.expandProgress > 0.005 || frame.expandedContentMounted)
+        if viewModel.useExpandedPanelFrame != needsExpandedFrame {
+            viewModel.useExpandedPanelFrame = needsExpandedFrame
+            panelController.setExpandedFrameEnabled(needsExpandedFrame)
+        }
+
+        // Apply frame values before any panel reveal so frame 1 renders exact coordinates & opacities.
+        viewModel.applyAnimationFrame(frame)
+
+        // Instantaneous LockPanel mount (+60 ms from rest / +25 ms from expanded):
+        if frame.lockPanelVisible && !panelController.isVisible {
+            _ = ensurePanelsMounted(validatedMetrics: metrics, useExpandedFrame: needsExpandedFrame)
+        }
+
+        // Refresh WindowServer standard window shadow whenever the pill silhouette shape changes.
+        if panelController.isVisible {
+            let dw = abs(frame.bodyWidth - lastShadowGeometryWidth)
+            let dh = abs(frame.bodyHeight - lastShadowGeometryHeight)
+            if dw > 0.1 || dh > 0.1 {
+                lastShadowGeometryWidth = frame.bodyWidth
+                lastShadowGeometryHeight = frame.bodyHeight
+                panelController.invalidatePrimaryShadow()
+            }
+        }
+
+        // One-shot provisional `unlock.caf` playback on unlock geometry start frame (+565 ms rel UNLOCK).
+        // TODO(calibrate): relocate if CoreAudio tap measurement pins an earlier offset in [+199...+565 ms].
+        if frame.shouldPlayUnlockSound && allowUnlockSoundOnCurrentDismiss {
+            soundFeedback.playUnlockClick()
+        }
+
+        onFrameEvaluated?(frame)
+
+        // Post-unlock completion (after settle + 266 ms glyph layer removal):
+        if frame.didCompleteUnlockSequence {
+            isUnlockChoreographyActive = false
+            viewModel.isUnlocking = false
+            setViewModelState(pendingHideTargetState)
+            if !configuration.keepRestingNotchVisible {
+                panelController.hideImmediately()
+            }
+        }
+
+        // Stop display link completely once settled -> 0% CPU and strictly zero micro-motion at rest / lock-rest.
+        if !frame.isAnimating {
+            stopFrameClock()
+        }
     }
 
     private func cancelLifecycleOnly() {
+        lifecycleGeneration &+= 1
         lifecycleTransitionTask?.cancel()
         lifecycleTransitionTask = nil
         hasPendingSpinnerSchedule = false
@@ -539,5 +881,9 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         } else {
             dismissForUnlock()
         }
+    }
+
+    private static func nowMs() -> Double {
+        CACurrentMediaTime() * 1000.0
     }
 }

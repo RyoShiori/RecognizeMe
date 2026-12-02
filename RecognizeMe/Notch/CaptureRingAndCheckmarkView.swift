@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CaptureRingAndCheckmarkView.swift
 //  RecognizeMe
@@ -360,7 +361,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
 /// - When all 4 segments are active and `padDegrees <= 0.02`: returns ONE true mathematical 360° stroked `Circle`
 ///   (zero 4-piece gluing, zero overlap, zero seam!).
 /// - Otherwise: returns the boolean `Path.union` of the active round-capped 90° arcs.
-struct UnifiedRingGlassShape: Shape {
+nonisolated struct UnifiedRingGlassShape: Shape {
     var rotationDegrees: Double
     var padDegrees: Double
     var lineWidth: CGFloat
@@ -559,7 +560,7 @@ struct UnifiedRingGlassShape: Shape {
 }
 
 /// Closed stroked-outline `Shape` for a single cardinal arc.
-struct StrokedCircleArc: Shape {
+nonisolated struct StrokedCircleArc: Shape {
     var startDegrees: Double
     var endDegrees: Double
     var lineWidth: CGFloat
@@ -739,7 +740,7 @@ private struct AnimatableLiquidGlassCheckmark: View, Animatable {
 }
 
 /// Closed stroked-outline checkmark `Shape` suitable for `.glassEffect(_:in:)`.
-private struct StrokedCheckmarkOutlineShape: Shape {
+private nonisolated struct StrokedCheckmarkOutlineShape: Shape {
     var trimEnd: CGFloat
     var lineWidth: CGFloat
 

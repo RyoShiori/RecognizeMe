@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  EnrollmentFailureView.swift
 //  RecognizeMe
@@ -10,7 +11,7 @@ import SwiftUI
 
 struct EnrollmentFailureView: View {
     let reason: EnrollmentFailureReason
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     var onTryAgain: () -> Void = {}
     var onCancel: () -> Void = {}
 

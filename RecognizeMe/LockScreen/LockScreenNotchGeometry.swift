@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenNotchGeometry.swift
 //  RecognizeMe
@@ -6,60 +7,31 @@
 //  `NSScreen.safeAreaInsets` + `auxiliaryTopLeftArea` / `auxiliaryTopRightArea`, with a
 //  top-center pill fallback for non-notch / external displays.
 //
-//  Geometry & appearance:
+//  Geometry & appearance (Reports 66 & 67 final spec):
 //  - Formula-based scaling from hardware notch (zero hardcoded screen constants):
-//      * Collapsed state : bodyWidth = notchWidth (179 pt on 1470x956@2x), height = notchHeight (32 pt),
-//                          top concave shoulder flare ~3 pt/side at y=0 (topWidth ~185 pt),
-//                          continuous bottom corners.
-//      * Lock pill state : bodyWidth = notchWidth + 73 pt (252 pt), height = notchHeight (32 pt),
-//                          top concave shoulder flare ~6 pt/side at y=0 (topWidth ~264 pt),
-//                          continuous bottom corners.
-//  - Left lock icon  : left inset 12 pt from body left edge, vertically centered.
-//  - Right face area : visible right wing outside physical notch is `36.5 pt` wide; the biometric
-//                      glyph is vertically centered and baseline-aligned with the lock icon.
-//  - Material        : pure opaque #000000, zero stroke/outline, with soft drop shadow.
+//      * Rest / Collapsed : bodyWidth = notchWidth (179 pt on 1470x956@2x), height = notchHeight (32 pt),
+//                           top concave shoulder rTop = 5.0 * hScale -> outer flare 7.643 pt/side (path 194.29 pt),
+//                           continuous bottom corner rBot = 10.0 * hScale -> midpoint curvature 20.85 pt.
+//      * Lock pill state  : bodyWidth = notchWidth + 74 pt (253 pt, replacing 59's +73/252), height = notchHeight (32 pt),
+//                           top concave shoulder rTop = 8.0 * hScale -> outer flare 12.229 pt/side (path 277.46 pt),
+//                           continuous bottom corner rBot = 11.5 * hScale -> midpoint curvature 23.98 pt (23.88 @ 251.2 pt).
+//      * Expanded state   : bodyWidth = notchWidth + 166 pt (345 pt), height = notchHeight + 143 pt (175 pt),
+//                           used for expanded->lock single-driven shrink and mid-flight expand interrupt continuity.
+//  - Left lock icon       : runtime glyph bounds 10 x 14 pt inside 16 x 16 direct parent slot, vertically centered.
+//  - Right biometric wing : 37.0 pt right wing outside physical notch; biometric glyph centered & baseline-aligned.
+//  - Material & shadow    : pure opaque #000000, zero stroke/outline; ZERO in-layer shadow animation
+//                           (visual drop shadow comes from standard WindowServer window shadow `hasShadow = true`).
 //
 
 import AppKit
 import CoreGraphics
 import SwiftUI
 
-// MARK: - Island Timing & Shadow Constants
+// MARK: - Island Timing Constants
 
 nonisolated enum AlcoveIslandTiming {
-    /// Primary critically damped horizontal expand / collapse spring (`response: 0.35, dampingFraction: 1.0`,
-    /// ~0.55 s monotonic, zero overshoot).
-    static let primarySpringResponse: Double = 0.35
-    static let primarySpringDampingFraction: Double = 1.0
-    static let horizontalMorphSettleSeconds: TimeInterval = 0.55
-
-    /// Delay from expand start until pill reaches ~90% width (`Spring(response: 0.35, dampingRatio: 1.0)`
-    /// reaches 90.0% at 0.2167 s -> 220 ms) when lock & biometric icons start fading/scaling in.
-    static let contentRevealTriggerDelaySeconds: TimeInterval = 0.22
-    /// Content fade/scale-in spring (`response: 0.26, dampingFraction: 1.0`, ~0.30 s settle).
-    static let contentEntrySpringResponse: Double = 0.26
-    static let contentEntrySettleSeconds: TimeInterval = 0.30
-    static let contentHiddenScale: CGFloat = 0.82
-
-    /// Unlock / retract content hide duration (`1–2 frames <= 33 ms`).
-    static let unlockContentDismissSeconds: TimeInterval = 0.033
-    /// Brief success mark display before pure horizontal retract starts.
+    /// Brief success checkmark dwell before unlock choreography takes over when invoked standalone.
     static let defaultSuccessMarkDwellSeconds: TimeInterval = 0.35
-    /// Safety buffer after 0.55 s horizontal retract before ordering panels out.
-    static let panelHideAfterRetractSeconds: TimeInterval = 0.58
-
-    /// SwiftUI `.shadow` parameters for the 32 pt tall notch island silhouette.
-    static let shadowOpacity: Double = 0.58
-    static let shadowRadius: CGFloat = 18.5
-    static let shadowOffsetY: CGFloat = 9.0
-
-    /// Analytical critically damped unit step response `1 - (1 + w*t) * exp(-w*t)` where `w = 2*pi / response`.
-    static func criticallyDampedStep(at elapsed: TimeInterval, response: Double) -> Double {
-        guard elapsed > 0 else { return 0.0 }
-        let omega = (2.0 * Double.pi) / max(0.001, response)
-        let wt = omega * elapsed
-        return max(0.0, min(1.0, 1.0 - (1.0 + wt) * exp(-wt)))
-    }
 }
 
 // MARK: - Display-Adaptive Lock-Screen Island Metrics
@@ -83,59 +55,66 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
     /// Top inset below screen top edge (`0` when fused with physical notch; `10 pt` for floating pill).
     let topEdgeInset: CGFloat
 
-    /// Collapsed / retracted footprint: exact system notch width x height (`179 x 32` on this Mac),
-    /// with inverted continuous top shoulder (`rTop = 4.75 -> topWidth = 185 pt`) and continuous bottom corners.
+    /// Symmetric extra width added to hardware notch in lock-pill state (`+74 pt` -> `253 pt` on 179 pt notch).
+    let lockPillExtraWidth: CGFloat
+    /// Extra width & height added in desktop expanded state (`+166 pt` -> `345 pt`, `+143 pt` -> `175 pt`).
+    let expandedModalExtraWidth: CGFloat
+    let expandedModalExtraHeight: CGFloat
+
+    /// Collapsed / resting footprint: exact system notch width x height (`179 x 32` on this Mac),
+    /// with top shoulder `rTop = 5.0` (`topExt = 7.643 pt/side`) and bottom `rBot = 10.0` (curvature `20.85 pt`).
     let retractedBodyWidth: CGFloat
     let retractedHeight: CGFloat
     let retractedBottomCornerRadius: CGFloat
     let retractedEarRadius: CGFloat
 
-    /// Lock-screen pill footprint (`notchW + 73` shared by idle and active authentication states):
-    /// `252 x 32` body on a 179 pt notch, `264 pt` top shoulder width, continuous bottom corners.
+    /// Lock-screen pill footprint (`notchW + 74` shared by idle and active authentication states):
+    /// `253 x 32` body on a 179 pt notch, top shoulder `rTop = 8.0` (`topExt = 12.229 pt/side`),
+    /// bottom continuous corner `rBot = 11.5` (curvature `23.98 pt`).
     let idleBodyWidth: CGFloat
     let idleHeight: CGFloat
     let idleWingWidth: CGFloat
     let idleBottomCornerRadius: CGFloat
     let idleEarRadius: CGFloat
 
+    /// Lock pill active authentication dimensions (identical to lock pill `253 x 32` — zero failure/auth container bounce).
     let expandedBodyWidth: CGFloat
     let expandedHeight: CGFloat
     let expandedWingWidth: CGFloat
     let expandedBottomCornerRadius: CGFloat
     let expandedEarRadius: CGFloat
 
-    /// Left lock icon (`9 x 13 pt`, left inset `12 pt` from body left edge, vertically centered).
+    /// Left lock glyph runtime bounds (`10 x 14 pt`, Report 67 §9) hosted inside its `16 x 16 pt` direct parent slot.
+    let lockGlyphBounds: CGSize
     let lockIconSize: CGSize
     let lockLeftInset: CGFloat
 
-    /// Right biometric glyph canvas (`FaceID.ca` / `touch_ID_animation.ca` / `faceid-completion.ca`)
-    /// placed cleanly inside the right wing, vertically centered & baseline-aligned with the lock icon.
+    /// Right biometric glyph canvas (`touch_ID_animation.ca` + native CoreAnimation completion layers)
+    /// placed cleanly inside the `37.0 pt` right wing, vertically centered & baseline-aligned with the lock icon.
     let biometricGlyphSize: CGFloat
     let biometricRightInset: CGFloat
 
-    /// Right-side available span (`230.5 pt`) from the lock icon's right edge to the pill right edge.
-    static let measuredRightAvailableRegionWidth: CGFloat = 230.5
+    /// Right-side available span (`bodyWidth - leftInset - lockGlyphWidth`: `253 - 12 - 10 = 231.0 pt` on 179 pt notch).
     var rightAvailableRegionWidth: CGFloat {
-        Self.measuredRightAvailableRegionWidth
+        expandedBodyWidth - 12.0 - lockGlyphBounds.width
     }
 
-    /// Full borderless `NSPanel` frame anchored to top-center of the target display,
-    /// including unclipped drop-shadow breathing room (`>= 56 pt` bottom & `>= 64 pt` sides).
+    /// Standard borderless `NSPanel` frame anchored to top-center of the target display for lockscreen mode (`<= 96 pt` tall).
     let panelWindowFrame: CGRect
+    /// Larger borderless `NSPanel` frame anchored to top-center used only when rendering expanded (`345 x 175`) transitions.
+    let expandedPanelWindowFrame: CGRect
 
-    /// Extra transparent headroom around the expanded island inside `panelWindowFrame`.
+    /// Extra transparent headroom around the lock pill inside `panelWindowFrame`.
     let horizontalWindowPadding: CGFloat
     let bottomWindowPadding: CGFloat
 
-    /// Remembers a built-in display ID that has already reported physical-notch safe-area + auxiliary
-    /// geometry during this process lifetime. During transient lock/wake screen-reconfiguration frames,
-    /// macOS can momentarily report `safeAreaInsets.top == 0` before settling; recognizing this prevents
-    /// flashing a placeholder floating pill on frame 1 before snapping to the notch.
+    /// Remembers built-in display IDs that have reported physical-notch safe-area + auxiliary geometry
+    /// during this process lifetime so transient `safeAreaInsets.top == 0` ticks during lock/wake never
+    /// flash a placeholder floating pill on frame 1.
     @MainActor
     private static var knownNotchedDisplayIDs: Set<CGDirectDisplayID> = []
 
-    /// Selects the target display for the lock-screen island without depending on `NSScreen.main`
-    /// (which can be `nil` or point to an unrelated monitor for an `LSUIElement` background agent).
+    /// Selects the target display for the lock-screen island without depending on `NSScreen.main`.
     @MainActor
     static func preferredTargetScreen(explicit screen: NSScreen? = nil) -> NSScreen? {
         if let screen {
@@ -172,7 +151,7 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
     }
 
     /// Strict lock-screen geometry resolver: returns `nil` whenever display / notch geometry is
-    /// unavailable or mid-transition so callers wait 1 frame rather than presenting a drifting placeholder frame.
+    /// unavailable or mid-transition so callers defer presentation rather than showing a drifting placeholder frame.
     @MainActor
     static func resolveValidated(for screen: NSScreen? = nil) -> LockScreenIslandMetrics? {
         guard let target = preferredTargetScreen(explicit: screen) else {
@@ -190,7 +169,6 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         let did = displayID(of: target)
 
         if safeTop > 0 {
-            // A notched display MUST also provide valid auxiliary top-left/top-right rects before mounting.
             guard let left = auxLeft, let right = auxRight, right.minX > left.maxX else {
                 return nil
             }
@@ -211,9 +189,8 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             )
         }
 
-        // If this display previously reported a physical notch (built-in MacBook display) and momentarily
-        // reports `safeAreaInsets.top == 0` during display wake / lock transition, treat geometry as
-        // unsettled rather than falling back to a drifting floating pill.
+        // Known built-in notched display momentarily reporting `safeAreaInsets.top == 0` during display wake/lock:
+        // treat as unsettled rather than falling back to a drifting floating pill.
         if let did, knownNotchedDisplayIDs.contains(did) {
             return nil
         }
@@ -274,7 +251,7 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         return CGDirectDisplayID(num.uint32Value)
     }
 
-    /// Reference MacBook notch metrics (`1470x956@2x`, `179x32` notch) for tests & offscreen renders.
+    /// Reference MacBook notch metrics (`1470x956@2x`, `179x32` notch -> `253x32` lock pill) for tests & offscreen renders.
     static var referenceNotchedMacBook: LockScreenIslandMetrics {
         makePhysicalNotchMetrics(
             screenFrame: CGRect(x: 0, y: 0, width: 1470, height: 956),
@@ -293,9 +270,10 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         )
     }
 
-    /// Formula-based physical notch metrics:
-    /// - Collapsed: `notchW x notchH` (`179 x 32`), top shoulder `rTop = 4.75` (`topW = 185`), bottom `rBottom = 10.50`.
-    /// - Lock pill: `(notchW + 73) x notchH` (`252 x 32`), top shoulder `rTop = 8.05` (`topW = 264`), bottom `rBottom = 12.05`.
+    /// Formula-based physical notch metrics (Reports 66 & 67 final spec):
+    /// - Rest / Collapsed : `notchW x notchH` (`179 x 32`), `rTop = 5.0 * hScale` (`topExt = 7.643 pt/side`), `rBot = 10.0 * hScale` (`curv = 20.85 pt`).
+    /// - Lock pill        : `(notchW + 74) x notchH` (`253 x 32`), `rTop = 8.0 * hScale` (`topExt = 12.229 pt/side`), `rBot = 11.5 * hScale` (`curv = 23.98 pt`).
+    /// - Expanded         : `(notchW + 166) x (notchH + 143)` (`345 x 175`).
     static func makePhysicalNotchMetrics(
         screenFrame: CGRect,
         backingScaleFactor: CGFloat,
@@ -305,34 +283,34 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
     ) -> LockScreenIslandMetrics {
         let hScale = max(0.75, notchHeight / 32.0)
 
-        // Lock pill body width adds 73 pt symmetrically (`36.5 pt` wing per side).
-        let lockPillExtraWidth: CGFloat = 73.0
+        // Lock pill body width adds exactly 74 pt symmetrically (`37.0 pt` wing per side, Report 66 §4 C1).
+        let lockPillExtraWidth: CGFloat = 74.0
         let lockBodyW = notchWidth + lockPillExtraWidth
-        let lockWingW = lockPillExtraWidth * 0.5 // 36.5 pt per side
+        let lockWingW = lockPillExtraWidth * 0.5 // 37.0 pt per side
 
-        // Continuous-corner radii scaled with notch height:
-        let collapsedTopR = 4.75 * hScale
-        let collapsedBottomR = 10.50 * hScale
-        let lockTopR = 8.05 * hScale
-        let lockBottomR = 12.05 * hScale
+        // Expanded modal dimensions relative to hardware notch (179+166 = 345, 32+143 = 175).
+        let expandedExtraW: CGFloat = 166.0
+        let expandedExtraH: CGFloat = 143.0
 
-        // Left lock icon: SF Symbol `lock.fill` / `lock.open.fill` at `.system(size: 14.0, weight: .medium)`.
-        // SwiftUI's `14.0_medium` SF Symbol carries a `2.0 pt` leading bearing, so `lockLeftInset = 10.0 pt`
-        // pins the rendered white ink left edge at `12.0 pt` from the pill body left wall,
-        // vertically centered with an unclipped `16x16` frame for `lock.open.fill`.
-        let lockSize = CGSize(width: 16.0, height: 16.0)
+        // Exact Apple continuous-corner radii verified against `lock_rest_tag.ndjson` & `radius3_lock_rest.tsv`:
+        let collapsedTopR = 5.0 * hScale
+        let collapsedBottomR = 10.0 * hScale
+        let lockTopR = 8.0 * hScale
+        let lockBottomR = 11.5 * hScale
+
+        // Left lock glyph: runtime bounds `10 x 14 pt` (Report 67 §9) inside `16 x 16 pt` direct parent slot.
+        // Leading inset keeps the visual white ink pinned cleanly inside the `37.0 pt` left wing.
+        let lockGlyphBounds = CGSize(width: 10.0, height: 14.0)
+        let lockSlotSize = CGSize(width: 16.0, height: 16.0)
         let lockLeftInset: CGFloat = 10.0
 
-        // Right biometric glyph: circular `UniformCubicBSpline` face ring and `touch_ID_animation.ca`.
-        // At `19.0 pt` outer diameter, the inner circular face ring matches the padlock's optical height,
-        // centered cleanly in the `36.5 pt` right wing (`8.75 pt` margin per side).
+        // Right biometric glyph: circular `UniformCubicBSpline` face ring and `touch_ID_animation.ca`,
+        // optically balanced with the padlock inside the `37.0 pt` right wing (`9.0 pt` symmetric margin).
         let glyphSize: CGFloat = 19.0
         let rightInset: CGFloat = max(7.5, (lockWingW - glyphSize) * 0.5)
 
-        // Generous transparent window headroom so the calibrated drop shadow (radius 18.5, y 9 -> tail ~50 pt)
-        // is NEVER clipped at panel bounds while keeping panel strictly confined to top <= 92 pt.
-        // Round `winW` to an EVEN integer and snap `winX` to the backing pixel grid so `panelWindowFrame.midX`
-        // aligns to `anchorCenterX` with ZERO half-point offset!
+        // Standard lock-screen panel window frame: centered precisely on `anchorCenterX` with even width
+        // so `panelWindowFrame.midX == anchorCenterX` with ZERO half-point offset, and height <= 96 pt.
         let topShoulderExtent = AlcoveIslandShape.continuousExtentFactor * lockTopR
         let horizPad: CGFloat = 64.0
         let bottomPad: CGFloat = 60.0
@@ -344,6 +322,13 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         let winX = round((anchorCenterX - winW * 0.5) * pixelScale) / pixelScale
         let winY = screenFrame.maxY - winH
 
+        // Expanded panel window frame (fits 345x175 + 9% peak overshoot 360x188 + shoulders + headroom).
+        let expPeakW = notchWidth + expandedExtraW * 1.12 + 64.0 + horizPad * 2.0
+        let expWinW = ceil(expPeakW).truncatingRemainder(dividingBy: 2.0) == 0 ? ceil(expPeakW) : ceil(expPeakW) + 1.0
+        let expWinH = ceil(notchHeight + expandedExtraH * 1.12 + bottomPad)
+        let expWinX = round((anchorCenterX - expWinW * 0.5) * pixelScale) / pixelScale
+        let expWinY = screenFrame.maxY - expWinH
+
         return LockScreenIslandMetrics(
             anchorMode: .physicalNotch,
             screenFrame: screenFrame,
@@ -351,6 +336,9 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             centerCutoutWidth: notchWidth,
             notchHeight: notchHeight,
             topEdgeInset: 0.0,
+            lockPillExtraWidth: lockPillExtraWidth,
+            expandedModalExtraWidth: expandedExtraW,
+            expandedModalExtraHeight: expandedExtraH,
             retractedBodyWidth: notchWidth,
             retractedHeight: notchHeight,
             retractedBottomCornerRadius: collapsedBottomR,
@@ -365,11 +353,13 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             expandedWingWidth: lockWingW,
             expandedBottomCornerRadius: lockBottomR,
             expandedEarRadius: lockTopR,
-            lockIconSize: lockSize,
+            lockGlyphBounds: lockGlyphBounds,
+            lockIconSize: lockSlotSize,
             lockLeftInset: lockLeftInset,
             biometricGlyphSize: glyphSize,
             biometricRightInset: rightInset,
             panelWindowFrame: CGRect(x: winX, y: winY, width: winW, height: winH),
+            expandedPanelWindowFrame: CGRect(x: expWinX, y: expWinY, width: expWinW, height: expWinH),
             horizontalWindowPadding: horizPad,
             bottomWindowPadding: bottomPad
         )
@@ -399,6 +389,8 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         let winX = round(screenFrame.midX - winW * 0.5)
         let winY = screenFrame.maxY - winH
 
+        let panelRect = CGRect(x: winX, y: winY, width: winW, height: winH)
+
         return LockScreenIslandMetrics(
             anchorMode: .floatingTopPill,
             screenFrame: screenFrame,
@@ -406,6 +398,9 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             centerCutoutWidth: spacerW,
             notchHeight: 0.0,
             topEdgeInset: topInset,
+            lockPillExtraWidth: expandedBodyW - 56.0,
+            expandedModalExtraWidth: 166.0,
+            expandedModalExtraHeight: 143.0,
             retractedBodyWidth: 56.0,
             retractedHeight: 14.0,
             retractedBottomCornerRadius: 7.0,
@@ -420,11 +415,13 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             expandedWingWidth: expandedWing,
             expandedBottomCornerRadius: expandedH * 0.5,
             expandedEarRadius: 0.0,
-            lockIconSize: CGSize(width: 9.0, height: 13.0),
-            lockLeftInset: 12.0,
-            biometricGlyphSize: 16.0,
-            biometricRightInset: 12.0,
-            panelWindowFrame: CGRect(x: winX, y: winY, width: winW, height: winH),
+            lockGlyphBounds: CGSize(width: 10.0, height: 14.0),
+            lockIconSize: CGSize(width: 16.0, height: 16.0),
+            lockLeftInset: 10.0,
+            biometricGlyphSize: 18.5,
+            biometricRightInset: 10.5,
+            panelWindowFrame: panelRect,
+            expandedPanelWindowFrame: panelRect,
             horizontalWindowPadding: horizPad,
             bottomWindowPadding: bottomPad
         )
@@ -435,24 +432,49 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
 
 /// Exact single-path Apple continuous-curvature (`kCACornerCurveContinuous`) notch island silhouette:
 /// - Top concave shoulders: inverted 3-cubic Apple continuous corners flaring smoothly into `y = 0`
-///   to seamlessly cover the bezel seam (`+3 pt`/side collapsed -> `185 pt`; `+6 pt`/side lock pill -> `264 pt`).
+///   to seamlessly cover the bezel seam (`rTop = 5.0 -> 7.643 pt/side` rest; `rTop = 8.0 -> 12.229 pt/side` lock pill).
 /// - Bottom convex corners: exact 3-cubic Apple continuous corners (`RoundedRectangle(style: .continuous)`
-///   control-point ratios), zero circular arcs, fully animatable across continuous container morphs.
-struct AlcoveIslandShape: Shape {
+///   control-point ratios: `rBot = 10.0 -> curvature 20.85 pt` rest; `rBot = 11.5 -> curvature 23.98 pt` lock pill),
+///   zero circular arcs, derived directly from the single progress path.
+nonisolated struct AlcoveIslandShape: Shape {
     var bodyWidth: CGFloat
     var height: CGFloat
     var topShoulderRadius: CGFloat
     var bottomCornerRadius: CGFloat
 
     /// Exact Apple `kCACornerCurveContinuous` 3-cubic-Bezier normalized coefficients
-    /// (verified directly against `RoundedRectangle(style: .continuous).path(in:)` on macOS).
+    /// (verified against `lock_rest_tag.ndjson` & `radius3_lock_rest.tsv` to <= 0.01 pt).
     nonisolated static let continuousExtentFactor: CGFloat = 1.528665
-    private static let kC1: CGFloat = 1.088490
-    private static let kC2: CGFloat = 0.868407
-    private static let kP1Minor: CGFloat = 0.074911
-    private static let kP1Major: CGFloat = 0.631494
-    private static let kMidNear: CGFloat = 0.169060
-    private static let kMidFar: CGFloat = 0.372824
+    nonisolated private static let kC1: CGFloat = 1.088490
+    nonisolated private static let kC2: CGFloat = 0.868407
+    nonisolated private static let kP1Minor: CGFloat = 0.074911
+    nonisolated private static let kP1Major: CGFloat = 0.631494
+    nonisolated private static let kMidNear: CGFloat = 0.169060
+    nonisolated private static let kMidFar: CGFloat = 0.372824
+
+    /// Analytical midpoint curvature radius (`1/kappa` averaged across the 3 bottom-corner cubics, matching `radius3.py`).
+    nonisolated static func bottomCornerMidpointCurvatureRadius(forCornerRadius r: CGFloat) -> (mean: Double, max: Double) {
+        func cubicMidRadius(_ p0: (Double, Double), _ p1: (Double, Double), _ p2: (Double, Double), _ p3: (Double, Double)) -> Double {
+            let x1 = 0.75 * (p1.0 - p0.0) + 1.5 * (p2.0 - p1.0) + 0.75 * (p3.0 - p2.0)
+            let y1 = 0.75 * (p1.1 - p0.1) + 1.5 * (p2.1 - p1.1) + 0.75 * (p3.1 - p2.1)
+            let x2 = 3.0 * (p2.0 - 2.0 * p1.0 + p0.0) + 3.0 * (p3.0 - 2.0 * p2.0 + p1.0)
+            let y2 = 3.0 * (p2.1 - 2.0 * p1.1 + p0.1) + 3.0 * (p3.1 - 2.0 * p2.1 + p1.1)
+            let denom = pow(x1 * x1 + y1 * y1, 1.5)
+            guard denom > 1e-12 else { return 0.0 }
+            let kappa = abs(x1 * y2 - y1 * x2) / denom
+            return kappa > 1e-12 ? (1.0 / kappa) : 0.0
+        }
+        let scale = Double(r)
+        let ext = Double(continuousExtentFactor)
+        let c1 = Double(kC1), c2 = Double(kC2)
+        let pm = Double(kP1Minor), pM = Double(kP1Major)
+        let mn = Double(kMidNear), mF = Double(kMidFar)
+
+        let r1 = cubicMidRadius((ext, 0), (c1, 0), (c2, 0), (pM, pm)) * scale
+        let r2 = cubicMidRadius((pM, pm), (mF, mn), (mn, mF), (pm, pM)) * scale
+        let r3 = cubicMidRadius((pm, pM), (0, c2), (0, c1), (0, ext)) * scale
+        return ((r1 + r2 + r3) / 3.0, max(r1, max(r2, r3)))
+    }
 
     var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>> {
         get {
@@ -473,8 +495,9 @@ struct AlcoveIslandShape: Shape {
         let clampedH = max(2.0, min(height, rect.height))
         let ext = Self.continuousExtentFactor
 
-        // Clamp top & bottom continuous corner extents so curves never overlap along the vertical walls
-        // or bottom edge even during arbitrary dynamic morphs.
+        // Clamp top & bottom continuous corner extents only if curves would overlap vertically.
+        // At rest (rTop=5, rBot=10 -> 22.93 <= 32) and lock (rTop=8, rBot=11.5 -> 29.81 <= 32),
+        // zero clamping occurs and control points match Alcove's CAShapeLayer 1:1.
         var rTop = max(0.0, topShoulderRadius)
         var rBot = max(0.0, bottomCornerRadius)
         let totalVerticalExtent = (rTop + rBot) * ext

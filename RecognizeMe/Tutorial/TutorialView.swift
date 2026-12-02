@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  TutorialView.swift
 //  RecognizeMe
@@ -11,7 +12,7 @@ struct TutorialView: View {
     @Binding var page: TutorialPage
 
     var layoutWidth: TutorialLayoutWidth = .standard
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     var isAlternateFace: Bool = false
     var animationDwellDuration: Duration = TutorialLayoutConstants.animationDwellDuration
     var staticAnimationPreviewState: String? = nil

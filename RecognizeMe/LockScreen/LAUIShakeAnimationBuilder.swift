@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LAUIShakeAnimationBuilder.swift
 //  RecognizeMe
@@ -163,7 +164,8 @@ nonisolated enum LAUIShakeAnimationBuilder {
     private static func resolveDurationForEpsilon(on spring: CASpringAnimation, epsilon: Double) -> CFTimeInterval {
         let sel = NSSelectorFromString("durationForEpsilon:")
         if spring.responds(to: sel),
-           let cls = object_getClass(spring) {
+           let cls = object_getClass(spring),
+           class_respondsToSelector(cls, sel) {
             let imp = class_getMethodImplementation(cls, sel)
             typealias Fn = @convention(c) (AnyObject, Selector, Double) -> CFTimeInterval
             let val = unsafeBitCast(imp, to: Fn.self)(spring, sel, epsilon)

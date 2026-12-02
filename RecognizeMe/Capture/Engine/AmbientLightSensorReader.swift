@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  AmbientLightSensorReader.swift
 //  RecognizeMe
@@ -145,9 +146,13 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
     private var lastReprobeTime: CFAbsoluteTime = 0
     private let reprobeCooldownSeconds: CFAbsoluteTime = 2.0
 
-    /// Factory respecting `FaceCaptureConfiguration.enablesDirectALS` and `RECOGNIZEME_DISABLE_ALS=1`.
+    /// Factory respecting `FaceCaptureConfiguration.enablesDirectALS` (and `RECOGNIZEME_DISABLE_ALS=1` in Debug).
     static func makeDefault(enabled: Bool = true) -> any AmbientLightSensorProviding {
+        #if DEBUG
         let envDisabled = ProcessInfo.processInfo.environment["RECOGNIZEME_DISABLE_ALS"] == "1"
+        #else
+        let envDisabled = false
+        #endif
         guard enabled && !envDisabled else {
             logger.info("[ALS] Disabled by configuration/env -> using exif_fallback (reason=disabled_by_configuration)")
             return DisabledAmbientLightSensorReader(reason: .disabledByConfiguration)
@@ -259,9 +264,13 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             lastUnavailableReason = .eventReadFailed
         }
 
-        // Throttled one-shot reconnect attempt (never blocks the video pipeline on every frame).
+        // Throttled reconnect attempt: back off to 60 s on cameraless desktops lacking ALS hardware
+        // (`.sensorServiceNotFound`, while still re-checking slowly in case a Studio Display is plugged in).
+        let effectiveCooldown = (lastUnavailableReason == .sensorServiceNotFound)
+            ? max(reprobeCooldownSeconds, 60.0)
+            : reprobeCooldownSeconds
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastReprobeTime >= reprobeCooldownSeconds {
+        if now - lastReprobeTime >= effectiveCooldown {
             lastReprobeTime = now
             if let recovered = connectLocked() {
                 lastUnavailableReason = nil
@@ -286,34 +295,38 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             "PrimaryUsage": HIDConstants.ambientLightUsage,
         ] as CFDictionary
 
-        // Prefer `RateControlled` (type 3: zero unsolicited background HID event dispatch when
-        // ReportInterval is untouched), falling back to `Monitor` (type 1) or default `Create()`.
-        var candidateClients: [(name: String, ref: UnsafeMutableRawPointer)] = []
+        // Lazily construct IOHID clients in priority order (`RateControlled` first -> zero unsolicited
+        // background HID event dispatch; `Monitor` / `Default` allocated ONLY if `RateControlled` fails).
+        var candidateFactories: [(name: String, make: () -> UnsafeMutableRawPointer?)] = []
         if let createWithType = syms.createWithType {
-            if let rateControlled = createWithType(kCFAllocatorDefault, HIDConstants.clientTypeRateControlled, nil) {
-                candidateClients.append(("RateControlled", rateControlled))
-            }
-            if let monitor = createWithType(kCFAllocatorDefault, HIDConstants.clientTypeMonitor, nil) {
-                candidateClients.append(("Monitor", monitor))
-            }
-        } else if let createClient = syms.createClient,
-                  let defaultClient = createClient(kCFAllocatorDefault) {
-            candidateClients.append(("Default", defaultClient))
+            candidateFactories.append(("RateControlled", {
+                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeRateControlled, nil)
+            }))
+            candidateFactories.append(("Monitor", {
+                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeMonitor, nil)
+            }))
+        } else if let createClient = syms.createClient {
+            candidateFactories.append(("Default", {
+                createClient(kCFAllocatorDefault)
+            }))
         }
 
-        guard !candidateClients.isEmpty else {
+        guard !candidateFactories.isEmpty else {
             lastUnavailableReason = .hidClientUnavailable
             return nil
         }
 
+        var sawAnyClient = false
         var sawAnyService = false
-        var selectedIndex: Int?
 
-        for (idx, candidate) in candidateClients.enumerated() {
-            syms.setMatching(candidate.ref, matching)
-            guard let servicesPtr = syms.copyServices(candidate.ref),
+        for candidate in candidateFactories {
+            guard let ref = candidate.make() else { continue }
+            sawAnyClient = true
+            syms.setMatching(ref, matching)
+            guard let servicesPtr = syms.copyServices(ref),
                   let services = Unmanaged<AnyObject>.fromOpaque(servicesPtr).takeRetainedValue() as? [AnyObject],
                   !services.isEmpty else {
+                Unmanaged<AnyObject>.fromOpaque(ref).release()
                 continue
             }
             sawAnyService = true
@@ -334,29 +347,22 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
                 self.activeClientTypeName = candidate.name
 
                 if let reading = readFromServiceLocked(svcObj, symbols: syms) {
-                    self.clientRef = candidate.ref
+                    self.clientRef = ref
                     self.serviceObject = svcObj
                     self.lastUnavailableReason = nil
-                    selectedIndex = idx
-
-                    // Release unused candidate clients.
-                    for (otherIdx, other) in candidateClients.enumerated() where otherIdx != idx {
-                        Unmanaged<AnyObject>.fromOpaque(other.ref).release()
-                    }
                     return reading
                 }
             }
-        }
-
-        if selectedIndex == nil {
-            for candidate in candidateClients {
-                Unmanaged<AnyObject>.fromOpaque(candidate.ref).release()
-            }
+            Unmanaged<AnyObject>.fromOpaque(ref).release()
         }
 
         matchedServiceClass = "unavailable"
         activeClientTypeName = "none"
-        lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
+        if !sawAnyClient {
+            lastUnavailableReason = .hidClientUnavailable
+        } else {
+            lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
+        }
         return nil
     }
 

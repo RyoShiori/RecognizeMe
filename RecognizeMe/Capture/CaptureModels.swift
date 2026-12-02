@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CaptureModels.swift
 //  RecognizeMe
@@ -99,7 +100,7 @@ nonisolated enum RingSegment: Int, CaseIterable, Identifiable, Hashable, Sendabl
 }
 
 /// Independent 4-boolean ring fill state.
-struct RingFillState: Equatable, Hashable, Sendable {
+nonisolated struct RingFillState: Equatable, Hashable, Sendable {
     var topFilled: Bool = false
     var rightFilled: Bool = false
     var bottomFilled: Bool = false
@@ -146,7 +147,7 @@ struct RingFillState: Equatable, Hashable, Sendable {
 }
 
 /// Ring appearance stage driving `RingPresentation` (`initial -> expanded -> segmented -> connected -> contracted`).
-enum RingStage: Equatable, Hashable, Sendable {
+nonisolated enum RingStage: Equatable, Hashable, Sendable {
     /// Complete unbroken circular Liquid Glass ring shown immediately upon opening and while no face is recognized.
     case initial
     /// Full-diameter unbroken circular Liquid Glass ring once a face enters and is being centered.
@@ -163,7 +164,7 @@ enum RingStage: Equatable, Hashable, Sendable {
 
 /// Unified animatable presentation model (`VectorArithmetic`) for the capture ring.
 /// Unrecognized parts (`fill == 0`) remain clear Liquid Glass; recognized segments (`fill -> 1`) tint blue.
-struct RingPresentation: Equatable, Sendable, VectorArithmetic {
+nonisolated struct RingPresentation: Equatable, Sendable, VectorArithmetic {
     var diameter: Double
     var lineWidth: Double
     var rotationDegrees: Double
@@ -337,18 +338,16 @@ enum CaptureInstruction: Equatable, Hashable, Sendable {
 
 nonisolated enum CaptureFeedback: Int, CaseIterable, Equatable, Hashable, Sendable {
     case lowCaptureQuality = 0
-    case faceMaskDetected = 1
-    case sunglassesDetected = 2
-    case eyesClosed = 3
-    case extremePose = 4
-    case sceneTooDark = 5
-    case sceneTooBright = 6
-    case noFaceDetected = 7
-    case multipleFacesDetected = 8
-    case faceOccluded = 9
-    case faceOffCenter = 10
-    case faceTooClose = 11
-    case faceTooFar = 12
+    case eyesClosed = 1
+    case extremePose = 2
+    case sceneTooDark = 3
+    case sceneTooBright = 4
+    case noFaceDetected = 5
+    case multipleFacesDetected = 6
+    case faceOccluded = 7
+    case faceOffCenter = 8
+    case faceTooClose = 9
+    case faceTooFar = 10
 }
 
 /// Resolved guidance text rendered below the live preview (`feedback` takes priority over `instruction`).
@@ -364,17 +363,19 @@ struct GuidanceDisplayContent: Equatable, Hashable, Sendable {
 
 // MARK: - Constants & Palette
 
-enum CaptureConstants {
+nonisolated enum CaptureConstants {
     /// Default cardinal capture timeout (`60.0 s`).
     static let defaultCardinalTimeoutSeconds: TimeInterval = 60.0
 
-    /// Runtime cardinal timeout, optionally overridable via `RECOGNIZEME_TIMEOUT_SECONDS` for verification.
+    /// Runtime cardinal timeout, optionally overridable via `RECOGNIZEME_TIMEOUT_SECONDS` in Debug builds.
     static var activeCardinalTimeoutSeconds: TimeInterval {
+        #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["RECOGNIZEME_TIMEOUT_SECONDS"],
            let parsed = TimeInterval(raw),
            parsed > 0 {
             return parsed
         }
+        #endif
         return defaultCardinalTimeoutSeconds
     }
 
@@ -417,27 +418,25 @@ enum CaptureStrings {
 
     static func instructionText(
         for instruction: CaptureInstruction,
-        language: TutorialStrings.Language? = nil
+        language: AppLocaleOverride? = nil
     ) -> String {
-        let override = language?.localeOverride
         switch instruction {
         case .captureCenter:
-            return L10n.string("enroll.instruction.captureCenter", localeOverride: override)
+            return L10n.string("enroll.instruction.captureCenter", localeOverride: language)
         case .captureCardinals:
-            return L10n.string("enroll.instruction.captureCardinals", localeOverride: override)
+            return L10n.string("enroll.instruction.captureCardinals", localeOverride: language)
         case .savingEnrollment:
-            return L10n.string("enroll.instruction.savingEnrollment", localeOverride: override)
+            return L10n.string("enroll.instruction.savingEnrollment", localeOverride: language)
         case .enrollmentSaved:
-            return L10n.string("enroll.instruction.enrollmentSaved", localeOverride: override)
+            return L10n.string("enroll.instruction.enrollmentSaved", localeOverride: language)
         }
     }
 
-    /// Feedback title and subtitle; mask/sunglasses/eyes-closed/occluded cases display subtitle only.
+    /// Feedback title and subtitle; eyes-closed and occluded cases display subtitle only.
     static func feedbackContent(
         for feedback: CaptureFeedback,
-        language: TutorialStrings.Language? = nil
+        language: AppLocaleOverride? = nil
     ) -> GuidanceDisplayContent {
-        let override = language?.localeOverride
         let titleKey: String?
         let subtitleKey: String
 
@@ -445,10 +444,7 @@ enum CaptureStrings {
         case .lowCaptureQuality:
             titleKey = "enroll.feedback.lowCaptureQuality.title"
             subtitleKey = "enroll.feedback.lowCaptureQuality.subtitle"
-        case .faceMaskDetected:
-            titleKey = nil
-            subtitleKey = "enroll.feedback.faceMaskDetected.subtitle"
-        case .sunglassesDetected, .eyesClosed:
+        case .eyesClosed:
             titleKey = nil
             subtitleKey = "enroll.feedback.faceOrEyesNotVisible.subtitle"
         case .extremePose:
@@ -481,8 +477,8 @@ enum CaptureStrings {
         }
 
         return GuidanceDisplayContent(
-            title: titleKey.map { L10n.string($0, localeOverride: override) },
-            subtitle: L10n.string(subtitleKey, localeOverride: override),
+            title: titleKey.map { L10n.string($0, localeOverride: language) },
+            subtitle: L10n.string(subtitleKey, localeOverride: language),
             isFeedback: true
         )
     }
@@ -491,7 +487,7 @@ enum CaptureStrings {
     static func resolveGuidance(
         feedback: CaptureFeedback?,
         instruction: CaptureInstruction?,
-        language: TutorialStrings.Language? = nil
+        language: AppLocaleOverride? = nil
     ) -> GuidanceDisplayContent {
         if let feedback {
             return feedbackContent(for: feedback, language: language)
@@ -508,78 +504,77 @@ enum CaptureStrings {
 
     // MARK: - App Window Waiting, Completion, Timeout, & Failure Strings
 
-    static func waitingStatus(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.waiting.status", localeOverride: language?.localeOverride)
+    static func waitingStatus(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.waiting.status", localeOverride: language)
     }
 
     static func completedTitle(
-        language: TutorialStrings.Language? = nil,
+        language: AppLocaleOverride? = nil,
         isAlternate: Bool = false
     ) -> String {
         if isAlternate {
-            return L10n.string("enroll.complete.alternateTitle", localeOverride: language?.localeOverride)
+            return L10n.string("enroll.complete.alternateTitle", localeOverride: language)
         }
         return instructionText(for: .enrollmentSaved, language: language)
     }
 
     static func completedMessage(
         usedFewerAngles: Bool,
-        language: TutorialStrings.Language? = nil,
+        language: AppLocaleOverride? = nil,
         isAlternate: Bool = false
     ) -> String {
-        let override = language?.localeOverride
         if isAlternate {
             return L10n.string(
                 usedFewerAngles ? "enroll.complete.alternateMessage.fewerAngles" : "enroll.complete.alternateMessage.full",
-                localeOverride: override
+                localeOverride: language
             )
         }
         return L10n.string(
             usedFewerAngles ? "enroll.complete.message.fewerAngles" : "enroll.complete.message.full",
-            localeOverride: override
+            localeOverride: language
         )
     }
 
-    static func doneButtonTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.complete.doneButton", localeOverride: language?.localeOverride)
+    static func doneButtonTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.complete.doneButton", localeOverride: language)
     }
 
-    static func setUpAgainButtonTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.complete.setUpAgainButton", localeOverride: language?.localeOverride)
+    static func setUpAgainButtonTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.complete.setUpAgainButton", localeOverride: language)
     }
 
-    static func timeoutTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.timeout.title", localeOverride: language?.localeOverride)
+    static func timeoutTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.timeout.title", localeOverride: language)
     }
 
-    static func cardinalTimeoutMessage(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.timeout.message", localeOverride: language?.localeOverride)
+    static func cardinalTimeoutMessage(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.timeout.message", localeOverride: language)
     }
 
-    static func continueWithFewerAnglesButtonTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.timeout.fewerAnglesButton", localeOverride: language?.localeOverride)
+    static func continueWithFewerAnglesButtonTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.timeout.fewerAnglesButton", localeOverride: language)
     }
 
-    static func failureTitle(reason: EnrollmentFailureReason, language: TutorialStrings.Language? = nil) -> String {
+    static func failureTitle(reason: EnrollmentFailureReason, language: AppLocaleOverride? = nil) -> String {
         if reason.usesTimeoutTitle {
             return timeoutTitle(language: language)
         }
-        return L10n.string("enroll.failure.title", localeOverride: language?.localeOverride)
+        return L10n.string("enroll.failure.title", localeOverride: language)
     }
 
-    static func failureMessage(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.failure.message", localeOverride: language?.localeOverride)
+    static func failureMessage(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.failure.message", localeOverride: language)
     }
 
-    static func cameraPermissionHint(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.failure.cameraPermissionHint", localeOverride: language?.localeOverride)
+    static func cameraPermissionHint(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.failure.cameraPermissionHint", localeOverride: language)
     }
 
-    static func tryAgainButtonTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.action.tryAgain", localeOverride: language?.localeOverride)
+    static func tryAgainButtonTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.action.tryAgain", localeOverride: language)
     }
 
-    static func cancelButtonTitle(language: TutorialStrings.Language? = nil) -> String {
-        L10n.string("enroll.action.cancel", localeOverride: language?.localeOverride)
+    static func cancelButtonTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("enroll.action.cancel", localeOverride: language)
     }
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CardinalPosesTimeoutView.swift
 //  RecognizeMe
@@ -9,7 +10,7 @@
 import SwiftUI
 
 struct CardinalPosesTimeoutView: View {
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
     var onTryAgain: () -> Void = {}
     var onContinueWithFewerAngles: () -> Void = {}
     var onCancel: () -> Void = {}

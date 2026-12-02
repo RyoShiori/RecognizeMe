@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # RecognizeMe PKG preinstall script
 #   1. Gracefully stops any running RecognizeMe agent via SIGTERM (zero osascript / TCC Automation prompts).
 #   2. If macOS System Settings is open, records a marker and closes it + LegacySettingsExtension so
@@ -22,30 +23,41 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" 
     CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
 fi
 
+has_user_process() {
+    local name="$1"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pgrep -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1
+    else
+        /usr/bin/pgrep -x "$name" >/dev/null 2>&1
+    fi
+}
+
+signal_user_process() {
+    local sig="$1"
+    local name="$2"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pkill "$sig" -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1 || true
+    else
+        /usr/bin/pkill "$sig" -x "$name" >/dev/null 2>&1 || true
+    fi
+}
+
 # 1. Gracefully stop any running RecognizeMe agent via SIGTERM (avoids TCC Automation popups).
 #    Note: On macOS BSD pkill, the signal flag (`-TERM` / `-KILL`) MUST precede `-u <uid>`.
-if /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+if has_user_process "RecognizeMe"; then
     log "Stopping running RecognizeMe agent..."
-    if [ -n "$CONSOLE_UID" ]; then
-        /usr/bin/pkill -TERM -u "$CONSOLE_UID" -x "RecognizeMe" >/dev/null 2>&1 || true
-    else
-        /usr/bin/pkill -TERM -x "RecognizeMe" >/dev/null 2>&1 || true
-    fi
+    signal_user_process "-TERM" "RecognizeMe"
 
     for _ in 1 2 3 4 5 6 7 8; do
-        if ! /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+        if ! has_user_process "RecognizeMe"; then
             break
         fi
         /bin/sleep 0.25
     done
 
-    if /usr/bin/pgrep -x "RecognizeMe" >/dev/null 2>&1; then
+    if has_user_process "RecognizeMe"; then
         log "RecognizeMe did not exit cleanly; sending SIGKILL."
-        if [ -n "$CONSOLE_UID" ]; then
-            /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "RecognizeMe" >/dev/null 2>&1 || true
-        else
-            /usr/bin/pkill -KILL -x "RecognizeMe" >/dev/null 2>&1 || true
-        fi
+        signal_user_process "-KILL" "RecognizeMe"
     fi
 fi
 
@@ -75,22 +87,25 @@ if [ -n "$CONSOLE_UID" ] && /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings
     fi
 fi
 
-# Flush cached legacy prefPane loader XPC processes before replacing the bundle.
+# Flush cached legacy prefPane loader XPC processes for the active console user before replacing the bundle.
 for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
-    if /usr/bin/pgrep -x "$LOADER" >/dev/null 2>&1; then
+    if has_user_process "$LOADER"; then
         log "Stopping $LOADER before upgrading prefPane..."
-        /usr/bin/pkill -TERM -x "$LOADER" >/dev/null 2>&1 || true
+        signal_user_process "-TERM" "$LOADER"
         /bin/sleep 0.15
-        /usr/bin/pkill -KILL -x "$LOADER" >/dev/null 2>&1 || true
+        signal_user_process "-KILL" "$LOADER"
     fi
 done
 
-# 3. Clean any duplicate user-scoped prefPane copy so `/Library/PreferencePanes/RecognizeMe.prefPane` is canonical.
-if [ -n "$CONSOLE_HOME" ]; then
+# 3. Clean any duplicate user-scoped prefPane copy as `$CONSOLE_USER` (never traverse `$HOME` as `root`).
+if [ -n "$CONSOLE_USER" ] && [ -n "$CONSOLE_HOME" ] && [ "$CONSOLE_HOME" != "/" ]; then
     USER_PREFPANE="$CONSOLE_HOME/Library/PreferencePanes/RecognizeMe.prefPane"
-    if [ -e "$USER_PREFPANE" ]; then
+    if [ -L "$USER_PREFPANE" ]; then
+        log "Removing user-scoped prefPane symlink at $USER_PREFPANE"
+        /usr/bin/sudo -u "$CONSOLE_USER" -- /bin/rm -f "$USER_PREFPANE" >/dev/null 2>&1 || true
+    elif [ -e "$USER_PREFPANE" ]; then
         log "Removing duplicate user-scoped prefPane at $USER_PREFPANE"
-        /bin/rm -rf "$USER_PREFPANE" >/dev/null 2>&1 || true
+        /usr/bin/sudo -u "$CONSOLE_USER" -- /bin/rm -rf "$USER_PREFPANE" >/dev/null 2>&1 || true
     fi
 fi
 

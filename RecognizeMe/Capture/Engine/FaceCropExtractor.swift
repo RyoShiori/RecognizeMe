@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FaceCropExtractor.swift
 //  RecognizeMe
@@ -369,7 +370,9 @@ nonisolated final class FaceCropExtractor {
     /// Fast 16x16 grid Y-plane luminance sampling normalized to full `[0, 255]` range for both
     /// native video-range (`420v`: `[16, 235]`) and full-range (`420f`: `[0, 255]`) biplanar buffers.
     static func sampleLuminance(pixelBuffer: CVPixelBuffer) -> (mean: Double, brightClippedRatio: Double) {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return (128.0, 0.0)
+        }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
@@ -432,7 +435,8 @@ nonisolated final class FaceCropExtractor {
         minFrontalEyeAspectRatio: Double
     ) -> OcclusionEvaluation {
         guard let landmarks = face.landmarks else {
-            return OcclusionEvaluation(isFaceOccluded: false, areEyesClosedOrCovered: false)
+            // Fail closed when Vision landmark extraction is missing so occluded/eyes-closed frames never slip in.
+            return OcclusionEvaluation(isFaceOccluded: true, areEyesClosedOrCovered: true)
         }
 
         // 1. Landmark confidence & core facial feature presence (nose + mouth).
@@ -473,28 +477,44 @@ nonisolated final class FaceCropExtractor {
         imageSize: CGSize
     ) -> Double {
         let points = region.normalizedPoints
-        guard points.count >= 4 else { return 1.0 }
+        guard points.count >= 4 else { return 0.0 }
 
         let scaleX = max(1.0, Double(faceBoundingBox.width * imageSize.width))
         let scaleY = max(1.0, Double(faceBoundingBox.height * imageSize.height))
-
-        var minX = Double.greatestFiniteMagnitude
-        var maxX = -Double.greatestFiniteMagnitude
-        var minY = Double.greatestFiniteMagnitude
-        var maxY = -Double.greatestFiniteMagnitude
-
-        for pt in points {
-            let px = Double(pt.x) * scaleX
-            let py = Double(pt.y) * scaleY
-            if px < minX { minX = px }
-            if px > maxX { maxX = px }
-            if py < minY { minY = py }
-            if py > maxY { maxY = py }
+        let scaled: [(x: Double, y: Double)] = points.map {
+            (Double($0.x) * scaleX, Double($0.y) * scaleY)
         }
 
-        let width = maxX - minX
-        let height = maxY - minY
-        guard width > 1.0 else { return 0.0 }
-        return height / width
+        // Measure eye length along the corner-to-corner major chord and eye opening perpendicular to it,
+        // making EAR invariant to in-plane head roll (`±5°..±45°` tilt cannot inflate closed-eye height).
+        var cornerA = scaled[0]
+        var cornerB = scaled[1]
+        var maxDistSq = -1.0
+        for i in 0..<(scaled.count - 1) {
+            for j in (i + 1)..<scaled.count {
+                let dx = scaled[j].x - scaled[i].x
+                let dy = scaled[j].y - scaled[i].y
+                let dSq = dx * dx + dy * dy
+                if dSq > maxDistSq {
+                    maxDistSq = dSq
+                    cornerA = scaled[i]
+                    cornerB = scaled[j]
+                }
+            }
+        }
+
+        let length = maxDistSq > 0 ? maxDistSq.squareRoot() : 0.0
+        guard length > 1.0 else { return 0.0 }
+        let nx = -(cornerB.y - cornerA.y) / length
+        let ny = (cornerB.x - cornerA.x) / length
+
+        var minProj = Double.greatestFiniteMagnitude
+        var maxProj = -Double.greatestFiniteMagnitude
+        for p in scaled {
+            let proj = (p.x - cornerA.x) * nx + (p.y - cornerA.y) * ny
+            if proj < minProj { minProj = proj }
+            if proj > maxProj { maxProj = proj }
+        }
+        return (maxProj - minProj) / length
     }
 }

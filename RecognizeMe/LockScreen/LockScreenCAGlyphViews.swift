@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenCAGlyphViews.swift
 //  RecognizeMe
@@ -41,6 +42,7 @@ nonisolated enum LockScreenAssetLocator {
     nonisolated(unsafe) static var overrideDirectory: URL? = nil
 
     static func url(forCA name: String) -> URL? {
+        #if DEBUG
         if let overrideDirectory {
             let direct = overrideDirectory.appendingPathComponent("\(name).ca", isDirectory: true)
             if FileManager.default.fileExists(atPath: direct.path) { return direct }
@@ -49,15 +51,18 @@ nonisolated enum LockScreenAssetLocator {
             let envURL = URL(fileURLWithPath: envDir).appendingPathComponent("\(name).ca", isDirectory: true)
             if FileManager.default.fileExists(atPath: envURL.path) { return envURL }
         }
+        #endif
         if let bundleSub = Bundle.main.url(forResource: name, withExtension: "ca", subdirectory: "LockScreenCA") {
             return bundleSub
         }
         if let bundleRoot = Bundle.main.url(forResource: name, withExtension: "ca") {
             return bundleRoot
         }
+        #if DEBUG
         let exeDir = Bundle.main.bundleURL.deletingLastPathComponent()
         let sibling = exeDir.appendingPathComponent("LockScreenCA/\(name).ca", isDirectory: true)
         if FileManager.default.fileExists(atPath: sibling.path) { return sibling }
+        #endif
         return nil
     }
 }
@@ -72,6 +77,7 @@ nonisolated enum BiometricStageMode: Equatable, Sendable {
     case success
     case failure
     case carousel
+    case fingerprintOnly
     case finishing
     case hidden
 }
@@ -87,11 +93,21 @@ struct BiometricGlyphCAStageView: NSViewRepresentable {
     var onShakeApplied: ((BuiltLAUIShakeAnimation) -> Void)? = nil
 
     func makeNSView(context: Context) -> BiometricGlyphStageNSView {
-        let view = BiometricGlyphStageNSView(
+        let isLive = (deterministicTime == nil && deterministicAnimator == nil)
+        let view: BiometricGlyphStageNSView
+        if isLive, let pooled = BiometricGlyphStageNSView.checkoutPrewarmed(
             glyphDiameter: glyphDiameter,
             style: glyphStyle,
             reduceBlurOverride: reduceBlurOverride
-        )
+        ) {
+            view = pooled
+        } else {
+            view = BiometricGlyphStageNSView(
+                glyphDiameter: glyphDiameter,
+                style: glyphStyle,
+                reduceBlurOverride: reduceBlurOverride
+            )
+        }
         view.onShakeApplied = onShakeApplied
         view.apply(
             mode: mode,
@@ -118,11 +134,70 @@ struct BiometricGlyphCAStageView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: BiometricGlyphStageNSView, coordinator: ()) {
-        nsView.teardown()
+        nsView.releaseToPrewarmPoolOrTeardown()
     }
 }
 
 final class BiometricGlyphStageNSView: NSView {
+    /// Single-slot prewarmed stage pool eliminating cold `.ca` CAML disk parse & Metal/CIContext init
+    /// on the first lock-screen glyph mount (Report 67 §12: cold/warm consistency within ±20 ms).
+    @MainActor
+    private static var prewarmedPoolSlot: BiometricGlyphStageNSView?
+
+    @MainActor
+    static func prewarmAssets(
+        glyphDiameter: CGFloat = 19.0,
+        style: LAUIGlyphStyle = .recognizeMeDefault
+    ) {
+        _ = sharedCIContext
+        _ = sharedRGBColorSpace
+        if prewarmedPoolSlot == nil {
+            let stage = BiometricGlyphStageNSView(
+                glyphDiameter: glyphDiameter,
+                style: style,
+                reduceBlurOverride: nil
+            )
+            stage.prepareForPoolReuse()
+            prewarmedPoolSlot = stage
+        }
+    }
+
+    @MainActor
+    static func checkoutPrewarmed(
+        glyphDiameter: CGFloat,
+        style: LAUIGlyphStyle,
+        reduceBlurOverride: Bool?
+    ) -> BiometricGlyphStageNSView? {
+        guard let stage = prewarmedPoolSlot else { return nil }
+        prewarmedPoolSlot = nil
+        stage.reduceBlurOverride = reduceBlurOverride
+        stage.updateDiameter(glyphDiameter)
+        stage.ringAnimator.setStyle(style, animated: false)
+        return stage
+    }
+
+    /// Resets transient playback state while keeping preloaded CAML layers & accessibility observer warm.
+    func prepareForPoolReuse() {
+        stopLiveTimer()
+        if let c = touchController { CAPackageBridge.cancelTimers(on: c) }
+        hideCheckmarkImmediately()
+        clearBlursAndTransforms()
+        layer?.removeAllAnimations()
+        onShakeApplied = nil
+        currentMode = .hidden
+        lastShakeNonce = 0
+        deterministicTime = nil
+        ringAnimator.setPaused(true)
+    }
+
+    func releaseToPrewarmPoolOrTeardown() {
+        if deterministicTime == nil && Self.prewarmedPoolSlot == nil {
+            prepareForPoolReuse()
+            Self.prewarmedPoolSlot = self
+        } else {
+            teardown()
+        }
+    }
     /// Generous transparent padding on each side of `glyphDiameter` when rasterizing blurred
     /// crossfade frames (`3 * 3.0 pt = 9.0 pt` Gaussian tail fits with >2x safety margin -> ZERO square!).
     private static let blurCanvasPadding: CGFloat = 18.0
@@ -187,6 +262,7 @@ final class BiometricGlyphStageNSView: NSView {
     nonisolated(unsafe) private var carouselHoldWakeTimer: Timer?
     private var lastTickMediaTime: CFTimeInterval = 0
     private var carouselElapsedSeconds: TimeInterval = 0
+    private var fingerprintOnlyTransitionElapsed: TimeInterval = BiometricCarouselTiming.faceToFingerprintDuration
     private var lastAppliedCarouselFrame: BiometricCarouselFrame?
     private var cachedFaceSharpCI: CIImage?
     private var cachedTouchSharpCI: CIImage?
@@ -260,6 +336,10 @@ final class BiometricGlyphStageNSView: NSView {
         )
     }
 
+    var debugSlotOpacities: (faceOpacity: Float, touchOpacity: Float) {
+        (faceSlotContainer.opacity, touchSlotContainer.opacity)
+    }
+
     func apply(
         mode: BiometricStageMode,
         shakeNonce: UInt64,
@@ -268,6 +348,7 @@ final class BiometricGlyphStageNSView: NSView {
         deterministicTime: TimeInterval?,
         deterministicAnimator: LAUIDualRingAnimator? = nil
     ) {
+        let previousMode = currentMode
         let modeChanged = (mode != currentMode)
         let detChanged = (deterministicTime != self.deterministicTime) || (deterministicAnimator != nil)
         let shouldShake = (shakeNonce != lastShakeNonce && shakeNonce > 0)
@@ -296,7 +377,7 @@ final class BiometricGlyphStageNSView: NSView {
         }
 
         if modeChanged {
-            enterLiveMode(mode)
+            enterLiveMode(mode, from: previousMode)
         } else if !ringAnimator.isSettled && mode != .hidden {
             startLiveTimer()
         }
@@ -687,7 +768,12 @@ final class BiometricGlyphStageNSView: NSView {
         let d = Double(glyphDiameter)
         let center = CGPoint(x: d * 0.5, y: d * 0.5)
         let baseRingDiam = d * 0.88
-        let ringDiam = baseRingDiam * anim.currentNormalizedRadius
+        // Apple's raw `t0Idle` block radius (`0.5210`) is a tiny resting Pearl dot for 69 pt LAUI sheets;
+        // inside a compact 32 pt notch wing, flooring visual display radius at `t1Scan` (`0.9436`) keeps
+        // the Circular Face at full optical size (~17 pt, matching the padlock & Touch ID fingerprint)
+        // across idle, scanning, failure shake, and carousel, while preserving the subtle success bloom (`1.0082`).
+        let visualNormalizedRadius = max(LAUIFaceIDTargetState.t1Scan.normalizedRadius, anim.currentNormalizedRadius)
+        let ringDiam = baseRingDiam * visualNormalizedRadius
         let perspDist = d * 2.6
         let strokeW = CGFloat(max(1.15, d * 0.072))
 
@@ -742,7 +828,7 @@ final class BiometricGlyphStageNSView: NSView {
             anim.viewState == .scanning ||
             anim.viewState == .failed
         )
-        let featureScale = CGFloat(max(0.50, min(1.05, anim.currentNormalizedRadius / LAUIFaceIDTargetState.t1Scan.normalizedRadius)))
+        let featureScale = CGFloat(max(0.95, min(1.05, visualNormalizedRadius / LAUIFaceIDTargetState.t1Scan.normalizedRadius)))
         faceFeaturesContainer.opacity = featuresVisible ? 1.0 : 0.0
         faceFeaturesContainer.transform = CATransform3DMakeScale(featureScale, featureScale, 1.0)
         for featureLayer in [faceLeftEyeLayer, faceRightEyeLayer, faceNoseLayer, faceMouthLayer] {
@@ -750,7 +836,7 @@ final class BiometricGlyphStageNSView: NSView {
         }
         checkmarkLayer.strokeColor = r1Color
 
-        if currentMode == .carousel {
+        if currentMode == .carousel || currentMode == .fingerprintOnly {
             applyTouchColor(r1Color)
         }
 
@@ -759,7 +845,7 @@ final class BiometricGlyphStageNSView: NSView {
 
     // MARK: - Live State Transitions
 
-    private func enterLiveMode(_ mode: BiometricStageMode) {
+    private func enterLiveMode(_ mode: BiometricStageMode, from previousMode: BiometricStageMode) {
         switch mode {
         case .hidden:
             stopLiveTimer()
@@ -841,6 +927,54 @@ final class BiometricGlyphStageNSView: NSView {
             renderCurrentRingFrame(showFeatures: true)
             applyCarouselFrame(BiometricCarouselTiming.evaluate(elapsedSeconds: 0), allowCachedSnapshots: false)
             startLiveTimer()
+
+        case .fingerprintOnly:
+            // Terminal Touch ID fingerprint only (after max face failures, idle timeout, or unavailable Face ID).
+            let crossfadeDur = BiometricCarouselTiming.faceToFingerprintDuration
+            if previousMode == .hidden || faceSlotContainer.opacity <= 0.01 {
+                fingerprintOnlyTransitionElapsed = crossfadeDur
+            } else if previousMode == .carousel, let lastFrame = lastAppliedCarouselFrame {
+                switch lastFrame.phase {
+                case .fingerprintHold:
+                    fingerprintOnlyTransitionElapsed = crossfadeDur
+                case .faceToFingerprint:
+                    fingerprintOnlyTransitionElapsed = max(0.0, min(crossfadeDur, lastFrame.cycleTime - BiometricCarouselTiming.faceHoldDuration))
+                case .fingerprintToFace:
+                    let t3 = BiometricCarouselTiming.faceHoldDuration
+                        + BiometricCarouselTiming.faceToFingerprintDuration
+                        + BiometricCarouselTiming.fingerprintHoldDuration
+                    let u = max(0.0, min(1.0, (lastFrame.cycleTime - t3) / BiometricCarouselTiming.fingerprintToFaceDuration))
+                    fingerprintOnlyTransitionElapsed = (1.0 - u) * crossfadeDur
+                case .faceHold:
+                    fingerprintOnlyTransitionElapsed = 0.0
+                }
+            } else {
+                fingerprintOnlyTransitionElapsed = 0.0
+            }
+
+            ringAnimator.setPaused(false)
+            lastAppliedCarouselFrame = nil
+            hideCheckmarkImmediately()
+            ringAnimator.setState(.idle, animated: true)
+            renderCurrentRingFrame(showFeatures: true)
+            applyTouchColor(ringAnimator.ring1.displayCGColor)
+
+            if fingerprintOnlyTransitionElapsed >= crossfadeDur {
+                clearBlursAndTransforms()
+                setSlotVisibility(face: 0.0, touch: 1.0, animated: false)
+                if ringAnimator.isSettled {
+                    stopLiveTimer()
+                } else {
+                    startLiveTimer()
+                }
+            } else {
+                invalidateBlurSnapshotCaches()
+                let frame = BiometricCarouselTiming.evaluate(
+                    elapsedSeconds: BiometricCarouselTiming.faceHoldDuration + fingerprintOnlyTransitionElapsed
+                )
+                applyCarouselFrame(frame, allowCachedSnapshots: false)
+                startLiveTimer()
+            }
 
         case .finishing:
             // View state 6 (`t=5`, `_finishedColor`): preserves checkmark if arriving from `.success`,
@@ -1005,6 +1139,26 @@ final class BiometricGlyphStageNSView: NSView {
                 }
             }
 
+        case .fingerprintOnly:
+            let crossfadeDur = BiometricCarouselTiming.faceToFingerprintDuration
+            fingerprintOnlyTransitionElapsed = min(crossfadeDur, fingerprintOnlyTransitionElapsed + dt)
+            if !wasSettled {
+                renderCurrentRingFrame(showFeatures: true)
+                invalidateBlurSnapshotCaches()
+            }
+            if fingerprintOnlyTransitionElapsed < crossfadeDur {
+                let frame = BiometricCarouselTiming.evaluate(
+                    elapsedSeconds: BiometricCarouselTiming.faceHoldDuration + fingerprintOnlyTransitionElapsed
+                )
+                applyCarouselFrame(frame, allowCachedSnapshots: ringAnimator.isSettled)
+            } else {
+                clearBlursAndTransforms()
+                setSlotVisibility(face: 0.0, touch: 1.0, animated: false)
+                if ringAnimator.isSettled {
+                    stopLiveTimer()
+                }
+            }
+
         case .hidden:
             stopLiveTimer()
         }
@@ -1016,9 +1170,14 @@ final class BiometricGlyphStageNSView: NSView {
         }
     }
 
+    private var cachedFaceBlurredCG: [Int: CGImage] = [:]
+    private var cachedTouchBlurredCG: [Int: CGImage] = [:]
+
     private func invalidateBlurSnapshotCaches() {
         cachedFaceSharpCI = nil
         cachedTouchSharpCI = nil
+        cachedFaceBlurredCG.removeAll(keepingCapacity: true)
+        cachedTouchBlurredCG.removeAll(keepingCapacity: true)
         cachedBlurPixelSize = .zero
     }
 
@@ -1107,7 +1266,15 @@ final class BiometricGlyphStageNSView: NSView {
         if cachedBlurPixelSize != pixelSize {
             cachedFaceSharpCI = nil
             cachedTouchSharpCI = nil
+            cachedFaceBlurredCG.removeAll(keepingCapacity: true)
+            cachedTouchBlurredCG.removeAll(keepingCapacity: true)
             cachedBlurPixelSize = pixelSize
+        }
+
+        let radiusBucket = max(1, Int((blurRadiusPoints * 8.0).rounded()))
+        if allowCachedSnapshot,
+           let cachedCG = (isFaceSlot ? cachedFaceBlurredCG[radiusBucket] : cachedTouchBlurredCG[radiusBucket]) {
+            return cachedCG
         }
 
         // Reuse the rasterized sharp CIImage across all 45 frames of the 0.75 s crossfade instead of
@@ -1153,7 +1320,15 @@ final class BiometricGlyphStageNSView: NSView {
         guard let blurredCI = blurFilter.outputImage else { return nil }
 
         let cropRect = CGRect(x: 0, y: 0, width: pixelW, height: pixelH)
-        return Self.sharedCIContext.createCGImage(blurredCI, from: cropRect)
+        let rendered = Self.sharedCIContext.createCGImage(blurredCI, from: cropRect)
+        if allowCachedSnapshot, let rendered {
+            if isFaceSlot {
+                if cachedFaceBlurredCG.count < 48 { cachedFaceBlurredCG[radiusBucket] = rendered }
+            } else {
+                if cachedTouchBlurredCG.count < 48 { cachedTouchBlurredCG[radiusBucket] = rendered }
+            }
+        }
+        return rendered
     }
 
     // MARK: - Deterministic Frame Evaluation (Offscreen 60 fps Verification)
@@ -1266,6 +1441,17 @@ final class BiometricGlyphStageNSView: NSView {
             applyTouchColor(detAnim.ring1.displayCGColor)
             let frame = BiometricCarouselTiming.evaluate(elapsedSeconds: tClamped)
             applyCarouselFrame(frame, allowCachedSnapshots: false)
+
+        case .fingerprintOnly:
+            clearBlursAndTransforms()
+            hideCheckmarkImmediately()
+            if !hasExternal {
+                detAnim.setState(.idle, animated: false)
+            }
+            renderCurrentRingFrame(overrideAnimator: detAnim, showFeatures: true)
+            applyTouchColor(detAnim.ring1.displayCGColor)
+            faceSlotContainer.opacity = 0.0
+            touchSlotContainer.opacity = 1.0
 
         case .finishing:
             clearBlursAndTransforms()

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  generate_installer_backgrounds.swift
 //  RecognizeMe Packaging

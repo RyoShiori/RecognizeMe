@@ -48,24 +48,26 @@
 </style>
 </head>
 <body>
-  <h1>GNU 通用公共许可证第 3 版（GPL-3.0）</h1>
+  <h1>分组件许可条款与非商业发行声明</h1>
 
-  <p><strong>RecognizeMe</strong>（包含桌面应用程序、系统设置面板、随附本地模型资源及构建脚本，版权所有 &copy; Ryo）是自由开源软件，依据 <strong>GNU General Public License v3.0（GPL-3.0）</strong> 发布。</p>
+  <p><strong>RecognizeMe</strong> 采用分组件聚合（Aggregate）方式发布。因本安装包内包含两份仅限<strong>非商业学术研究</strong>使用的模型权重及保留的第三方界面/音效参考资产，<strong>含模型权重与参考资产的整体发行包严格限于个人学习与非商业研究使用（整体不可商用）</strong>。</p>
 
   <div class="summary">
-    <h2>要点说明与源代码获取</h2>
+    <h2>各组件许可边界与源代码获取</h2>
     <ul>
-      <li>你可以依据 GNU GPL-3.0 条款自由使用、研究、修改和重新分发本软件。</li>
-      <li>如果你重新分发本软件或其修改版本，必须同样遵循 GPL-3.0 协议，保留版权与许可声明，并依据 GPL-3.0 提供对应源代码。</li>
-      <li><strong>对应源代码仓库：</strong><code>https://github.com/RyouDYFZ/RecognizeMe</code></li>
-      <li><strong>无担保声明：</strong>本软件按“现状”分发，不附带任何明示或默示担保（包括但不限于适销性或特定用途适用性担保）。</li>
-      <li>以下中文说明仅供参考，具有法律效力的完整条款以正文附带的英文原版 GNU GPL v3.0 为准。</li>
+      <li><strong>应用程序、系统设置面板及脚本源代码（<code>GPL-3.0-only</code>）：</strong>Ryo（<code>RyouDYFZ</code>）自有 Swift、Python 与 Shell 源代码（版权所有 &copy; 2026 Ryo）依据 GNU GPL-3.0 发布，对应源码仓库为 <code>https://github.com/RyouDYFZ/RecognizeMe</code>。</li>
+      <li><strong>活体防伪模型权重 <code>AntiSpoofLiveness</code>（自定义非商业研究许可，非 GPL-3.0）：</strong>基于 <code>timm</code> <code>tf_efficientnetv2_b0.in1k</code>（<code>Apache-2.0</code> 结构代码，Ross Wightman / Google LLC；ImageNet-1K 非商业预训练）初始化并在 <strong>CelebA-Spoof</strong>（<code>ZhangYuanhan-AI/CelebA-Spoof</code>）非商业数据集上微调，严禁任何商业用途。</li>
+      <li><strong>人脸识别模型权重 <code>FacePrintArcFace</code>（MIT 模型代码 + WebFace4M 非商业条款，非 GPL-3.0）：</strong>转换自 <code>minchul/cvlface_adaface_ir50_webface4m</code>（<code>mk-minchul/CVLface</code> MIT 许可，Copyright &copy; 2022 Minchul Kim；权重受 <strong>WebFace4M / WebFace260M</strong> 学术非商业条款约束），严禁任何商业用途。</li>
+      <li><strong>随附交互动画、音效、字形图标与系统对照短语（排除在 GPL-3.0 之外）：</strong>权利归各自权利人所有（Apple Inc. / Alcove），仅随个人非商业研究包原样保留，不适用 GPL-3.0 授权。</li>
+      <li><strong><code>Sparkle</code> 自动更新框架（<code>MIT License</code>）：</strong>随附的 macOS 自动更新框架（<code>https://github.com/sparkle-project/Sparkle</code>），完整许可文本安装于 <code>Sparkle-LICENSE.txt</code>。</li>
+      <li><strong>Fork 与商用替换要求：</strong>任何基于 GPL-3.0 自有代码进行商业用途分发的衍生版本，<strong>必须自行移除并替换</strong>上述两份模型权重及全部非 GPL 参考资产。完整组件许可文本安装于 <code>/Applications/RecognizeMe.app/Contents/Resources/Licenses/</code>。</li>
+      <li><strong>无担保声明：</strong>本软件及随附模型按“现状”提供，不附带任何明示或默示担保。以下中文说明仅供参考，GPL-3.0 完整法律条款以正文附带的英文原版为准。</li>
     </ul>
   </div>
 
   <h2>隐私与安全边界说明</h2>
   <ol>
-    <li><strong>100% 本地离线运行。</strong>本软件不连接任何远程服务器，不执行后台联网自动更新，也不收集或发送崩溃报告与遥测数据。</li>
+    <li><strong>生物识别全本地离线，仅检查签名更新源。</strong>所有人脸检测、识别、活体防伪与密钥操作均 100% 在本机离线完成，不上传日志、崩溃报告或设备画像。唯一的联网行为是通过 Sparkle 检查 GitHub Releases 上的 EdDSA 签名更新源（<code>appcast.xml</code>，已关闭系统信息上报）。</li>
     <li><strong>本地加密存储与钥匙串托管。</strong>人脸模板采用 AES-256-GCM 加密保存在本机磁盘并保留不可变原始基线；加密密钥与托管登录密码仅保存在本机 macOS 钥匙串中，原始人脸图像绝不落盘。</li>
     <li><strong>安全边界。</strong>RecognizeMe 仅为锁屏辅助便利工具，<strong>并非</strong> Apple 官方 Touch ID、Face ID、FileVault 或 macOS 原生密码认证的替代方案，且与 Apple Inc. 无任何隶属或背书关系。</li>
   </ol>

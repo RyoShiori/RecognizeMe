@@ -1,6 +1,14 @@
-[English](README.md) | 简体中文
-
-# RecognizeMe
+<div align="center">
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/app-icon-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="docs/app-icon-light.png">
+      <img src="docs/app-icon-light.png" alt="RecognizeMe 应用图标" width="144" height="144">
+    </picture>
+  </p>
+  <h1 align="center">RecognizeMe</h1>
+  <p><a href="README.md">English</a> | 简体中文</p>
+</div>
 
 RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别应用。
 
@@ -41,7 +49,7 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ### 首次配置
 
-打开配置窗口（或在 **系统设置** > **RecognizeMe** 底部点击 **打开配置…**），依次完成以下几步：
+打开配置窗口（首次安装完成后会自动弹出，也可从菜单栏 RecognizeMe 图标点击 **打开配置…**，或在 **系统设置** > **RecognizeMe** 点击 **添加人脸**），依次完成以下几步：
 
 1. 如希望开机后自动常驻，勾选 **登录时自动打开 RecognizeMe**。
 2. 授予 **摄像头** 与 **无障碍** 权限。
@@ -50,7 +58,9 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ### 锁屏解锁
 
-Mac 锁屏后，RecognizeMe 会检查摄像头与无障碍权限、已录入模板以及钥匙串托管密码是否就绪。全部就绪时，屏幕刘海（无刘海屏幕为顶部边缘）会展开提示条并开启前置摄像头进行识别。
+Mac 锁屏后，RecognizeMe 会检查摄像头与无障碍权限、已录入模板以及钥匙串托管密码是否就绪。全部就绪时，屏幕刘海（无刘海屏幕为顶部边缘）会展开提示条并开启前置摄像头。
+
+默认开启 **锁屏后延迟解锁**：手动锁屏（快捷键、苹果菜单或触发角）时，如果人仍坐在屏幕前，RecognizeMe 不会立刻重新解锁，而是等待以下任一触发后才放行识别解锁：先离开画面（连续无人脸 ≥ 1.5 秒）再返回，或按任意键／点击鼠标主动示意解锁。从睡眠唤醒或退出屏保进入锁屏时会直接识别解锁，无需等待。如果你更习惯每次锁屏后立刻识别，可在 **系统设置** > **RecognizeMe** 中关闭该开关。
 
 识别匹配后，RecognizeMe 会确认当前焦点位于 `loginwindow` 的密码框且输入框为空，再从本机钥匙串读取密码，以逐字符 Unicode 事件输入并按下回车完成解锁。如果检测到不匹配的人脸，提示条会静默水平抖动，并在解锁、熄屏或触发连续失败上限之前继续扫描；画面中无人脸时不会计入失败次数，超时后会自动关闭摄像头。
 
@@ -61,9 +71,11 @@ Mac 锁屏后，RecognizeMe 会检查摄像头与无障碍权限、已录入模�
 | 设置项 | 说明 |
 |---|---|
 | **使用 RecognizeMe 解锁 Mac** | 锁屏识别代理总开关 |
+| **锁屏后延迟解锁** | 默认开启。手动锁屏后需先离开（连续无人脸 ≥ 1.5 秒）再返回，或按任意键／点击鼠标才会解锁，避免锁屏后立刻解锁；睡眠唤醒仍直接解锁 |
 | **主要人脸 / 替用人脸** | 点击可重新录入，悬停点击 `×` 可移除；移除主要人脸时，已录入的替用人脸会自动保留为主要人脸 |
 | **密码** | 更改或移除保存在本机钥匙串中的登录密码 |
 | **连续识别失败上限** | 连续不匹配次数达到上限（`1`–`10` 次，默认 `5` 次）后进入保护锁定，交还密码输入 |
+| **触控ID或密码重新认证超时** | 可选定期重新认证窗口（`关闭`、`15` / `30` / `45` 分钟、`1` 小时或 `4` 小时，默认 `关闭`）。开启后，从上次手动通过触控ID或密码解锁（含开机/重新登录）起超过设定时长，将暂停面容解锁（面容解锁不会重置计时），锁屏刘海仅显示指纹图标且不启动摄像头，直至再次用触控ID或密码验证 |
 | **锁屏无人脸安全超时** | 锁屏保持常亮且无人脸时自动关闭摄像头的时长（`1`、`2` 或 `5` 分钟，默认 `2` 分钟） |
 | **模板渐进更新** | 可选在验证解锁后的短时间窗口内异步微调独立的进化模板，以适应外貌或环境光的缓慢变化 |
 
@@ -71,9 +83,9 @@ Mac 锁屏后，RecognizeMe 会检查摄像头与无障碍权限、已录入模�
 
 ### 安全说明
 
-RecognizeMe 的全部识别与存储都在本机离线完成，不连接任何远程服务器，也不会上传日志、崩溃报告或使用统计。录入时的原始人脸裁图仅存在于内存中，不会写入磁盘；落盘的只有经 AES-256-GCM 加密的模板文件。
+RecognizeMe 的全部人脸识别、活体防伪、模板加密与钥匙串托管都在本机离线完成，不会上传生物特征、日志、崩溃报告或使用统计。唯一的联网请求是通过 Sparkle 2 检查 GitHub Releases 上的 EdDSA 签名更新源（`appcast.xml`，启动时及每 24 小时后台检查，或点击 **系统设置** > **RecognizeMe** 底部的 **检查更新…** 手动触发；已关闭系统画像上报）。录入时的原始人脸裁图仅存在于内存中，不会写入磁盘；落盘的只有经 AES-256-GCM 加密的模板文件。
 
-解锁机制依赖从本机 macOS 钥匙串（`ThisDeviceOnly`，不同步 iCloud）读取你托管的登录密码并输入到锁屏密码框。它只是锁屏便利工具，不是 Touch ID、FileVault 或系统密码的替代品，也与 Apple 无任何关联。
+锁屏识别仅允许使用 Mac 或 Apple 显示器内置物理摄像头（拒绝虚拟摄像头扩展），并结合内置 CoreML 神经网络活体防伪模型（`AntiSpoofLiveness`）、多帧一致性与静态帧冻结检测；但由于普通 2D RGB 摄像头不含红外结构光深度传感器，无边框高清屏幕重放或高仿真 3D 面具仍可能带来物理仿冒风险。在携带描述文件签名时，密钥与托管登录密码保存在受安全隔区保护的 Data Protection 钥匙串（`ThisDeviceOnly`，不同步 iCloud），无描述文件的本地构建则回退至按应用签名隔离的本机登录钥匙串。它只是锁屏便利工具，不是 Touch ID、FileVault 或系统密码的替代品，也与 Apple 无任何关联。
 
 ## 常见问题
 
@@ -83,7 +95,7 @@ macOS 在首次输入密码进入桌面之前不会启动用户级后台代理�
 
 ### 已经在密码框里打字时不会自动输入
 
-为了避免覆盖手动输入或误输入到其他窗口，只要检测到密码框中已有字符或焦点不在 `loginwindow` 密码框，RecognizeMe 就会直接放弃注入。手动清空密码框或继续输完密码即可。
+为了避免覆盖手动输入或误输入到其他窗口，只要检测到用户正在手动输入密码或焦点不在 `loginwindow` 密码框，RecognizeMe 就会直接放弃注入（开启 **锁屏后延迟解锁** 时，单次用于触发解锁的按键会被自动清理，继续键入密码仍会立即避让）。手动清空密码框或继续输完密码即可。
 
 ### 故障排查
 
@@ -91,7 +103,7 @@ macOS 在首次输入密码进入桌面之前不会启动用户级后台代理�
 
 1. 先锁屏再手动解锁一次，或注销重新登录。
 2. 打开 **系统设置** > **RecognizeMe**，查看摄像头、无障碍、密码或保护锁定状态是否有异常提示。
-3. 若因连续失败过多或疑似非活体攻击触发了 **保护锁定**，点击 **还原** 或手动输密码解锁一次即可解除。
+3. 若因连续失败过多或活体防伪/静态重复帧检测触发了 **保护锁定**，点击 **还原** 或手动输密码解锁一次即可解除。
 
 #### 重置 macOS 摄像头与无障碍权限
 
@@ -114,12 +126,14 @@ tccutil reset Camera ryo.RecognizeMe
 /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --status
 ```
 
-运行事件与模板进化记录以 JSONL 格式保存在 `~/Library/Application Support/RecognizeMe/`：
+运行事件、活体防伪、模板进化与自动更新审计记录以 JSONL 格式保存在 `~/Library/Application Support/RecognizeMe/`：
 
 - `agent-events.jsonl`
+- `anti-spoof-audit.jsonl`
 - `template-evolution-audit.jsonl`
+- `update-audit.jsonl`
 
-这两个文件均不记录密码、图像、人脸特征向量或匹配分值。
+这些文件均不记录密码、图像、人脸特征向量或原始匹配分值。
 
 ## 配置与数据存储位置
 
@@ -129,7 +143,7 @@ tccutil reset Camera ryo.RecognizeMe
 - `agent-status.json` – 后台代理上报的非敏感运行状态
 - `Vault/` – 经 AES-256-GCM 加密的原始与进化人脸模板（`template_<UUID>_original.enc`、`template_<UUID>_evolved.enc`）
 
-模板加密密钥、锁定状态和托管登录密码保存在本机 macOS 钥匙串的 `ryo.RecognizeMe.adjudicator.*` 命名空间下（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`、`kSecAttrSynchronizable = false`）。
+模板加密密钥、锁定状态和托管登录密码保存在本机 macOS 钥匙串的 `ryo.RecognizeMe.adjudicator.*` 命名空间下（`kSecAttrSynchronizable = false`；携带描述文件签名时启用 Data Protection 钥匙串 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，无描述文件本地构建自动回退至本机登录钥匙串）。
 
 ## 卸载
 
@@ -155,12 +169,13 @@ python3 Tools/verify_localization.py
 
 ### 从源码构建（开发者）
 
-项目没有第三方 Swift Package 依赖，但随附的 CoreML 模型权重（`Resources/Models/FacePrintArcFace.mlmodelc/weights/weight.bin`）通过 Git LFS 管理：
+项目通过 Swift Package Manager 引入 [Sparkle 2](https://github.com/sparkle-project/Sparkle)（`Package.resolved` 已锁定 `2.10.1`）；随附的人脸识别模型权重（`Resources/Models/FacePrintArcFace.mlmodelc/weights/weight.bin`）与 `Models/AntiSpoofLiveness` 活体模型子模块通过 Git LFS 管理：
 
 ```bash
-git clone https://github.com/RyouDYFZ/RecognizeMe.git
+git clone --recurse-submodules https://github.com/RyouDYFZ/RecognizeMe.git
 cd RecognizeMe
 git lfs pull
+git submodule update --init --recursive
 ```
 
 `RecognizeMe.xcodeproj/project.xcproj` 使用 Xcode 27 JSON 工程格式和 macOS 26/27 SDK API，本地编译需要 Xcode 27 及以上版本：
@@ -178,6 +193,16 @@ bash Packaging/build_pkg.sh
 
 `build_pkg.sh` 默认使用本地 Apple Development 证书签名（也可导出 `DEVELOPER_ID_APP` / `DEVELOPER_ID_INSTALLER` / `NOTARY_PROFILE` 用于正式签名与公证）。本地没有签名证书时可附加 `--no-xcode-signing --allow-adhoc`；需要注意的是，ad-hoc 重签每次都会改变代码签名标识，会导致 macOS 要求重新授予摄像头/无障碍权限并重新授权钥匙串访问。
 
-## 开源协议
+## 许可说明
 
-RecognizeMe 基于 [GNU General Public License v3.0](LICENSE) 发布。
+RecognizeMe 采用**分组件许可方案**（逐路径明细见 [LICENSES.md](LICENSES.md)）：
+
+| 组件 | 许可协议 | 说明 |
+|---|---|---|
+| **RecognizeMe 应用、设置面板与脚本源码**（`RecognizeMe/`、`RecognizeMeSettings/`、`RecognizeMeShared/`、`Packaging/`、`Tools/`、`Models/AntiSpoofLiveness/scripts/`） | [`GPL-3.0-only`](LICENSE) | Ryo（`RyouDYFZ`）自有源代码（版权所有 © 2026 Ryo） |
+| **活体防伪模型权重 `AntiSpoofLiveness`**（`Models/AntiSpoofLiveness/*.mlpackage`） | [自定义非商业研究许可](Models/AntiSpoofLiveness/LICENSE) ＋ `Apache-2.0` 结构声明 | **非 GPL-3.0。** 基于 `timm` `tf_efficientnetv2_b0.in1k`（ImageNet-1K 预训练）在 **CelebA-Spoof** 非商业数据集上微调 |
+| **人脸识别模型权重 `FacePrintArcFace`**（`Resources/Models/FacePrintArcFace.mlmodelc`） | [MIT 模型代码 ＋ WebFace4M 学术/非商业条款](Resources/Models/LICENSE.md) | **非 GPL-3.0。** 转换自 [`minchul/cvlface_adaface_ir50_webface4m`](https://huggingface.co/minchul/cvlface_adaface_ir50_webface4m)（`mk-minchul/CVLface`，Copyright © 2022 Minchul Kim） |
+| **内置交互动画、音效、字形图标与系统对照文案** | 权利归上游权利人所有（排除在 GPL-3.0 之外） | 权利归 Apple Inc. / Alcove 所有，仅作个人非商业研究与学习保留 |
+| **`Sparkle` 自动更新框架**（SPM：`sparkle-project/Sparkle`） | [MIT ＋ 第三方宽松许可声明](Resources/Licenses/Sparkle-LICENSE.txt) | 内嵌 macOS 自动更新框架（兼容 GPL-3.0） |
+
+**整体发行版非商用声明**：因随附上述两份非商业研究权重及非 GPL 参考资产，**含权重与参考资产的整体发行版不可商用**；仅自有源代码本身适用 `GPL-3.0-only`，他人 fork 用于商业用途**必须自行替换两份模型权重及全部非 GPL 参考资产**。

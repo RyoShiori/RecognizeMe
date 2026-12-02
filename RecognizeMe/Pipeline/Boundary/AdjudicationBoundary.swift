@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  AdjudicationBoundary.swift
 //  RecognizeMe
@@ -183,9 +184,49 @@ nonisolated struct AdjudicatorCounters: Codable, Equatable, Sendable {
     var lockoutConsecutiveFailures: UInt64 = 0
     var lockoutSpoofSuspected: UInt64 = 0
     var lockoutSystem: UInt64 = 0
+    var lockoutReauthTimeout: UInt64 = 0
     var totalUnlocked: UInt64 = 0
     var totalNoMatch: UInt64 = 0
     var totalVerdictDisagreements: UInt64 = 0
+
+    init(
+        lockoutConsecutiveFailures: UInt64 = 0,
+        lockoutSpoofSuspected: UInt64 = 0,
+        lockoutSystem: UInt64 = 0,
+        lockoutReauthTimeout: UInt64 = 0,
+        totalUnlocked: UInt64 = 0,
+        totalNoMatch: UInt64 = 0,
+        totalVerdictDisagreements: UInt64 = 0
+    ) {
+        self.lockoutConsecutiveFailures = lockoutConsecutiveFailures
+        self.lockoutSpoofSuspected = lockoutSpoofSuspected
+        self.lockoutSystem = lockoutSystem
+        self.lockoutReauthTimeout = lockoutReauthTimeout
+        self.totalUnlocked = totalUnlocked
+        self.totalNoMatch = totalNoMatch
+        self.totalVerdictDisagreements = totalVerdictDisagreements
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lockoutConsecutiveFailures
+        case lockoutSpoofSuspected
+        case lockoutSystem
+        case lockoutReauthTimeout
+        case totalUnlocked
+        case totalNoMatch
+        case totalVerdictDisagreements
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lockoutConsecutiveFailures = try c.decodeIfPresent(UInt64.self, forKey: .lockoutConsecutiveFailures) ?? 0
+        lockoutSpoofSuspected = try c.decodeIfPresent(UInt64.self, forKey: .lockoutSpoofSuspected) ?? 0
+        lockoutSystem = try c.decodeIfPresent(UInt64.self, forKey: .lockoutSystem) ?? 0
+        lockoutReauthTimeout = try c.decodeIfPresent(UInt64.self, forKey: .lockoutReauthTimeout) ?? 0
+        totalUnlocked = try c.decodeIfPresent(UInt64.self, forKey: .totalUnlocked) ?? 0
+        totalNoMatch = try c.decodeIfPresent(UInt64.self, forKey: .totalNoMatch) ?? 0
+        totalVerdictDisagreements = try c.decodeIfPresent(UInt64.self, forKey: .totalVerdictDisagreements) ?? 0
+    }
 }
 
 // MARK: - Template Continuous Evolution Contract

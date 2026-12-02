@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CircularFaceIconRenderer.swift
 //  RecognizeMeShared
@@ -82,7 +83,7 @@ nonisolated enum CircularFaceIconRenderer {
 }
 
 /// Reusable SwiftUI circular-face monochrome vector glyph (ring + eyes + nose + smile).
-/// Shared between `CircularFaceBadgeView` and `RecognizeMePrefPaneView`.
+/// Pure vector SwiftUI view rendering the circular face glyph used in `RecognizeMePrefPaneView`.
 struct CircularFaceVectorView: View {
     var size: CGFloat
     var tint: Color = .white
@@ -117,41 +118,6 @@ struct CircularFaceVectorView: View {
             context.fill(FaceGlyphGeometry.rightEyePath(faceCenter: center, scale: s), with: .color(tint))
             context.fill(FaceGlyphGeometry.nosePath(faceCenter: center, scale: s), with: .color(tint))
             context.fill(FaceGlyphGeometry.mouthPath(faceCenter: center, scale: s), with: .color(tint))
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Reusable SwiftUI circular-face badge matching AppIcon & `RecognizeMePrefPane.icns`.
-struct CircularFaceBadgeView: View {
-    var size: CGFloat = 44
-    var accentColors: [Color] = [
-        Color(red: 0.16, green: 0.64, blue: 1.00),
-        Color(red: 0.03, green: 0.42, blue: 0.95),
-    ]
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: accentColors,
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: max(0.75, size * 0.014))
-                )
-                .shadow(color: accentColors.last?.opacity(0.24) ?? .clear, radius: size * 0.12, y: size * 0.04)
-
-            CircularFaceVectorView(
-                size: size * 0.64,
-                tint: .white,
-                strokeWeightScale: 1.08
-            )
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)

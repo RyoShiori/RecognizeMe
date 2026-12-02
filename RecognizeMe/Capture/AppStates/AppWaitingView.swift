@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  AppWaitingView.swift
 //  RecognizeMe
@@ -12,7 +13,7 @@
 import SwiftUI
 
 struct AppWaitingView: View {
-    var language: TutorialStrings.Language? = nil
+    var language: AppLocaleOverride? = nil
 
     var body: some View {
         VStack(spacing: 0) {

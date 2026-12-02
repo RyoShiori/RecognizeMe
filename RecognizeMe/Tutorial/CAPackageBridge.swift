@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  CAPackageBridge.swift
 //  RecognizeMe
@@ -11,14 +12,14 @@ import ObjectiveC.runtime
 import QuartzCore
 
 /// Result of loading a CAML bundle via `CAPackage`.
-struct LoadedCAPackage {
+nonisolated struct LoadedCAPackage {
     let packageObject: AnyObject
     let rootLayer: CALayer
     let isGeometryFlipped: Bool
 }
 
 /// Thin, typed wrapper around QuartzCore's `CAPackage` + `CAStateController`.
-enum CAPackageBridge {
+nonisolated enum CAPackageBridge {
 
     /// `kCAPackageTypeCAMLBundle` string value.
     static let camlBundleType = "com.apple.coreanimation-bundle"
@@ -31,19 +32,20 @@ enum CAPackageBridge {
         let sel = NSSelectorFromString("packageWithContentsOfURL:type:options:error:")
         guard pkgClass.responds(to: sel) else { return nil }
 
+        // Pass `nil` via `UnsafeRawPointer?` for the ObjC `NSError * __autoreleasing *` out-parameter so
+        // Swift ARC never over-releases an unretained `+0` autoreleased `NSError` on load failure.
         typealias LoadIMP = @convention(c) (
             AnyObject,
             Selector,
             NSURL,
             NSString,
             NSDictionary?,
-            UnsafeMutablePointer<NSError?>?
+            UnsafeRawPointer?
         ) -> AnyObject?
 
         let imp = pkgClass.method(for: sel)
         let loadFn = unsafeBitCast(imp, to: LoadIMP.self)
-        var error: NSError?
-        guard let pkg = loadFn(pkgClass, sel, url as NSURL, camlBundleType as NSString, nil, &error),
+        guard let pkg = loadFn(pkgClass, sel, url as NSURL, camlBundleType as NSString, nil, nil),
               let rootLayer = pkg.value(forKey: "rootLayer") as? CALayer else {
             return nil
         }
@@ -63,6 +65,8 @@ enum CAPackageBridge {
         let allocSel = NSSelectorFromString("alloc")
         let initSel = NSSelectorFromString("initWithLayer:")
         guard let metaClass = object_getClass(ctrlClass),
+              class_respondsToSelector(metaClass, allocSel),
+              class_respondsToSelector(ctrlClass, initSel),
               let allocIMP = class_getMethodImplementation(metaClass, allocSel),
               let initIMP = class_getMethodImplementation(ctrlClass, initSel) else {
             return nil
@@ -103,6 +107,7 @@ enum CAPackageBridge {
     ) {
         let sel = NSSelectorFromString("setState:ofLayer:transitionSpeed:")
         guard let cls = object_getClass(controller),
+              class_respondsToSelector(cls, sel),
               let imp = class_getMethodImplementation(cls, sel) else {
             return
         }
@@ -118,6 +123,7 @@ enum CAPackageBridge {
     ) {
         let sel = NSSelectorFromString("setInitialStatesOfLayer:transitionSpeed:")
         guard let cls = object_getClass(controller),
+              class_respondsToSelector(cls, sel),
               let imp = class_getMethodImplementation(cls, sel) else {
             return
         }

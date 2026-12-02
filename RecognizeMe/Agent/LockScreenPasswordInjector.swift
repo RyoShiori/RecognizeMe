@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenPasswordInjector.swift
 //  RecognizeMe
@@ -28,7 +29,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import QuartzCore
-import Security
+@preconcurrency import Security
 
 // MARK: - Focus Verification & Injection Contracts
 
@@ -117,7 +118,11 @@ nonisolated protocol PasswordFocusChecking: Sendable {
     /// True if a physical hardware `.keyDown` occurred after `referenceMediaTime` (manual typing fallback
     /// for `NSSecureTextField`, which does not expose `kAXNumberOfCharactersAttribute`).
     func hasRecentHardwareKeyDown(since referenceMediaTime: CFTimeInterval) -> Bool
+    /// True if a physical hardware `.keyDown` occurred strictly after `eventMediaTime` beyond `toleranceSeconds`
+    /// (distinguishes a single Trigger-B intent keypress from ongoing manual password typing).
+    func hasHardwareKeyDownAfter(_ eventMediaTime: CFTimeInterval, toleranceSeconds: CFTimeInterval) -> Bool
     func verifyPasswordFieldFocus(requireEmptyField: Bool) -> PasswordFocusCheckResult
+    func verifyPasswordFieldFocus(requireEmptyField: Bool, maxAllowedExistingCharacters: Int) -> PasswordFocusCheckResult
     /// Fast focus-continuity check during character-by-character typing (defaults to full check).
     func verifyFocusContinuity() -> PasswordFocusCheckResult
     /// Reads ONLY the integer character count (`kAXNumberOfCharactersAttribute`) to verify delivery (NEVER value!).
@@ -139,6 +144,14 @@ nonisolated extension PasswordFocusChecking {
 
     func hasRecentHardwareKeyDown(since referenceMediaTime: CFTimeInterval) -> Bool {
         false
+    }
+
+    func hasHardwareKeyDownAfter(_ eventMediaTime: CFTimeInterval, toleranceSeconds: CFTimeInterval) -> Bool {
+        false
+    }
+
+    func verifyPasswordFieldFocus(requireEmptyField: Bool, maxAllowedExistingCharacters: Int) -> PasswordFocusCheckResult {
+        verifyPasswordFieldFocus(requireEmptyField: requireEmptyField)
     }
 
     func verifyFocusContinuity() -> PasswordFocusCheckResult {
@@ -240,7 +253,19 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, @unch
         return sinceKeyDown < (elapsedSinceReference - graceSeconds)
     }
 
+    func hasHardwareKeyDownAfter(_ eventMediaTime: CFTimeInterval, toleranceSeconds: CFTimeInterval) -> Bool {
+        let sinceKeyDown = secondsSinceHardwareKeyDownProvider()
+        let now = CACurrentMediaTime()
+        guard sinceKeyDown.isFinite, sinceKeyDown >= 0 else { return false }
+        let lastKeyDownMediaTime = now - sinceKeyDown
+        return lastKeyDownMediaTime > (eventMediaTime + max(0.0, toleranceSeconds))
+    }
+
     func verifyPasswordFieldFocus(requireEmptyField: Bool) -> PasswordFocusCheckResult {
+        verifyPasswordFieldFocus(requireEmptyField: requireEmptyField, maxAllowedExistingCharacters: 0)
+    }
+
+    func verifyPasswordFieldFocus(requireEmptyField: Bool, maxAllowedExistingCharacters: Int) -> PasswordFocusCheckResult {
         guard isAccessibilityTrusted() else {
             return .notFocused(.accessibilityNotTrusted, detail: "AXIsProcessTrusted=false")
         }
@@ -286,9 +311,10 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, @unch
         // Before starting injection, if the user has already started typing manually into the
         // password box, yield immediately so manual input is never corrupted!
         // NOTE: Only reads the integer count attribute — NEVER reads `kAXValueAttribute`.
+        let allowedChars = max(0, maxAllowedExistingCharacters)
         if requireEmptyField,
            let charCount = Self.copyIntAttribute(kAXNumberOfCharactersAttribute as CFString, from: focusedElement),
-           charCount > 0 {
+           charCount > allowedChars {
             return .notFocused(.userAlreadyTyping, detail: "ownerPID=\(ownerPID) nonEmptyField=true")
         }
 
@@ -331,7 +357,7 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, @unch
         return Self.copyIntAttribute(kAXNumberOfCharactersAttribute as CFString, from: el)
     }
 
-    private static let loginWindowRequirement: SecRequirement? = {
+    nonisolated(unsafe) private static let loginWindowRequirement: SecRequirement? = {
         let expr = #"anchor apple and identifier "com.apple.loginwindow""# as CFString
         var req: SecRequirement?
         guard SecRequirementCreateWithString(expr, [], &req) == errSecSuccess else {
@@ -625,7 +651,10 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
     /// Pre-checks Accessibility permission & password field focus without touching Keychain.
     /// When `allowPendingLockUI` is `true` and an idle ScreenSaver is active (`isLockUIShowing == false`),
     /// confirms AX trust and locked session while deferring focused-element verification until after wake.
-    func preflightFocusCheck(allowPendingLockUI: Bool = false) -> PasswordFocusCheckResult {
+    func preflightFocusCheck(
+        allowPendingLockUI: Bool = false,
+        maxAllowedExistingCharacters: Int = 0
+    ) -> PasswordFocusCheckResult {
         if allowPendingLockUI && !focusChecker.isLockUIShowing() {
             guard focusChecker.isAccessibilityTrusted() else {
                 return .notFocused(.accessibilityNotTrusted, detail: "AXIsProcessTrusted=false")
@@ -635,7 +664,10 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
             }
             return .focusedSecureField(ownerPID: 0)
         }
-        return focusChecker.verifyPasswordFieldFocus(requireEmptyField: true)
+        return focusChecker.verifyPasswordFieldFocus(
+            requireEmptyField: true,
+            maxAllowedExistingCharacters: maxAllowedExistingCharacters
+        )
     }
 
     /// Verifies the single-use `UnlockAuthorizationReceipt` against `adjudicator`, ensures the Lock UI
@@ -644,19 +676,27 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
     /// `EscrowSecretVault`, reveals the hidden password field, injects per-character Unicode CGEvents
     /// + Return, and scrubs all secret bytes before returning.
     ///
+    /// When `intentTriggerKeyDownAt` is non-nil (Trigger B opened the unlock gate via a single `.keyDown`),
+    /// that single keypress is permitted instead of aborting as `.userAlreadyTyping`, any subsequent `.keyDown`
+    /// still aborts immediately, and one extra `kVK_Delete` clears any single character it may have inserted.
+    ///
     /// Runs strictly off `@MainActor` (via `Task.detached`) so Keychain IPC, AX focus checks,
     /// and per-character keystroke pacing never block the lock-screen UI animation thread
     /// under Swift 6.2 `NonisolatedNonsendingByDefault`.
     func redeemAndInject(
         receipt: UnlockAuthorizationReceipt,
         adjudicator: any UnlockAdjudicating,
-        lockUIShownAt: CFTimeInterval? = nil
+        lockUIShownAt: CFTimeInterval? = nil,
+        intentTriggerKeyDownAt: CFTimeInterval? = nil,
+        isWakePassthrough: Bool = false
     ) async -> PasswordInjectionOutcome {
         await Task.detached(priority: .userInitiated) { [self] in
             await self.redeemAndInjectOffMain(
                 receipt: receipt,
                 adjudicator: adjudicator,
-                lockUIShownAt: lockUIShownAt
+                lockUIShownAt: lockUIShownAt,
+                intentTriggerKeyDownAt: intentTriggerKeyDownAt,
+                isWakePassthrough: isWakePassthrough
             )
         }.value
     }
@@ -664,7 +704,9 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
     private func redeemAndInjectOffMain(
         receipt: UnlockAuthorizationReceipt,
         adjudicator: any UnlockAdjudicating,
-        lockUIShownAt: CFTimeInterval?
+        lockUIShownAt: CFTimeInterval?,
+        intentTriggerKeyDownAt: CFTimeInterval?,
+        isWakePassthrough: Bool
     ) async -> PasswordInjectionOutcome {
         // 1. Validate receipt freshness & key tag before any Keychain or UI work.
         let now = Date()
@@ -768,8 +810,12 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
         let lockUIPrepMs = (CACurrentMediaTime() - prepStart) * 1_000.0
 
         // 4c. Confirm Accessibility trust, focused empty password box, and zero manual typing BEFORE touching Keychain!
+        let maxAllowedExistingCharacters = (intentTriggerKeyDownAt != nil || isWakePassthrough) ? 1 : 0
         let verifiedOwnerPID: pid_t
-        switch focusChecker.verifyPasswordFieldFocus(requireEmptyField: true) {
+        switch focusChecker.verifyPasswordFieldFocus(
+            requireEmptyField: true,
+            maxAllowedExistingCharacters: maxAllowedExistingCharacters
+        ) {
         case .focusedSecureField(let pid):
             verifiedOwnerPID = pid
         case .notFocused(.accessibilityNotTrusted, _):
@@ -783,9 +829,31 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
         }
 
         // Fallback manual-typing check because `NSSecureTextField` does not expose `kAXNumberOfCharactersAttribute`.
-        if let shownAt = effectiveLockUIShownAt,
-           focusChecker.hasRecentHardwareKeyDown(since: shownAt) {
-            return .aborted(.userAlreadyTyping)
+        // - Trigger B `.keyDown`: permit that single keypress, abort if any subsequent key was pressed.
+        // - `.wakePassthrough`: permit one isolated display-wake tap (e.g. a second Spacebar tap while the
+        //   backlight turns on within `0.85 s` of `shownAt`, provided no key was pressed in the last `0.15 s`),
+        //   clearing it with a single `kVK_Delete` below while still aborting immediately on active typing.
+        var hadIsolatedWakeKeyTap = false
+        if let triggerKeyAt = intentTriggerKeyDownAt {
+            if focusChecker.hasHardwareKeyDownAfter(
+                triggerKeyAt,
+                toleranceSeconds: LockScreenUnlockGateDefaults.postIntentSecondKeyDownToleranceSeconds
+            ) {
+                return .aborted(.userAlreadyTyping)
+            }
+        } else if let shownAt = effectiveLockUIShownAt,
+                  focusChecker.hasRecentHardwareKeyDown(since: shownAt) {
+            if isWakePassthrough {
+                let checkNow = CACurrentMediaTime()
+                let keyAfterWakeWindow = focusChecker.hasHardwareKeyDownAfter(shownAt, toleranceSeconds: 0.85)
+                let activelyTypingNow = focusChecker.hasHardwareKeyDownAfter(checkNow - 0.15, toleranceSeconds: 0.0)
+                if keyAfterWakeWindow || activelyTypingNow {
+                    return .aborted(.userAlreadyTyping)
+                }
+                hadIsolatedWakeKeyTap = true
+            } else {
+                return .aborted(.userAlreadyTyping)
+            }
         }
 
         // Atomically reserve single-use receipt right before reading the escrowed secret from Keychain.
@@ -867,6 +935,24 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
             }
         }
 
+        // If Trigger B opened the gate via a single `.keyDown` (e.g. Spacebar or a letter key),
+        // `loginwindow` may have inserted 1 character into the focused `NSSecureTextField`.
+        // Clear at most that 1 character with a single `kVK_Delete` (silent no-op if already empty).
+        var clearedIntentCharacter = false
+        if (intentTriggerKeyDownAt != nil || hadIsolatedWakeKeyTap) && (charCountBefore == nil || (charCountBefore ?? 0) > 0) {
+            if let abortReason = checkLiveInjectionSafety() {
+                return .aborted(abortReason)
+            }
+            guard eventPoster.postDeleteKey() else {
+                return .aborted(.eventCreationFailed)
+            }
+            clearedIntentCharacter = true
+
+            if postDeleteSettleNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: postDeleteSettleNanoseconds)
+            }
+        }
+
         // 6. Inject strictly character-by-character, re-verifying focus continuity & clean modifiers before every character!
         for slice in characterSlices {
             if let abortReason = checkLiveInjectionSafety() {
@@ -890,7 +976,13 @@ nonisolated final class LockScreenPasswordInjector: @unchecked Sendable {
         let charCountAfter = focusChecker.focusedFieldCharacterCount()
         let acceptedAny: Bool?
         let matchedDelta: Bool?
-        if let before = charCountBefore, let after = charCountAfter {
+        let effectiveCharCountBefore: Int?
+        if let before = charCountBefore {
+            effectiveCharCountBefore = (clearedIntentCharacter && before > 0) ? (before - 1) : before
+        } else {
+            effectiveCharCountBefore = nil
+        }
+        if let before = effectiveCharCountBefore, let after = charCountAfter {
             acceptedAny = (after > before)
             matchedDelta = (after - before) == expectedSliceCount
         } else {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  TutorialAnimationView.swift
 //  RecognizeMe
@@ -195,10 +196,10 @@ struct TutorialAnimationView: NSViewRepresentable {
         var dwellDuration: Duration
 
         private var loadedPackage: LoadedCAPackage?
-        private var stateController: AnyObject?
+        nonisolated(unsafe) private var stateController: AnyObject?
         private var packageLayer: CALayer?
         private var phase: Phase = .idle
-        private var dwellTask: Task<Void, Never>?
+        nonisolated(unsafe) private var dwellTask: Task<Void, Never>?
 
         init(dwellDuration: Duration) {
             self.dwellDuration = dwellDuration
@@ -208,8 +209,16 @@ struct TutorialAnimationView: NSViewRepresentable {
         deinit {
             dwellTask?.cancel()
             if let controller = stateController {
+                // `CAStateController.delegate` is `assign` (unretained); clear synchronously before `self` frees.
                 CAPackageBridge.clearDelegate(on: controller)
-                CAPackageBridge.cancelTimers(on: controller)
+                if Thread.isMainThread {
+                    CAPackageBridge.cancelTimers(on: controller)
+                } else {
+                    nonisolated(unsafe) let retainedController = controller
+                    DispatchQueue.main.async {
+                        CAPackageBridge.cancelTimers(on: retainedController)
+                    }
+                }
             }
         }
 

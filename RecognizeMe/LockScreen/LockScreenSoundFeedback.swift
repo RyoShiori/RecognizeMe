@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenSoundFeedback.swift
 //  RecognizeMe
@@ -30,9 +31,17 @@ final class LockScreenSoundFeedback {
         if let muted {
             self.isMuted = muted
         } else {
+            #if DEBUG
             self.isMuted = ProcessInfo.processInfo.environment["RECOGNIZEME_MUTE_AUDIO"] == "1"
+            #else
+            self.isMuted = false
+            #endif
         }
+        #if DEBUG
         self.enablesFailureTone1162 = ProcessInfo.processInfo.environment["RECOGNIZEME_ENABLE_FAILURE_1162"] == "1"
+        #else
+        self.enablesFailureTone1162 = false
+        #endif
         self.backend = LockScreenAudioBackend()
         if preloadImmediately && !self.isMuted {
             backend.preload()
@@ -69,11 +78,13 @@ private nonisolated final class LockScreenAudioBackend: @unchecked Sendable {
     static func resolveUnlockSoundURL() -> URL? {
         let fm = FileManager.default
 
-        // 1. Explicit environment override (for test harnesses).
+        #if DEBUG
+        // 1. Explicit environment override (Debug / test harnesses only).
         if let envDir = ProcessInfo.processInfo.environment["RECOGNIZEME_SOUNDS_DIR"], !envDir.isEmpty {
             let candidate = URL(fileURLWithPath: envDir, isDirectory: true).appendingPathComponent("unlock.caf")
             if fm.fileExists(atPath: candidate.path) { return candidate }
         }
+        #endif
 
         // 2. App bundle `Contents/Resources/Sounds/unlock.caf` (Xcode folder reference `Resources/Sounds`).
         if let url = Bundle.main.url(forResource: "unlock", withExtension: "caf", subdirectory: "Sounds") {
@@ -87,12 +98,14 @@ private nonisolated final class LockScreenAudioBackend: @unchecked Sendable {
             if fm.fileExists(atPath: direct.path) { return direct }
         }
 
-        // 3. Development workspace relative fallback (when running an unbundled CLI binary).
+        #if DEBUG
+        // 3. Development workspace relative fallback (Debug / unbundled CLI binary only).
         let devFallback = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             .appendingPathComponent("Resources/Sounds/unlock.caf")
         if fm.fileExists(atPath: devFallback.path) { return devFallback }
+        #endif
 
-        // 4. Last-resort macOS system unlock sound fallback.
+        // 4. Last-resort SIP-protected macOS system unlock sound fallback.
         for path in fallbackSystemUnlockPaths where fm.fileExists(atPath: path) {
             return URL(fileURLWithPath: path)
         }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FaceCaptureTypes.swift
 //  RecognizeMe
@@ -11,22 +12,150 @@
 
 import AVFoundation
 import CoreGraphics
+import CoreMediaIO
 import Foundation
 
 // MARK: - Shared Camera Device Selection
 
-/// Selects the preferred Mac front camera off `@MainActor`, avoiding external/Continuity discovery latency when built-in exists.
+/// Selects physical Apple cameras off `@MainActor` while rejecting virtual CMIO extensions,
+/// Continuity Camera, suspended clamshell cameras, and untrusted external cameras.
 nonisolated enum CameraDeviceSelector {
-    static func selectDefaultCamera() -> AVCaptureDevice? {
-        if let builtIn = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified) {
+    /// CoreAudio `kAudioDeviceTransportTypeVirtual` (`'virt'`).
+    private static let virtualTransportType: Int32 = 0x76697274
+
+    private static let disallowedApplePlugInBundleIDs: Set<String> = [
+        "com.apple.cmio.ContinuityCaptureAgent",
+        "com.apple.cmio.iOSScreenCaptureAssistant",
+    ]
+
+    /// Queries the CoreMediaIO DAL plug-in bundle identifier backing `uniqueID` (e.g.
+    /// `com.apple.cameracaptured` for built-in ISP vs third-party `CMIOExtension` bundle IDs).
+    static func cmioPlugInBundleID(for uniqueID: String) -> String? {
+        var devicesAddr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        var dataSize: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(
+            CMIOObjectID(kCMIOObjectSystemObject),
+            &devicesAddr,
+            0,
+            nil,
+            &dataSize
+        ) == noErr,
+        dataSize >= UInt32(MemoryLayout<CMIOObjectID>.size) else {
+            return nil
+        }
+
+        let count = Int(dataSize) / MemoryLayout<CMIOObjectID>.size
+        var deviceIDs = [CMIOObjectID](repeating: 0, count: count)
+        var dataUsed: UInt32 = 0
+        guard CMIOObjectGetPropertyData(
+            CMIOObjectID(kCMIOObjectSystemObject),
+            &devicesAddr,
+            0,
+            nil,
+            dataSize,
+            &dataUsed,
+            &deviceIDs
+        ) == noErr else {
+            return nil
+        }
+
+        let cfStringSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let objectIDSize = UInt32(MemoryLayout<CMIOObjectID>.size)
+
+        for deviceID in deviceIDs {
+            var uidAddr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceUID),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+            )
+            guard CMIOObjectHasProperty(deviceID, &uidAddr) else { continue }
+            var uidRef: Unmanaged<CFString>?
+            var uidUsed: UInt32 = 0
+            guard CMIOObjectGetPropertyData(deviceID, &uidAddr, 0, nil, cfStringSize, &uidUsed, &uidRef) == noErr,
+                  let uid = uidRef?.takeRetainedValue() as String?,
+                  uid == uniqueID else {
+                continue
+            }
+
+            var plugInAddr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyPlugIn),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+            )
+            guard CMIOObjectHasProperty(deviceID, &plugInAddr) else { return nil }
+            var plugInID: CMIOObjectID = 0
+            var plugInUsed: UInt32 = 0
+            guard CMIOObjectGetPropertyData(deviceID, &plugInAddr, 0, nil, objectIDSize, &plugInUsed, &plugInID) == noErr,
+                  plugInID != 0 else {
+                return nil
+            }
+
+            var bundleAddr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIOPlugInPropertyBundleID),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+            )
+            guard CMIOObjectHasProperty(plugInID, &bundleAddr) else { return nil }
+            var bundleRef: Unmanaged<CFString>?
+            var bundleUsed: UInt32 = 0
+            guard CMIOObjectGetPropertyData(plugInID, &bundleAddr, 0, nil, cfStringSize, &bundleUsed, &bundleRef) == noErr,
+                  let bundleID = bundleRef?.takeRetainedValue() as String? else {
+                return nil
+            }
+            return bundleID
+        }
+        return nil
+    }
+
+    static func isVirtualCamera(_ device: AVCaptureDevice) -> Bool {
+        if device.transportType == virtualTransportType || device.deviceType == .continuityCamera {
+            return true
+        }
+        if let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID) {
+            if !plugInBundleID.hasPrefix("com.apple.") || disallowedApplePlugInBundleIDs.contains(plugInBundleID) {
+                return true
+            }
+        }
+        let model = device.modelID.lowercased()
+        let name = device.localizedName.lowercased()
+        return model.contains("virtual") || name.contains("virtual camera")
+    }
+
+    static func isUsableAppleCamera(_ device: AVCaptureDevice) -> Bool {
+        guard device.isConnected, !device.isSuspended, !isVirtualCamera(device) else {
+            return false
+        }
+        guard let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID),
+              plugInBundleID.hasPrefix("com.apple."),
+              !disallowedApplePlugInBundleIDs.contains(plugInBundleID) else {
+            return false
+        }
+        return device.deviceType == .builtInWideAngleCamera || device.manufacturer == "Apple Inc."
+    }
+
+    /// Lock-screen authentication strictly allows active, non-suspended built-in Mac / Apple display
+    /// hardware cameras backed by an Apple platform CMIO plug-in.
+    static func selectLockScreenCamera() -> AVCaptureDevice? {
+        if let builtIn = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified),
+           isUsableAppleCamera(builtIn) {
             return builtIn
         }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            deviceTypes: [.builtInWideAngleCamera, .external],
             mediaType: .video,
             position: .unspecified
         )
-        return discovery.devices.first ?? AVCaptureDevice.default(for: .video)
+        return discovery.devices.first { isUsableAppleCamera($0) }
+    }
+
+    /// Enrollment uses the exact same trusted Apple camera policy as lock-screen authentication so an
+    /// unsupported external/Continuity camera can never enroll and then silently fail on the lock screen.
+    static func selectDefaultCamera() -> AVCaptureDevice? {
+        selectLockScreenCamera()
     }
 }
 
@@ -224,6 +353,7 @@ nonisolated struct FaceCaptureConfiguration: Sendable {
 
     static var defaultMac: FaceCaptureConfiguration {
         var config = FaceCaptureConfiguration()
+        #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["RECOGNIZEME_TIMEOUT_SECONDS"],
            let parsed = TimeInterval(raw), parsed > 0 {
             config.cardinalTimeoutSeconds = parsed
@@ -239,6 +369,7 @@ nonisolated struct FaceCaptureConfiguration: Sendable {
         if ProcessInfo.processInfo.environment["RECOGNIZEME_DISABLE_ALS"] == "1" {
             config.enablesDirectALS = false
         }
+        #endif
         return config
     }
 }

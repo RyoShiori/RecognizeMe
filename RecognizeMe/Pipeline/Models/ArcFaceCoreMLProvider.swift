@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  ArcFaceCoreMLProvider.swift
 //  RecognizeMe
@@ -158,29 +159,6 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
         )
     }
 
-    private static let uint8ToFloat16Bits: [UInt16] = {
-        var floats = (0..<256).map(Float.init)
-        var halfs = [UInt16](repeating: 0, count: 256)
-        floats.withUnsafeMutableBufferPointer { srcPtr in
-            halfs.withUnsafeMutableBufferPointer { dstPtr in
-                var srcBuf = vImage_Buffer(
-                    data: srcPtr.baseAddress,
-                    height: 1,
-                    width: 256,
-                    rowBytes: 256 * MemoryLayout<Float>.stride
-                )
-                var dstBuf = vImage_Buffer(
-                    data: dstPtr.baseAddress,
-                    height: 1,
-                    width: 256,
-                    rowBytes: 256 * MemoryLayout<UInt16>.stride
-                )
-                _ = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-            }
-        }
-        return halfs
-    }()
-
     private static func fillInputArray(
         _ array: MLMultiArray,
         dataType: MLMultiArrayDataType,
@@ -189,101 +167,17 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
         rowStride: Int,
         colStride: Int
     ) {
-        let isContiguous = (colStride == 1 && rowStride == sideLength)
-        let pixelCount = sideLength * sideLength
-
-        switch dataType {
-        case .float32:
-            let dst = array.dataPointer.assumingMemoryBound(to: Float.self)
-            if isContiguous {
-                pixels.withUnsafeBufferPointer { src in
-                    guard let base = src.baseAddress else { return }
-                    vDSP_vfltu8(base, 1, dst, 1, vDSP_Length(pixelCount))
-                }
-            } else {
-                pixels.withUnsafeBufferPointer { src in
-                    guard let base = src.baseAddress else { return }
-                    for y in 0..<sideLength {
-                        let srcRow = base.advanced(by: y * sideLength)
-                        let dstRow = dst.advanced(by: y * rowStride)
-                        vDSP_vfltu8(srcRow, 1, dstRow, vDSP_Stride(colStride), vDSP_Length(sideLength))
-                    }
-                }
-            }
-        case .float16:
-            let dst = array.dataPointer.assumingMemoryBound(to: UInt16.self)
-            Self.uint8ToFloat16Bits.withUnsafeBufferPointer { lut in
-                guard let lutBase = lut.baseAddress, lut.count == 256 else { return }
-                if isContiguous {
-                    for i in 0..<pixelCount {
-                        dst[i] = lutBase[Int(pixels[i])]
-                    }
-                } else {
-                    for y in 0..<sideLength {
-                        let srcOff = y * sideLength
-                        let dstOff = y * rowStride
-                        for x in 0..<sideLength {
-                            dst[dstOff + x * colStride] = lutBase[Int(pixels[srcOff + x])]
-                        }
-                    }
-                }
-            }
-        case .int32:
-            let dst = array.dataPointer.assumingMemoryBound(to: Int32.self)
-            if isContiguous {
-                for i in 0..<pixelCount {
-                    dst[i] = Int32(pixels[i])
-                }
-            } else {
-                for y in 0..<sideLength {
-                    let srcOff = y * sideLength
-                    let dstOff = y * rowStride
-                    for x in 0..<sideLength {
-                        dst[dstOff + x * colStride] = Int32(pixels[srcOff + x])
-                    }
-                }
-            }
-        default:
-            let dst = array.dataPointer.assumingMemoryBound(to: Float.self)
-            for i in 0..<pixelCount {
-                dst[i] = Float(pixels[i])
-            }
-        }
+        CoreMLMultiArrayBuffer.fillGrayscaleInputArray(
+            array,
+            dataType: dataType,
+            pixels: pixels,
+            sideLength: sideLength,
+            rowStride: rowStride,
+            colStride: colStride
+        )
     }
 
-    private static func readFloatArray(_ array: MLMultiArray) -> [Float] {
-        let count = array.count
-        var result = [Float](repeating: 0, count: count)
-        guard count > 0 else { return result }
-        switch array.dataType {
-        case .float32:
-            let src = array.dataPointer.assumingMemoryBound(to: Float.self)
-            for i in 0..<count { result[i] = src[i] }
-        case .float16:
-            let err: vImage_Error = result.withUnsafeMutableBufferPointer { dst in
-                var srcBuf = vImage_Buffer(
-                    data: array.dataPointer,
-                    height: 1,
-                    width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<UInt16>.stride
-                )
-                var dstBuf = vImage_Buffer(
-                    data: dst.baseAddress,
-                    height: 1,
-                    width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<Float>.stride
-                )
-                return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-            }
-            if err != kvImageNoError {
-                for i in 0..<count { result[i] = array[i].floatValue }
-            }
-        case .double:
-            let src = array.dataPointer.assumingMemoryBound(to: Double.self)
-            for i in 0..<count { result[i] = Float(src[i]) }
-        default:
-            for i in 0..<count { result[i] = array[i].floatValue }
-        }
-        return result
+    static func readFloatArray(_ array: MLMultiArray) -> [Float] {
+        CoreMLMultiArrayBuffer.readFloatArray(array)
     }
 }

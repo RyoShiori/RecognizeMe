@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognizeMeSettingsStore.swift
 //  RecognizeMeShared
@@ -62,6 +63,14 @@ nonisolated enum RecognizeMeSharedPaths {
     static var templateEvolutionAuditLogFileURL: URL {
         applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
     }
+
+    static var antiSpoofAuditLogFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("anti-spoof-audit.jsonl")
+    }
+
+    static var updateAuditLogFileURL: URL {
+        applicationSupportDirectory.appendingPathComponent("update-audit.jsonl")
+    }
 }
 
 // MARK: - Canonical System Settings Deep Links
@@ -86,6 +95,9 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     var schemaVersion: Int = 1
     /// Master enable/disable switch for the lock-screen recognition agent.
     var agentEnabled: Bool = true
+    /// Prevents instant self-unlock after manual lock by requiring either absence->arrival (>= 1.5 s)
+    /// or explicit key/click intent before releasing unlock (default `true`).
+    var delayUnlockAfterLock: Bool = true
     /// Maximum consecutive non-matching attempts before lockout & yield (`1...10`, default `5`).
     var maxFailedAttempts: Int = 5
     /// Enables post-unlock asynchronous template continuous evolution (`updateSessionWindow = 15 s`).
@@ -94,16 +106,72 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     var templateEvolutionDriftFloor: Float = 0.85
     /// Safety idle timeout on unattended awake lock screen in seconds (`30...600`, default `120`).
     var idleTimeoutSeconds: TimeInterval = 120.0
+    /// Optional reauthentication timeout in seconds since the last manual Touch ID / password unlock
+    /// (`0` = disabled by default; presets `900`, `1800`, `2700` [45 min], `3600`, `14400`).
+    /// Face unlocks never reset this timer; once elapsed, Touch ID or login password is required again.
+    var reauthTimeoutSeconds: TimeInterval = 0.0
     /// Last app version string (`MARKETING_VERSION (CFBundleVersion)`) seen at startup for one-shot upgrade finalization.
     var lastSeenAppVersion: String? = nil
     /// ISO-8601 timestamp of last modification.
     var updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
+
+    /// Preset options surfaced in System Settings (`Off`, `15m`, `30m`, `45m`, `1h`, `4h`).
+    static let reauthTimeoutPresetSeconds: [TimeInterval] = [0.0, 900.0, 1800.0, 2700.0, 3600.0, 14400.0]
+
+    init(
+        schemaVersion: Int = 1,
+        agentEnabled: Bool = true,
+        delayUnlockAfterLock: Bool = true,
+        maxFailedAttempts: Int = 5,
+        templateEvolutionEnabled: Bool = true,
+        templateEvolutionDriftFloor: Float = 0.85,
+        idleTimeoutSeconds: TimeInterval = 120.0,
+        reauthTimeoutSeconds: TimeInterval = 0.0,
+        lastSeenAppVersion: String? = nil,
+        updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.agentEnabled = agentEnabled
+        self.delayUnlockAfterLock = delayUnlockAfterLock
+        self.maxFailedAttempts = maxFailedAttempts
+        self.templateEvolutionEnabled = templateEvolutionEnabled
+        self.templateEvolutionDriftFloor = templateEvolutionDriftFloor
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.reauthTimeoutSeconds = reauthTimeoutSeconds
+        self.lastSeenAppVersion = lastSeenAppVersion
+        self.updatedAtISO8601 = updatedAtISO8601
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, agentEnabled, delayUnlockAfterLock, maxFailedAttempts
+        case templateEvolutionEnabled, templateEvolutionDriftFloor, idleTimeoutSeconds
+        case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        agentEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentEnabled) ?? true
+        delayUnlockAfterLock = try c.decodeIfPresent(Bool.self, forKey: .delayUnlockAfterLock) ?? true
+        maxFailedAttempts = try c.decodeIfPresent(Int.self, forKey: .maxFailedAttempts) ?? 5
+        templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
+        templateEvolutionDriftFloor = try c.decodeIfPresent(Float.self, forKey: .templateEvolutionDriftFloor) ?? 0.85
+        idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
+        reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
+        lastSeenAppVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenAppVersion)
+        updatedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? RecognizeMeDateFormatting.iso8601String()
+    }
 
     mutating func sanitize() {
         schemaVersion = 1
         maxFailedAttempts = max(1, min(10, maxFailedAttempts))
         templateEvolutionDriftFloor = max(0.75, min(0.95, templateEvolutionDriftFloor))
         idleTimeoutSeconds = max(30.0, min(600.0, idleTimeoutSeconds))
+        if !reauthTimeoutSeconds.isFinite || reauthTimeoutSeconds <= 0.0 {
+            reauthTimeoutSeconds = 0.0
+        } else {
+            reauthTimeoutSeconds = max(60.0, min(86400.0, reauthTimeoutSeconds))
+        }
     }
 }
 
@@ -319,6 +387,7 @@ nonisolated enum RecognizeMeIPC {
         case resetLockout = "resetLockout"
         case setLoginItem = "setLoginItem"
         case refreshStatus = "refreshStatus"
+        case checkForUpdates = "checkForUpdates"
         case prepareUninstall = "prepareUninstall"
     }
 

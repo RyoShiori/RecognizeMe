@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FaceCaptureEngine.swift
 //  RecognizeMe
@@ -57,11 +58,19 @@ final class FaceCaptureEngine {
     private var isActiveEnrollment = false
     private let generationBox = EngineGenerationCounter()
 
+    private nonisolated static var defaultEmitsFrameTelemetry: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["RECOGNIZEME_LOG_TELEMETRY"] == "1"
+        #else
+        false
+        #endif
+    }
+
     init(
         configuration: FaceCaptureConfiguration = .defaultMac,
         sampleConsumer: (any FaceEnrollmentSampleConsumer)? = nil,
         ambientLightSensor: (any AmbientLightSensorProviding)? = nil,
-        emitsFrameTelemetry: Bool = (ProcessInfo.processInfo.environment["RECOGNIZEME_LOG_TELEMETRY"] == "1")
+        emitsFrameTelemetry: Bool = FaceCaptureEngine.defaultEmitsFrameTelemetry
     ) {
         self.configuration = configuration
         self.sampleConsumer = sampleConsumer
@@ -81,11 +90,11 @@ final class FaceCaptureEngine {
 
         // 1. Camera authorization (strictly on user action, never during Tutorial Page 1).
         let authorized = await ensureCameraAuthorization()
-        guard authorized else {
-            emit(.enrollmentFailed(.cameraPermissionDenied))
+        guard generationBox.current() == startGen, !Task.isCancelled else {
             return
         }
-        guard generationBox.current() == startGen, !Task.isCancelled else {
+        guard authorized else {
+            emit(.enrollmentFailed(.cameraPermissionDenied))
             return
         }
 
@@ -218,6 +227,7 @@ final class FaceCaptureEngine {
         case .failure(let reason):
             newWorker.invalidate()
             if self.worker === newWorker { self.worker = nil }
+            guard generationBox.current() == startGen, !Task.isCancelled else { return }
             emit(.enrollmentFailed(reason))
             return
         }
@@ -751,6 +761,8 @@ private nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVi
                 && !isExtremePose
 
             if passesFramingGates {
+                // Default to fail-closed until Vision landmarks & capture quality complete on this frame.
+                isFaceOccluded = true
                 landmarksRequest.inputFaceObservations = [face]
                 qualityRequest.inputFaceObservations = [face]
                 if (try? handler.perform([landmarksRequest, qualityRequest])) != nil {
@@ -834,7 +846,7 @@ private nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVi
                     yawDegrees: yaw,
                     rollDegrees: rollDeg,
                     detectionConfidence: Double(face.confidence),
-                    captureQuality: captureQuality ?? 1.0,
+                    captureQuality: captureQuality ?? 0.0,
                     normalizedBoundingBox: face.boundingBox,
                     estimatedLux: lighting.estimatedLux,
                     lightingSource: lighting.lightingSource,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognizeMePrefPane.swift
 //  RecognizeMeSettings (RecognizeMe.prefPane)
@@ -7,13 +8,19 @@
 //
 //  Key stability & sizing design:
 //    - Pure Swift/SwiftUI (ZERO `.xib` / `NSMainNibFile`) using macOS's native grouped `Form`
-//      (`.formStyle(.grouped)` + `.scrollDisabled(true)`) so every control, card, divider,
-//      picker, switch, button, and confirmation dialog renders with 100% native macOS styling
-//      while System Settings' outer `ScrollView(.vertical)` owns scrolling.
-//    - Fluid horizontal sizing (`intrinsicContentSize.width == noIntrinsicMetric`, `sizingOptions = []`,
-//      four-edge Auto Layout constraints): automatically adapts to any host width (`460 pt`,
-//      `508 pt`, `668 pt`, or dynamic resize) while reporting exact content height via
-//      `.onScrollGeometryChange` so Auto Layout / `NSStackView` hosts never collapse to zero height.
+//      (`.formStyle(.grouped)`) so every control, card, divider, picker, switch, button, and
+//      confirmation dialog renders with 100% native macOS styling while System Settings' outer
+//      `ScrollView(.vertical)` owns scrolling.
+//    - Exact synchronous initial height measurement in `loadMainView()` via a temporary offscreen
+//      `NSWindow`: macOS System Settings' `PrefPaneViewRepresentable` wraps `NSRemoteView` inside
+//      an `NSStackView` whose `sizeThatFits` reads `mainView.frame` from initial ViewBridge load
+//      and does not re-grow when the service window later calls `window.setContentSize(...)`.
+//      Measuring the true Form document height upfront (and never calling `window.setContentSize`
+//      after load) keeps the ViewBridge service window height locked 1:1 with `NSRemoteView` so
+//      AppKit's bottom-left origin never clips the top of the pane above the titlebar.
+//    - If dynamic content later grows taller than the allocated pane height (e.g. status banner,
+//      lockout row, or added face before pane reload), inner scrolling automatically enables as a
+//      fallback so bottom controls remain reachable while the top stays anchored.
 //    - Never clears `self.mainView` on `didUnselect()` (preventing `NSPrefRemoteViewService`
 //      revisit `NSInternalInconsistencyException` when async `didUnselect` races with
 //      `reloadMainViewWithCompletionBlock:`).
@@ -24,26 +31,37 @@ import PreferencePanes
 import SwiftUI
 
 @objc(RecognizeMePrefPane)
-@MainActor
-final class RecognizeMePrefPane: NSPreferencePane {
-    private let viewModel = PrefPaneViewModel()
-    private var containerView: PrefPaneContainerView?
+nonisolated final class RecognizeMePrefPane: NSPreferencePane, @unchecked Sendable {
+    @MainActor private var viewModel: PrefPaneViewModel?
+    @MainActor private var containerView: PrefPaneContainerView?
     /// Tracks whether this pane is actively selected so a delayed/out-of-order `didUnselect()`
     /// arriving from a previous XPC connection during fast tab switching cannot deactivate a newly
     /// selected session.
-    private var isPaneSelected: Bool = false
+    @MainActor private var isPaneSelected: Bool = false
 
-    override func loadMainView() -> NSView {
-        if let existing = containerView {
-            self.mainView = existing
+    @MainActor
+    private func ensureViewModel() -> PrefPaneViewModel {
+        if let existing = viewModel {
             return existing
         }
+        let created = PrefPaneViewModel()
+        viewModel = created
+        return created
+    }
 
-        let container = PrefPaneContainerView(model: viewModel)
-        self.containerView = container
-        self.mainView = container
-        self.mainViewDidLoad()
-        return container
+    override func loadMainView() -> NSView {
+        MainActor.assumeIsolated {
+            if let existing = containerView {
+                self.mainView = existing
+                return existing
+            }
+
+            let container = PrefPaneContainerView(model: ensureViewModel())
+            self.containerView = container
+            self.mainView = container
+            self.mainViewDidLoad()
+            return container
+        }
     }
 
     override func mainViewDidLoad() {
@@ -52,37 +70,46 @@ final class RecognizeMePrefPane: NSPreferencePane {
 
     override func willSelect() {
         super.willSelect()
-        isPaneSelected = true
-        containerView?.setPaneActive(true)
-        viewModel.activate()
-        containerView?.scheduleHeightSyncIfNeeded()
+        MainActor.assumeIsolated {
+            isPaneSelected = true
+            containerView?.setPaneActive(true)
+            ensureViewModel().activate()
+            containerView?.scheduleScrollModeSyncIfNeeded()
+        }
     }
 
     override func didSelect() {
         super.didSelect()
-        // Always ensure observation & refresh are active after `reloadMainView` completes,
-        // even if a delayed `didUnselect` from the previous XPC connection arrived mid-switch.
-        isPaneSelected = true
-        containerView?.setPaneActive(true)
-        viewModel.activate()
-        viewModel.requestAgentStatusRefresh(skipLocalReload: true)
-        containerView?.scheduleHeightSyncIfNeeded()
+        MainActor.assumeIsolated {
+            // Always ensure observation & refresh are active after `reloadMainView` completes,
+            // even if a delayed `didUnselect` from the previous XPC connection arrived mid-switch.
+            isPaneSelected = true
+            containerView?.setPaneActive(true)
+            let model = ensureViewModel()
+            model.activate()
+            model.requestAgentStatusRefresh(skipLocalReload: true)
+            containerView?.scheduleScrollModeSyncIfNeeded()
+        }
     }
 
     override func willUnselect() {
         super.willUnselect()
-        isPaneSelected = false
-        containerView?.setPaneActive(false)
-        viewModel.deactivate()
+        MainActor.assumeIsolated {
+            isPaneSelected = false
+            containerView?.setPaneActive(false)
+            viewModel?.deactivate()
+        }
     }
 
     override func didUnselect() {
         super.didUnselect()
-        // Only deactivate if we haven't already been re-selected by a newer `willSelect`/`didSelect`
-        // racing ahead of an async `didUnselect` from the previous XPC connection.
-        guard !isPaneSelected else { return }
-        containerView?.setPaneActive(false)
-        viewModel.deactivate()
+        MainActor.assumeIsolated {
+            // Only deactivate if we haven't already been re-selected by a newer `willSelect`/`didSelect`
+            // racing ahead of an async `didUnselect` from the previous XPC connection.
+            guard !isPaneSelected else { return }
+            containerView?.setPaneActive(false)
+            viewModel?.deactivate()
+        }
     }
 }
 
@@ -91,33 +118,38 @@ final class RecognizeMePrefPane: NSPreferencePane {
 @MainActor
 private final class PrefPaneContainerView: NSView {
     private let hostingView: NSHostingView<RecognizeMePrefPaneView>
-    private var measuredContentHeight: CGFloat = 0
-    private var pendingHeightSync: Bool = false
-    private var lastAppliedWidth: CGFloat = 0
+    private let layoutState = PrefPaneLayoutState()
+    private let initialContentHeight: CGFloat
+    private var measuredContentHeight: CGFloat
+    private var pendingScrollModeSync: Bool = false
     private var isPaneActive: Bool = false
 
     /// Default legacy System Settings detail width (`+[NSPrefPaneUtils showAllScrollViewWidth]`).
-    /// Used strictly as an initial measurement seed; the container adapts freely to any host width.
+    /// Used as the initial measurement width so `NSPrefRemoteViewService` hands System Settings
+    /// the exact Form content height before ViewBridge locks the `NSRemoteView` frame.
     private static let initialSeedWidth: CGFloat = 668
     private static let minimumHeight: CGFloat = 420
+    private static let fallbackHeight: CGFloat = 860
+    private static let measurementProbeHeight: CGFloat = 2400
 
     init(model: PrefPaneViewModel) {
-        let placeholderRoot = RecognizeMePrefPaneView(model: model, onMeasuredHeightChange: { _ in })
+        let initialHeight = Self.measureInitialContentHeight(
+            model: model,
+            width: Self.initialSeedWidth
+        )
+        self.initialContentHeight = initialHeight
+        self.measuredContentHeight = initialHeight
+
+        let placeholderRoot = RecognizeMePrefPaneView(
+            model: model,
+            layoutState: layoutState,
+            onMeasuredHeightChange: { _ in }
+        )
         let hosting = NSHostingView(rootView: placeholderRoot)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        self.hostingView = hosting
-
-        // Measure exact initial height at the seed width before handing the view to ViewBridge,
-        // keeping `sizingOptions = []` so `NSHostingView` never locks the host window's width.
         hosting.sizingOptions = []
-        hosting.frame = NSRect(x: 0, y: 0, width: Self.initialSeedWidth, height: 1200)
-        hosting.layoutSubtreeIfNeeded()
-        let measured = ceil(Self.findFormDocumentHeight(in: hosting) ?? hosting.fittingSize.height)
-
-        let initialHeight = max(Self.minimumHeight, measured.isFinite && measured > 200 ? measured : 680)
-        self.measuredContentHeight = initialHeight
-        self.lastAppliedWidth = Self.initialSeedWidth
+        self.hostingView = hosting
 
         super.init(frame: NSRect(x: 0, y: 0, width: Self.initialSeedWidth, height: initialHeight))
 
@@ -134,7 +166,7 @@ private final class PrefPaneContainerView: NSView {
             hosting.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        hosting.rootView = RecognizeMePrefPaneView(model: model) { [weak self] newHeight in
+        hosting.rootView = RecognizeMePrefPaneView(model: model, layoutState: layoutState) { [weak self] newHeight in
             self?.handleMeasuredHeightChange(newHeight)
         }
     }
@@ -144,11 +176,11 @@ private final class PrefPaneContainerView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    /// Report fluid width (`noIntrinsicMetric`) and exact measured height so Auto Layout /
-    /// `NSStackView` / SwiftUI `ScrollView` hosts never collapse the pane to zero height
-    /// while still allowing arbitrary horizontal resizing.
+    /// Report fluid width (`noIntrinsicMetric`) and the stable initial height so Auto Layout /
+    /// `NSStackView` hosts never collapse the pane to zero height and ViewBridge never triggers an
+    /// implicit service-window resize that desynchronizes from System Settings' `NSRemoteView`.
     override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: measuredContentHeight)
+        NSSize(width: NSView.noIntrinsicMetric, height: initialContentHeight)
     }
 
     func setPaneActive(_ active: Bool) {
@@ -157,26 +189,77 @@ private final class PrefPaneContainerView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if abs(newSize.width - lastAppliedWidth) >= 1.0 {
-            lastAppliedWidth = newSize.width
-            scheduleHeightSyncIfNeeded()
-        }
+        scheduleScrollModeSyncIfNeeded()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            scheduleHeightSyncIfNeeded()
+            scheduleScrollModeSyncIfNeeded()
         }
     }
 
     private func handleMeasuredHeightChange(_ height: CGFloat) {
         guard height.isFinite, height >= 200 else { return }
         let clamped = max(Self.minimumHeight, ceil(height))
-        guard abs(clamped - measuredContentHeight) >= 1.5 else { return }
+        guard abs(clamped - measuredContentHeight) >= 1.0 else { return }
         measuredContentHeight = clamped
-        invalidateIntrinsicContentSize()
-        scheduleHeightSyncIfNeeded()
+        scheduleScrollModeSyncIfNeeded()
+    }
+
+    /// Synchronously measures the grouped `Form` document height inside a temporary offscreen
+    /// `NSWindow` (never ordered on screen) because SwiftUI's `HostingScrollView` only populates
+    /// its `DocumentView` frame once attached to a window.
+    private static func measureInitialContentHeight(model: PrefPaneViewModel, width: CGFloat) -> CGFloat {
+        let probeLayoutState = PrefPaneLayoutState()
+        let probeView = NSHostingView(
+            rootView: RecognizeMePrefPaneView(
+                model: model,
+                layoutState: probeLayoutState,
+                onMeasuredHeightChange: { _ in }
+            )
+        )
+        probeView.sizingOptions = []
+        probeView.frame = NSRect(x: 0, y: 0, width: width, height: Self.measurementProbeHeight)
+
+        let measurementWindow = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: Self.measurementProbeHeight),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        measurementWindow.isReleasedWhenClosed = false
+        measurementWindow.contentView = probeView
+        measurementWindow.layoutIfNeeded()
+        probeView.layoutSubtreeIfNeeded()
+
+        var measured = Self.findFormDocumentHeight(in: probeView)
+        if measured == nil {
+            probeView.sizingOptions = [.intrinsicContentSize]
+            probeView.layoutSubtreeIfNeeded()
+            let fittingHeight = probeView.fittingSize.height
+            if fittingHeight.isFinite && fittingHeight >= 200 {
+                measured = fittingHeight
+            }
+        }
+
+        measurementWindow.contentView = nil
+        measurementWindow.close()
+
+        let resolved = ceil(measured ?? Self.fallbackHeight)
+        return max(Self.minimumHeight, resolved.isFinite && resolved >= 200 ? resolved : Self.fallbackHeight)
+    }
+
+    private static func findFormScrollView(in view: NSView) -> NSScrollView? {
+        if let scrollView = view as? NSScrollView {
+            return scrollView
+        }
+        for subview in view.subviews {
+            if let found = findFormScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func findFormDocumentHeight(in view: NSView) -> CGFloat? {
@@ -193,25 +276,36 @@ private final class PrefPaneContainerView: NSView {
         return nil
     }
 
-    func scheduleHeightSyncIfNeeded() {
-        guard !pendingHeightSync else { return }
-        pendingHeightSync = true
-        // Defer strictly to the next main runloop turn so we NEVER resize inside SwiftUI's
-        // layout/render pass (preventing reentrant NSHostingView layout faults).
+    func scheduleScrollModeSyncIfNeeded() {
+        guard !pendingScrollModeSync else { return }
+        pendingScrollModeSync = true
+        // Defer strictly to the next main runloop turn so we NEVER mutate SwiftUI state inside
+        // SwiftUI's layout/render pass (preventing reentrant NSHostingView layout faults).
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.pendingHeightSync = false
-            self.applyPreferredHeightIfNeeded()
+            self.pendingScrollModeSync = false
+            self.applyScrollModeIfNeeded()
         }
     }
 
-    private func applyPreferredHeightIfNeeded() {
-        guard isPaneActive, let window else { return }
-        let currentContentSize = window.contentLayoutRect.size
-        guard currentContentSize.width >= 320 else { return }
+    private func applyScrollModeIfNeeded() {
+        guard isPaneActive, window != nil else { return }
+        let availableHeight = bounds.height
+        guard availableHeight >= 200 else { return }
 
-        let targetHeight = max(Self.minimumHeight, measuredContentHeight)
-        guard abs(currentContentSize.height - targetHeight) >= 1.5 else { return }
-        window.setContentSize(NSSize(width: currentContentSize.width, height: targetHeight))
+        // Keep inner scrolling disabled whenever content fits in the ViewBridge-allocated height
+        // so System Settings' outer ScrollView handles all scroll events cleanly. Only enable
+        // inner scrolling as a safety fallback if dynamic content exceeds the allocated height.
+        let shouldDisableInnerScroll = measuredContentHeight <= availableHeight + 2.0
+        if layoutState.isInnerScrollDisabled != shouldDisableInnerScroll {
+            layoutState.isInnerScrollDisabled = shouldDisableInnerScroll
+        }
+
+        if shouldDisableInnerScroll,
+           let scrollView = Self.findFormScrollView(in: hostingView),
+           abs(scrollView.contentView.bounds.origin.y) > 0.5 {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 }

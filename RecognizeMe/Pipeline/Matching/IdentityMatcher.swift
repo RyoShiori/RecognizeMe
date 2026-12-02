@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  IdentityMatcher.swift
 //  RecognizeMe
@@ -74,6 +75,14 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
         self.minRawQualityScore = minRawQualityScore
     }
 
+    var isAntiSpoofingReady: Bool {
+        antiSpoofingEvaluator.isModelReady
+    }
+
+    func recordAntiSpoofingUnavailableAudit(context: String) {
+        antiSpoofingEvaluator.recordModelUnavailableAudit(context: context)
+    }
+
     func beginOperation(operationID: UUID) async throws {
         stateLock.withLock {
             rawQualityHistory.removeAll()
@@ -139,6 +148,37 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
             return nil
         }
 
+        // Extract unaligned 384x384 Rec.601 grayscale PAD crop strictly per REPORT.md §4.3
+        // (`expansion = 2.00`, `dyRatio = -0.15`, `minFaceWidthPx = 60`, zero padding, NO 5-point alignment).
+        let padCrop: GrayscaleFaceCrop?
+        let padDiagnostics: AntiSpoofFrameDiagnostics?
+        if antiSpoofingEvaluator.requiresLivenessCrop {
+            guard let padCropRect = AntiSpoofCropSpec.cropRect(
+                visionBoundingBox: obs.boundingBox,
+                imageWidth: CGFloat(image.width),
+                imageHeight: CGFloat(image.height)
+            ) else {
+                // Per REPORT.md §4.3: face width/height < 60 px -> skip frame cleanly (never pass degenerate crop).
+                return nil
+            }
+            padCrop = AntiSpoofCropExtractor.extractGrayscaleCrop(
+                from: image,
+                cropRectTopLeft: padCropRect,
+                targetSideLength: antiSpoofingEvaluator.livenessCropSideLength
+            )
+            padDiagnostics = padCrop.map {
+                AntiSpoofCropExtractor.computeDiagnostics(
+                    imageWidth: image.width,
+                    imageHeight: image.height,
+                    visionBoundingBox: obs.boundingBox,
+                    crop: $0
+                )
+            }
+        } else {
+            padCrop = nil
+            padDiagnostics = nil
+        }
+
         let facePrint = try provider.extractFacePrint(from: alignedCrop)
 
         let frameIndex: Int? = stateLock.withLock {
@@ -149,22 +189,11 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
         }
         guard let frameIndex else { return nil }
 
-        let padCrop: GrayscaleFaceCrop?
-        if antiSpoofingEvaluator.requiresLivenessCrop {
-            padCrop = aligner.alignAndExtractGrayscale(
-                from: image,
-                targetSideLength: antiSpoofingEvaluator.livenessCropSideLength,
-                precomputedObservation: obs,
-                precomputedFivePoints: landmarks
-            )
-        } else {
-            padCrop = nil
-        }
-
         let frameAntiSpoofPassed = antiSpoofingEvaluator.ingestFrame(
             embedding: facePrint.embedding,
             landmarks: landmarks,
-            grayscaleCrop384: padCrop
+            grayscaleCrop384: padCrop,
+            diagnostics: padDiagnostics
         )
 
         let probeFrame = AdjudicationProbeFrame(
@@ -255,7 +284,7 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
             discreteConfidence: response.discreteConfidence,
             meanRawQualityScore: meanQuality,
             antiSpoofingVerified: spoofVerdict.antiSpoofingVerified,
-            spoofSuspected: spoofVerdict.staticReplaySuspected,
+            spoofSuspected: spoofVerdict.spoofSuspected,
             livenessModelAttached: spoofVerdict.livenessModelAttached,
             framesEvaluated: response.framesEvaluated,
             inferenceLatenciesMs: snapshot.latencies,

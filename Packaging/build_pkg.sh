@@ -1,9 +1,10 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # RecognizeMe Unified PKG Builder
 #
 # Builds BOTH `RecognizeMe.app` and `RecognizeMe.prefPane` in Release mode, verifies strict
 # version parity and signing consistency, attaches bilingual (zh-Hans / en) Light & Dark
-# installer UI resources (Welcome, ReadMe, GPL-3.0 License, Conclusion, Retina watermarks),
+# installer UI resources (Welcome, ReadMe, Component Licenses, Conclusion, Retina watermarks),
 # and produces a single unified macOS installer package:
 #   - `/Applications/RecognizeMe.app`
 #   - `/Library/PreferencePanes/RecognizeMe.prefPane`
@@ -25,6 +26,7 @@
 # Optional distribution signing & notarization environment variables:
 #   DEVELOPER_ID_APP="Developer ID Application: <Name> (<TEAMID>)"
 #   DEVELOPER_ID_INSTALLER="Developer ID Installer: <Name> (<TEAMID>)"
+#   DEVELOPER_ID_PROVISIONING_PROFILE="<path-to-Developer-ID-.provisionprofile>" # optional, enables Data Protection Keychain
 #   NOTARY_PROFILE="<keychain-profile-created-with-notarytool-store-credentials>"
 #   SIGNING_KEYCHAIN="<path-to-custom-keychain>"   # optional, e.g. temporary CI keychain
 #   NOTARY_KEYCHAIN="<path-to-notary-keychain>"    # optional, defaults to SIGNING_KEYCHAIN
@@ -92,6 +94,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$OVERRIDE_VERSION" ] && [[ ! "$OVERRIDE_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "ERROR: --version must match numeric X.Y or X.Y.Z format: $OVERRIDE_VERSION" >&2
+    exit 2
+fi
+
+if [ -n "$OVERRIDE_BUILD" ] && [[ ! "$OVERRIDE_BUILD" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    echo "ERROR: --build must match numeric CFBundleVersion format: $OVERRIDE_BUILD" >&2
+    exit 2
+fi
+
 if [ -n "$OVERRIDE_PKG_NAME" ]; then
     case "$OVERRIDE_PKG_NAME" in
         */*|*..*)
@@ -117,8 +129,20 @@ PACKAGING_DIR="$ROOT/Packaging"
 RESOURCES_SRC="$PACKAGING_DIR/resources"
 
 # Stage outside `~/Documents` (which may be iCloud FileProvider-backed and inject xattrs
-# that break strict `codesign --verify` & notarization).
-BUILD_ROOT="${RECOGNIZEME_PKG_BUILD_DIR:-/tmp/recognizeme-pkg-build}"
+# that break strict `codesign --verify` & notarization), using an unpredictable `0700` temp directory
+# (`mktemp -d`) by default to prevent `/tmp` symlink / TOCTOU staging races (CWE-377).
+if [ -n "${RECOGNIZEME_PKG_BUILD_DIR:-}" ]; then
+    BUILD_ROOT="$RECOGNIZEME_PKG_BUILD_DIR"
+    if [ -L "$BUILD_ROOT" ]; then
+        echo "ERROR: Refusing symlinked RECOGNIZEME_PKG_BUILD_DIR: $BUILD_ROOT" >&2
+        exit 1
+    fi
+    rm -rf "$BUILD_ROOT"
+    mkdir -p -m 700 "$BUILD_ROOT"
+else
+    BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/recognizeme-pkg-build.XXXXXXXXXX")"
+    chmod 700 "$BUILD_ROOT"
+fi
 DERIVED_DATA="$BUILD_ROOT/DerivedData"
 STAGE_APP="$BUILD_ROOT/stage_app"
 STAGE_PREFPANE="$BUILD_ROOT/stage_prefpane"
@@ -133,22 +157,21 @@ OUT_DIR="${RECOGNIZEME_PKG_OUT_DIR:-$ROOT/build}"
 BUILD_NUM="${OVERRIDE_BUILD:-$(date +%Y%m%d%H%M)}"
 
 cleanup_build_root() {
-    if [ "$KEEP_BUILD_DIR" -eq 0 ] && [ -d "$BUILD_ROOT" ]; then
+    if [ "$KEEP_BUILD_DIR" -eq 0 ] && [ -n "${BUILD_ROOT:-}" ] && [ -d "$BUILD_ROOT" ]; then
         rm -rf "$BUILD_ROOT"
     fi
 }
 trap cleanup_build_root EXIT
 
-# Validate install script syntax upfront before spending time compiling.
+# Validate install script syntax & pinned AntiSpoofLiveness model SHA-256 upfront before compiling.
 bash -n "$PACKAGING_DIR/scripts/preinstall"
 bash -n "$PACKAGING_DIR/scripts/postinstall"
+bash "$PACKAGING_DIR/verify_antispoof_model.sh"
 
-rm -rf "$BUILD_ROOT"
 mkdir -p "$DERIVED_DATA" "$STAGE_APP" "$STAGE_PREFPANE" "$STAGE_RESOURCES" "$SCRIPTS_PRE" "$SCRIPTS_POST" "$COMP_DIR" "$OUT_DIR"
 
 XCODEBUILD_ARGS=(
   "CURRENT_PROJECT_VERSION=$BUILD_NUM"
-  "ARCHS=arm64"
 )
 if [ -n "$OVERRIDE_VERSION" ]; then
     XCODEBUILD_ARGS+=("MARKETING_VERSION=$OVERRIDE_VERSION")
@@ -163,12 +186,15 @@ fi
 
 run_xcodebuild() {
     local scheme="$1"
+    local archs="$2"
     local log_file="$BUILD_ROOT/xcodebuild-${scheme}.log"
     if xcodebuild \
       -project "$ROOT/RecognizeMe.xcodeproj" \
       -scheme "$scheme" \
       -configuration Release \
+      -destination "generic/platform=macOS" \
       -derivedDataPath "$DERIVED_DATA" \
+      "ARCHS=$archs" \
       "${XCODEBUILD_ARGS[@]}" \
       build >"$log_file" 2>&1; then
         tail -n 10 "$log_file"
@@ -180,8 +206,10 @@ run_xcodebuild() {
 }
 
 echo "==> [1/6] Building Release RecognizeMe.app & RecognizeMe.prefPane (build $BUILD_NUM)..."
-run_xcodebuild RecognizeMe
-run_xcodebuild RecognizeMeSettings
+# RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while
+# RecognizeMeSettings does not link Sparkle and retains arm64 + arm64e pointer authentication.
+run_xcodebuild RecognizeMe "arm64"
+run_xcodebuild RecognizeMeSettings "arm64 arm64e"
 
 APP_SRC="$DERIVED_DATA/Build/Products/Release/RecognizeMe.app"
 PREFPANE_SRC="$DERIVED_DATA/Build/Products/Release/RecognizeMe.prefPane"
@@ -202,6 +230,28 @@ APP_MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP_SR
 APP_ICON_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
 if [ -z "$APP_ICON_NAME" ]; then
     echo "ERROR: CFBundleIconName missing from RecognizeMe.app/Contents/Info.plist (check ASSETCATALOG_COMPILER_APPICON_NAME)" >&2
+    exit 1
+fi
+APP_SU_FEED=$(/usr/libexec/PlistBuddy -c "Print :SUFeedURL" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+APP_SU_PUBKEY=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+APP_SU_AUTOCHECK=$(/usr/libexec/PlistBuddy -c "Print :SUEnableAutomaticChecks" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+APP_SU_INTERVAL=$(/usr/libexec/PlistBuddy -c "Print :SUScheduledCheckInterval" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+APP_SU_AUTODOWNLOAD=$(/usr/libexec/PlistBuddy -c "Print :SUAutomaticallyUpdate" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+APP_SU_SIGNED_FEED=$(/usr/libexec/PlistBuddy -c "Print :SURequireSignedFeed" "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)
+if [[ "$APP_SU_FEED" != https://* ]]; then
+    echo "ERROR: SUFeedURL must be an https:// URL in RecognizeMe.app/Contents/Info.plist (got: '$APP_SU_FEED')" >&2
+    exit 1
+fi
+if [ -z "$APP_SU_PUBKEY" ]; then
+    echo "ERROR: SUPublicEDKey missing from RecognizeMe.app/Contents/Info.plist" >&2
+    exit 1
+fi
+if [ "$APP_SU_AUTOCHECK" != "true" ] || [ "$APP_SU_AUTODOWNLOAD" != "true" ] || [ "$APP_SU_SIGNED_FEED" != "true" ] || [ "$APP_SU_INTERVAL" != "86400" ]; then
+    echo "ERROR: Unexpected Sparkle Info.plist settings: autoCheck=$APP_SU_AUTOCHECK autoDownload=$APP_SU_AUTODOWNLOAD signedFeed=$APP_SU_SIGNED_FEED interval=$APP_SU_INTERVAL" >&2
+    exit 1
+fi
+if [ ! -f "$APP_SRC/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" ]; then
+    echo "ERROR: Embedded Sparkle.framework missing from $APP_SRC/Contents/Frameworks/" >&2
     exit 1
 fi
 PANE_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PREFPANE_SRC/Contents/Info.plist")
@@ -236,13 +286,87 @@ if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
     CODESIGN_KEYCHAIN_ARGS=(--keychain "$SIGNING_KEYCHAIN")
 fi
 
+# Preserve Xcode's merged entitlements (e.g. `com.apple.application-identifier` for Data Protection Keychain)
+# whenever an embedded provisioning profile is present (or supplied via `DEVELOPER_ID_PROVISIONING_PROFILE`);
+# otherwise use `RecognizeMe.entitlements` so `amfid` never rejects unprofiled builds.
+APP_ENTITLEMENTS="$ROOT/RecognizeMe/RecognizeMe.entitlements"
+if [ -n "${DEVELOPER_ID_PROVISIONING_PROFILE:-}" ]; then
+    if [ ! -f "$DEVELOPER_ID_PROVISIONING_PROFILE" ]; then
+        echo "ERROR: DEVELOPER_ID_PROVISIONING_PROFILE not found: $DEVELOPER_ID_PROVISIONING_PROFILE" >&2
+        exit 1
+    fi
+    cp "$DEVELOPER_ID_PROVISIONING_PROFILE" "$STAGE_APP/RecognizeMe.app/Contents/embedded.provisionprofile"
+    chmod 644 "$STAGE_APP/RecognizeMe.app/Contents/embedded.provisionprofile"
+    PROFILE_PLIST="$BUILD_ROOT/profile-decoded.plist"
+    MERGED_ENTITLEMENTS="$BUILD_ROOT/app-merged.entitlements"
+    security cms -D -i "$DEVELOPER_ID_PROVISIONING_PROFILE" > "$PROFILE_PLIST"
+    python3 - "$ROOT/RecognizeMe/RecognizeMe.entitlements" "$PROFILE_PLIST" "$MERGED_ENTITLEMENTS" <<'PY_ENT'
+import plistlib, sys
+base_path, prof_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(base_path, "rb") as f:
+    merged = plistlib.load(f)
+with open(prof_path, "rb") as f:
+    prof_ent = plistlib.load(f).get("Entitlements", {})
+for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier", "keychain-access-groups"):
+    if key in prof_ent:
+        merged[key] = prof_ent[key]
+with open(out_path, "wb") as f:
+    plistlib.dump(merged, f)
+PY_ENT
+    APP_ENTITLEMENTS="$MERGED_ENTITLEMENTS"
+    echo "    Embedded Developer ID provisioning profile (Data Protection Keychain enabled)."
+elif [ -f "$STAGE_APP/RecognizeMe.app/Contents/embedded.provisionprofile" ]; then
+    EXTRACTED_ENTITLEMENTS="$BUILD_ROOT/app-merged.entitlements"
+    if codesign -d --entitlements :- "$APP_SRC" > "$EXTRACTED_ENTITLEMENTS" 2>/dev/null && [ -s "$EXTRACTED_ENTITLEMENTS" ]; then
+        APP_ENTITLEMENTS="$EXTRACTED_ENTITLEMENTS"
+    fi
+fi
+
+sign_sparkle_framework() {
+    local sign_identity="$1"
+    local mode="$2" # developer-id | apple-development | adhoc
+    local sparkle_fw="$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework"
+    local sparkle_ver="$sparkle_fw/Versions/B"
+    if [ ! -d "$sparkle_ver" ]; then
+        echo "ERROR: Sparkle.framework/Versions/B not found inside staged RecognizeMe.app" >&2
+        exit 1
+    fi
+
+    local common_args=(--force --sign "$sign_identity")
+    if [ "$mode" = "developer-id" ]; then
+        common_args+=(--options runtime --timestamp)
+        if [ "${#CODESIGN_KEYCHAIN_ARGS[@]}" -gt 0 ]; then
+            common_args+=("${CODESIGN_KEYCHAIN_ARGS[@]}")
+        fi
+    elif [ "$mode" = "apple-development" ]; then
+        common_args+=(--options runtime)
+    fi
+
+    # Sign Sparkle nested components strictly inside-out so Hardened Runtime, notarization,
+    # and Sparkle's XPC Team ID check all pass cleanly.
+    if [ -d "$sparkle_ver/XPCServices" ]; then
+        for xpc in "$sparkle_ver/XPCServices/"*.xpc; do
+            [ -d "$xpc" ] || continue
+            codesign "${common_args[@]}" --preserve-metadata=entitlements "$xpc"
+        done
+    fi
+    if [ -f "$sparkle_ver/Autoupdate" ]; then
+        codesign "${common_args[@]}" "$sparkle_ver/Autoupdate"
+    fi
+    if [ -d "$sparkle_ver/Updater.app" ]; then
+        codesign "${common_args[@]}" "$sparkle_ver/Updater.app"
+    fi
+    codesign "${common_args[@]}" "$sparkle_fw"
+}
+
 ACTIVE_SIGN_LABEL=""
 if [ -n "${DEVELOPER_ID_APP:-}" ]; then
     ACTIVE_SIGN_LABEL="$DEVELOPER_ID_APP"
-    echo "    Signing bundles with Developer ID Application: $DEVELOPER_ID_APP"
+    echo "    Signing Sparkle.framework and bundles with Developer ID Application: $DEVELOPER_ID_APP"
+    sign_sparkle_framework "$DEVELOPER_ID_APP" "developer-id"
     codesign --force --options runtime --timestamp \
       ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} \
-      --entitlements "$ROOT/RecognizeMe/RecognizeMe.entitlements" \
+      --entitlements "$APP_ENTITLEMENTS" \
       --sign "$DEVELOPER_ID_APP" \
       "$STAGE_APP/RecognizeMe.app"
     codesign --force --options runtime --timestamp \
@@ -253,9 +377,10 @@ else
     LOCAL_SIGN_ID="$(codesign -dvv "$APP_SRC" 2>&1 | awk -F= '!f && /^Authority=Apple Development:/ {print $2; f=1}')"
     if [ -n "$LOCAL_SIGN_ID" ]; then
         ACTIVE_SIGN_LABEL="$LOCAL_SIGN_ID"
-        echo "    Re-signing detritus-free bundles with Xcode identity: $LOCAL_SIGN_ID"
+        echo "    Re-signing Sparkle.framework and detritus-free bundles with Xcode identity: $LOCAL_SIGN_ID"
+        sign_sparkle_framework "$LOCAL_SIGN_ID" "apple-development"
         codesign --force --options runtime \
-          --entitlements "$ROOT/RecognizeMe/RecognizeMe.entitlements" \
+          --entitlements "$APP_ENTITLEMENTS" \
           --sign "$LOCAL_SIGN_ID" \
           "$STAGE_APP/RecognizeMe.app"
         codesign --force --options runtime \
@@ -264,6 +389,7 @@ else
     elif [ "$ALLOW_ADHOC" -eq 1 ]; then
         ACTIVE_SIGN_LABEL="ad-hoc (--allow-adhoc)"
         echo "    WARNING: Falling back to ad-hoc signing (--allow-adhoc). Camera/Accessibility TCC & Keychain ACLs may need re-granting."
+        sign_sparkle_framework "-" "adhoc"
         codesign --force --sign - \
           --entitlements "$ROOT/RecognizeMe/RecognizeMe.entitlements" \
           "$STAGE_APP/RecognizeMe.app"
@@ -277,7 +403,20 @@ else
     fi
 fi
 codesign --verify --deep --strict "$STAGE_APP/RecognizeMe.app"
+codesign --verify --strict "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework"
+codesign --verify --strict "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
+codesign --verify --strict "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app"
 codesign --verify --deep --strict "$STAGE_PREFPANE/RecognizeMe.prefPane"
+
+if [ "$ACTIVE_SIGN_LABEL" != "ad-hoc (--allow-adhoc)" ]; then
+    APP_TEAM_ID="$(codesign -dvv "$STAGE_APP/RecognizeMe.app" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
+    SPARKLE_TEAM_ID="$(codesign -dvv "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
+    if [ -z "$APP_TEAM_ID" ] || [ "$APP_TEAM_ID" = "not set" ] || [ "$APP_TEAM_ID" != "$SPARKLE_TEAM_ID" ]; then
+        echo "ERROR: Team ID mismatch between RecognizeMe.app ($APP_TEAM_ID) and Sparkle Autoupdate ($SPARKLE_TEAM_ID)." >&2
+        exit 1
+    fi
+    echo "    Sparkle Team ID parity OK: $APP_TEAM_ID"
+fi
 
 echo "==> [4/6] Building non-relocatable component packages via pkgbuild (--compression latest)..."
 cp "$PACKAGING_DIR/scripts/preinstall" "$SCRIPTS_PRE/preinstall"
@@ -434,7 +573,21 @@ pkgutil --expand-full "$FINAL_PKG" "$EXPAND_DIR"
 test -d "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app"
 test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Assets.car"
 test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/${APP_ICON_NAME}.icns"
+test -d "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/AntiSpoofLiveness.mlmodelc"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/manifest.json"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Licenses/GPL-3.0.txt"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Licenses/AntiSpoofLiveness-LICENSE.txt"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Licenses/FacePrintArcFace-NOTICE.md"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Licenses/Sparkle-LICENSE.txt"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Licenses/NOTICE.md"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
+test -d "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app"
+test -f "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/Models/LICENSE.md"
+test ! -e "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/AntiSpoofLiveness_fp32.mlmodelc"
+test ! -e "$EXPAND_DIR/RecognizeMeApp.pkg/Payload/RecognizeMe.app/Contents/Resources/AntiSpoofLiveness_fp32.mlpackage"
 test -d "$EXPAND_DIR/RecognizeMePrefPane.pkg/Payload/RecognizeMe.prefPane"
+test -f "$EXPAND_DIR/RecognizeMePrefPane.pkg/Payload/RecognizeMe.prefPane/Contents/Resources/manifest.json"
 test -x "$EXPAND_DIR/RecognizeMeApp.pkg/Scripts/preinstall"
 test -x "$EXPAND_DIR/RecognizeMePrefPane.pkg/Scripts/postinstall"
 test -f "$EXPAND_DIR/RecognizeMePrefPane.pkg/Payload/RecognizeMe.prefPane/Contents/Resources/RecognizeMePrefPane.icns"
@@ -462,7 +615,7 @@ echo "PKG_BUILD_AND_VERIFY_OK"
 echo "  Installer : $FINAL_PKG ($PKG_SIZE)"
 echo "  Version   : ${APP_SHORT_VER} (build ${APP_BUILD_VER}, minOS ${APP_MIN_OS})"
 echo "  Signing   : $ACTIVE_SIGN_LABEL"
-echo "  UI Pages  : Welcome + ReadMe + GPL-3.0 License + Conclusion (zh-Hans / en)"
+echo "  UI Pages  : Welcome + ReadMe + Component Licenses + Conclusion (zh-Hans / en)"
 echo "  Payloads  : /Applications/RecognizeMe.app"
 echo "              /Library/PreferencePanes/RecognizeMe.prefPane"
 echo "================================================================"

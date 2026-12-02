@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  NotchScreenGeometry.swift
 //  RecognizeMe
@@ -58,8 +59,12 @@ struct NotchPanelMetrics: Equatable, Sendable {
         expandedBodyWidth + expandedEarRadius * 2.0
     }
 
+    @MainActor
     static func resolve(for screen: NSScreen?) -> NotchPanelMetrics {
-        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetScreen = LockScreenIslandMetrics.preferredTargetScreen(explicit: nil)
+            ?? screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
         let screenFrame = targetScreen?.frame ?? CGRect(x: 0, y: 0, width: 1470, height: 956)
         let safeTop = targetScreen?.safeAreaInsets.top ?? 0
         let auxLeft = targetScreen?.auxiliaryTopLeftArea

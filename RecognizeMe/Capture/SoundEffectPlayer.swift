@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  SoundEffectPlayer.swift
 //  RecognizeMe
@@ -47,7 +48,11 @@ final class SoundEffectPlayer {
         if let muted {
             self.isMutedForTests = muted
         } else {
+            #if DEBUG
             self.isMutedForTests = ProcessInfo.processInfo.environment["RECOGNIZEME_MUTE_AUDIO"] == "1"
+            #else
+            self.isMutedForTests = false
+            #endif
         }
         self.backend = AudioPlaybackBackend()
         if preloadImmediately && !self.isMutedForTests {

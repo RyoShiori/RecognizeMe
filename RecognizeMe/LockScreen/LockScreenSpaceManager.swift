@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  LockScreenSpaceManager.swift
 //  RecognizeMe
@@ -45,6 +46,7 @@ private nonisolated final class EmergencySpaceRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var activeEntries: [UInt64: URL] = [:]
     private var hooksInstalled = false
+    private var signalSources: [DispatchSourceSignal] = []
 
     func register(spaceID: UInt64, ledgerURL: URL) {
         lock.lock()
@@ -82,12 +84,32 @@ private nonisolated final class EmergencySpaceRegistry: @unchecked Sendable {
         NSSetUncaughtExceptionHandler { _ in
             EmergencySpaceRegistry.shared.emergencyCleanupAll()
         }
+
+        let handledSignals: [Int32] = [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
+        for sig in handledSignals {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated {
+                    if let app = NSApp, app.isRunning {
+                        app.terminate(nil)
+                    } else {
+                        EmergencySpaceRegistry.shared.emergencyCleanupAll()
+                        exit(0)
+                    }
+                }
+            }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 }
 
-// MARK: - Atomic On-Disk Ledger Store
+// MARK: - Atomic On-Disk Ledger Store (Process + Advisory Flock Synchronized)
 
 private nonisolated enum LockScreenSpaceLedgerStore {
+    private static let mutex = NSLock()
+
     static func defaultLedgerURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -96,38 +118,107 @@ private nonisolated enum LockScreenSpaceLedgerStore {
             .appendingPathComponent("lockscreen-space-ledger.json")
     }
 
-    static func load(at url: URL) -> [OwnedSpaceLedgerEntry] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([OwnedSpaceLedgerEntry].self, from: data)) ?? []
-    }
-
-    static func save(_ entries: [OwnedSpaceLedgerEntry], at url: URL) {
-        let dir = url.deletingLastPathComponent()
+    private static func ensurePrivateDir(_ dir: URL) {
         try? FileManager.default.createDirectory(
             at: dir,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: url, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        var st = stat()
+        if lstat(dir.path, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFDIR,
+           st.st_uid == getuid(),
+           (st.st_mode & 0o777) != 0o700 {
+            _ = chmod(dir.path, 0o700)
+        }
+    }
+
+    private static func withExclusiveLedgerLock<R>(at url: URL, _ body: ([OwnedSpaceLedgerEntry]) -> ([OwnedSpaceLedgerEntry]?, R)) -> R {
+        mutex.lock()
+        defer { mutex.unlock() }
+
+        let dir = url.deletingLastPathComponent()
+        ensurePrivateDir(dir)
+
+        let lockPath = url.path + ".lock"
+        let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        if lockFD >= 0 {
+            _ = flock(lockFD, LOCK_EX)
+        }
+        defer {
+            if lockFD >= 0 {
+                _ = flock(lockFD, LOCK_UN)
+                close(lockFD)
+            }
+        }
+
+        let current: [OwnedSpaceLedgerEntry]
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([OwnedSpaceLedgerEntry].self, from: data) {
+            current = decoded
+        } else {
+            current = []
+        }
+
+        let (updated, result) = body(current)
+        if let updated, let encoded = try? JSONEncoder().encode(updated) {
+            let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)").path
+            let tmpFD = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            if tmpFD >= 0 {
+                let wroteAll = encoded.withUnsafeBytes { buf -> Bool in
+                    guard let base = buf.baseAddress else { return true }
+                    var offset = 0
+                    while offset < buf.count {
+                        let n = write(tmpFD, base.advanced(by: offset), buf.count - offset)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            return false
+                        }
+                        offset += n
+                    }
+                    return true
+                }
+                _ = fchmod(tmpFD, 0o600)
+                close(tmpFD)
+                if wroteAll {
+                    if rename(tmpPath, url.path) != 0 {
+                        unlink(tmpPath)
+                    }
+                } else {
+                    unlink(tmpPath)
+                }
+            }
+        }
+        return result
+    }
+
+    static func load(at url: URL) -> [OwnedSpaceLedgerEntry] {
+        withExclusiveLedgerLock(at: url) { current in
+            (nil, current)
+        }
     }
 
     static func append(_ entry: OwnedSpaceLedgerEntry, at url: URL) {
-        var entries = load(at: url).filter { $0.spaceID != entry.spaceID }
-        entries.append(entry)
-        save(entries, at: url)
+        withExclusiveLedgerLock(at: url) { current in
+            var next = current.filter { $0.spaceID != entry.spaceID }
+            next.append(entry)
+            return (next, ())
+        }
     }
 
     static func remove(spaceID: UInt64, at url: URL) {
-        let entries = load(at: url).filter { $0.spaceID != spaceID }
-        save(entries, at: url)
+        withExclusiveLedgerLock(at: url) { current in
+            let next = current.filter { $0.spaceID != spaceID }
+            return (next.count == current.count ? nil : next, ())
+        }
     }
 
     static func remove(spaceIDs: Set<UInt64>, at url: URL) {
         guard !spaceIDs.isEmpty else { return }
-        let entries = load(at: url).filter { !spaceIDs.contains($0.spaceID) }
-        save(entries, at: url)
+        withExclusiveLedgerLock(at: url) { current in
+            let next = current.filter { !spaceIDs.contains($0.spaceID) }
+            return (next.count == current.count ? nil : next, ())
+        }
     }
 }
 
@@ -149,8 +240,6 @@ final class LockScreenSpaceManager {
     private(set) var activeSpaceID: UInt64?
     private var attachedWindowNumbers: Set<Int> = []
     nonisolated(unsafe) private var terminationObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var signalSources: [DispatchSourceSignal] = []
-    nonisolated(unsafe) private var interceptedSignals: [Int32] = []
 
     init(
         absoluteLevel: Int32 = LockScreenSpaceManager.defaultAbsoluteLevel,
@@ -168,12 +257,6 @@ final class LockScreenSpaceManager {
     deinit {
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
-        }
-        for source in signalSources {
-            source.cancel()
-        }
-        for sig in interceptedSignals {
-            signal(sig, SIG_DFL)
         }
         if let sid = activeSpaceID {
             let winNums = Array(attachedWindowNumbers)
@@ -194,6 +277,7 @@ final class LockScreenSpaceManager {
         let liveByID = Dictionary(liveBefore.map { ($0.spaceID, $0) }, uniquingKeysWith: { first, _ in first })
 
         let currentPID = getpid()
+        let bootEpoch = Self.systemBootTimeEpochSeconds()
         let existingLedger = LockScreenSpaceLedgerStore.load(at: ledgerURL)
 
         var staleEntries: [OwnedSpaceLedgerEntry] = []
@@ -205,16 +289,25 @@ final class LockScreenSpaceManager {
             if entry.spaceID == activeSpaceID && entry.ownerPID == currentPID {
                 continue
             }
-            // Only reclaim entries whose owning PID is no longer alive (or same PID leftover).
-            let ownerStillRunning = (entry.ownerPID != currentPID) && Self.isProcessAlive(entry.ownerPID)
+            // Pre-reboot entries cannot correspond to any surviving CGS space in the current boot session;
+            // purge them from the ledger without touching live spaces whose IDs WindowServer may have reused.
+            if let bootEpoch, entry.createdAtEpochSeconds < (bootEpoch - 1.0) {
+                staleEntries.append(entry)
+                deadLedgerIDs.insert(entry.spaceID)
+                continue
+            }
+            // Only reclaim entries whose owning RecognizeMe process is no longer alive (guards against PID reuse).
+            let ownerStillRunning = (entry.ownerPID != currentPID) && Self.isRecognizeMeOwnerProcess(entry.ownerPID)
             guard !ownerStillRunning else { continue }
 
             staleEntries.append(entry)
             deadLedgerIDs.insert(entry.spaceID)
 
-            // Safety check: only destroy if the space is still live AND has custom space type == 3.
-            // This guarantees we never destroy a recycled user desktop (type 0) or managed fullscreen (type 4).
-            if let liveInfo = liveByID[entry.spaceID], liveInfo.type == 3 {
+            // Safety check: only destroy if the space is still live AND matches both custom type == 3
+            // and the exact recorded `absoluteLevel` (never touch Dock, Notification Center, ScreenLock 400, etc.).
+            if let liveInfo = liveByID[entry.spaceID],
+               liveInfo.type == 3,
+               liveInfo.absoluteLevel == entry.absoluteLevel {
                 if bridge.hideAndDestroySpace(entry.spaceID) {
                     reclaimedIDs.append(entry.spaceID)
                 }
@@ -333,27 +426,6 @@ final class LockScreenSpaceManager {
                 _ = self?.teardown()
             }
         }
-
-        let handledSignals: [Int32] = [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
-        for sig in handledSignals {
-            signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler { [weak self] in
-                MainActor.assumeIsolated {
-                    if let app = NSApp, app.isRunning {
-                        // Route through NSApplication termination so applicationWillTerminate
-                        // cleanly stops the camera, agent, IPC server, and CGS space.
-                        app.terminate(nil)
-                    } else {
-                        _ = self?.teardown()
-                        exit(0)
-                    }
-                }
-            }
-            source.resume()
-            signalSources.append(source)
-            interceptedSignals.append(sig)
-        }
     }
 
     private func cancelLifecycleObservers() {
@@ -361,21 +433,27 @@ final class LockScreenSpaceManager {
             NotificationCenter.default.removeObserver(observer)
             terminationObserver = nil
         }
-        for source in signalSources {
-            source.cancel()
-        }
-        signalSources.removeAll()
-        for sig in interceptedSignals {
-            signal(sig, SIG_DFL)
-        }
-        interceptedSignals.removeAll()
     }
 
-    private nonisolated static func isProcessAlive(_ pid: Int32) -> Bool {
-        guard pid > 0 else { return false }
-        if kill(pid, 0) == 0 {
-            return true
+    /// Queries `kern.boottime` to identify stale ledger entries written prior to the last macOS reboot.
+    nonisolated static func systemBootTimeEpochSeconds() -> TimeInterval? {
+        var boottime = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boottime, &size, nil, 0) == 0,
+              boottime.tv_sec > 0 else {
+            return nil
         }
-        return errno == EPERM
+        return TimeInterval(boottime.tv_sec) + TimeInterval(boottime.tv_usec) / 1_000_000.0
+    }
+
+    /// Returns `true` iff `pid` is alive under our UID AND its executable is a `RecognizeMe` / driver binary,
+    /// preventing leaked CGS spaces when macOS recycles a crashed PID to an unrelated system/user process.
+    nonisolated static func isRecognizeMeOwnerProcess(_ pid: Int32) -> Bool {
+        guard pid > 0, kill(pid, 0) == 0 else { return false }
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        guard length > 0 else { return false }
+        let execName = URL(fileURLWithPath: String(cString: pathBuffer)).lastPathComponent
+        return execName == "RecognizeMe" || execName.hasPrefix("LockScreenIsland")
     }
 }

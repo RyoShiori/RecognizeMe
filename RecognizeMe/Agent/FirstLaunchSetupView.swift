@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  FirstLaunchSetupView.swift
 //  RecognizeMe
@@ -95,7 +96,7 @@ nonisolated enum LocalLoginPasswordVerifier {
                    (5000..<5500).contains(error.code) {
                     return .incorrectPassword
                 }
-                return .verificationUnavailable
+                continue
             }
         }
         return .verificationUnavailable
@@ -514,11 +515,19 @@ private struct NativePasscodePromptView: View {
     let onCancel: () -> Void
     let onSuccess: () -> Void
 
+    private enum PasswordFocusField: Hashable {
+        case primary
+        case confirm
+    }
+
     @State private var passcodeDraft: String = ""
+    @State private var passcodeConfirmDraft: String = ""
+    @State private var requiresUnverifiedConfirmation: Bool = false
     @State private var isVerifying: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var warningMessage: String? = nil
     @State private var measuredFormHeight: CGFloat = 126
-    @FocusState private var isPasswordFocused: Bool
+    @FocusState private var focusedField: PasswordFocusField?
 
     private var displayUserName: String {
         let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,14 +566,43 @@ private struct NativePasscodePromptView: View {
                         text: $passcodeDraft,
                         prompt: Text(L10n.string("setup.password.prompt"))
                     )
-                    .focused($isPasswordFocused)
+                    .focused($focusedField, equals: .primary)
                     .disabled(isVerifying)
-                    .onSubmit { submitPassword() }
+                    .onChange(of: passcodeDraft) { _, _ in
+                        if requiresUnverifiedConfirmation {
+                            passcodeConfirmDraft = ""
+                            errorMessage = nil
+                        }
+                    }
+                    .onSubmit {
+                        if requiresUnverifiedConfirmation && passcodeConfirmDraft.isEmpty {
+                            focusedField = .confirm
+                        } else {
+                            submitPassword()
+                        }
+                    }
+
+                    if requiresUnverifiedConfirmation {
+                        SecureField(
+                            L10n.string("setup.password.confirmFieldLabel"),
+                            text: $passcodeConfirmDraft,
+                            prompt: Text(L10n.string("setup.password.prompt"))
+                        )
+                        .focused($focusedField, equals: .confirm)
+                        .disabled(isVerifying)
+                        .onSubmit { submitPassword() }
+                    }
                 } footer: {
                     if let errorMessage {
                         Label(errorMessage, systemImage: "exclamationmark.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(.red)
+                            .padding(.top, 2)
+                            .transition(.opacity)
+                    } else if let warningMessage {
+                        Label(warningMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.orange)
                             .padding(.top, 2)
                             .transition(.opacity)
                     }
@@ -598,6 +636,8 @@ private struct NativePasscodePromptView: View {
 
                 Button(L10n.string("pane.dialog.cancelButton")) {
                     passcodeDraft = ""
+                    passcodeConfirmDraft = ""
+                    requiresUnverifiedConfirmation = false
                     onCancel()
                 }
                 .buttonStyle(.bordered)
@@ -609,7 +649,7 @@ private struct NativePasscodePromptView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(passcodeDraft.isEmpty || isVerifying)
+                .disabled(passcodeDraft.isEmpty || (requiresUnverifiedConfirmation && passcodeConfirmDraft.isEmpty) || isVerifying)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -626,20 +666,40 @@ private struct NativePasscodePromptView: View {
         .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             passcodeDraft = ""
+            passcodeConfirmDraft = ""
+            requiresUnverifiedConfirmation = false
             errorMessage = nil
+            warningMessage = nil
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(50))
-                isPasswordFocused = true
+                focusedField = .primary
             }
         }
         .onDisappear {
             passcodeDraft = ""
+            passcodeConfirmDraft = ""
         }
     }
 
     private func submitPassword() {
         let draft = passcodeDraft
         guard !draft.isEmpty, !isVerifying else { return }
+
+        if requiresUnverifiedConfirmation {
+            guard !passcodeConfirmDraft.isEmpty else {
+                focusedField = .confirm
+                return
+            }
+            guard draft == passcodeConfirmDraft else {
+                passcodeConfirmDraft = ""
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    errorMessage = L10n.string("setup.password.confirmMismatchError")
+                }
+                onShakeWindow()
+                focusedField = .confirm
+                return
+            }
+        }
 
         isVerifying = true
         errorMessage = nil
@@ -652,27 +712,42 @@ private struct NativePasscodePromptView: View {
             switch verification {
             case .incorrectPassword:
                 passcodeDraft = ""
+                passcodeConfirmDraft = ""
+                requiresUnverifiedConfirmation = false
+                warningMessage = nil
                 isVerifying = false
                 withAnimation(.easeInOut(duration: 0.16)) {
                     errorMessage = L10n.string("setup.password.incorrectError")
                 }
                 onShakeWindow()
-                isPasswordFocused = true
+                focusedField = .primary
+
+            case .verificationUnavailable where !requiresUnverifiedConfirmation:
+                isVerifying = false
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    requiresUnverifiedConfirmation = true
+                    warningMessage = L10n.string("setup.password.verifyUnavailableConfirmMessage")
+                }
+                focusedField = .confirm
 
             case .verified, .verificationUnavailable:
                 do {
                     try await agent.saveEscrowedPasscode(draft)
                     passcodeDraft = ""
+                    passcodeConfirmDraft = ""
+                    requiresUnverifiedConfirmation = false
+                    warningMessage = nil
                     isVerifying = false
                     onSuccess()
                 } catch {
                     passcodeDraft = ""
+                    passcodeConfirmDraft = ""
                     isVerifying = false
                     withAnimation(.easeInOut(duration: 0.16)) {
                         errorMessage = L10n.string("setup.escrow.writeFailed")
                     }
                     onShakeWindow()
-                    isPasswordFocused = true
+                    focusedField = .primary
                 }
             }
         }

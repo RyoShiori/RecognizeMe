@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
 # RecognizeMe Integration Assembly Real-Machine Acceptance Runner
@@ -31,12 +32,32 @@ resolve_default_app() {
   return 1
 }
 
+resolve_debug_app() {
+  local candidate
+  for candidate in "$HOME"/Library/Developer/Xcode/DerivedData/RecognizeMe-*/Build/Products/Debug/RecognizeMe.app; do
+    if [[ -x "$candidate/Contents/MacOS/RecognizeMe" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 APP_PATH="${RECOGNIZEME_APP:-$(resolve_default_app || true)}"
+DEBUG_APP_PATH="${RECOGNIZEME_DEBUG_APP:-$(resolve_debug_app || true)}"
 BIN="${APP_PATH:+$APP_PATH/Contents/MacOS/RecognizeMe}"
+DEBUG_BIN="${DEBUG_APP_PATH:+$DEBUG_APP_PATH/Contents/MacOS/RecognizeMe}"
 EVENT_LOG="$HOME/Library/Application Support/RecognizeMe/agent-events.jsonl"
 MODE="${1:-help}"
 
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+if [[ "$MODE" == "step0-400" || "$MODE" == "step0-0" ]]; then
+  if [[ -z "$DEBUG_BIN" || ! -x "$DEBUG_BIN" ]]; then
+    echo "ERROR: '$MODE' requires a Debug build of RecognizeMe.app (--step0-probe is #if DEBUG only)." >&2
+    echo "Build first: xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Debug build" >&2
+    exit 1
+  fi
+  BIN="$DEBUG_BIN"
+elif [[ -z "$BIN" || ! -x "$BIN" ]]; then
   echo "ERROR: Built RecognizeMe.app binary not found. Set RECOGNIZEME_APP=/path/to/RecognizeMe.app or build via Xcode."
   echo "Run: xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release build"
   exit 1
@@ -89,7 +110,13 @@ case "$MODE" in
     wait "$RELAUNCH_PID" 2>/dev/null || true
     sleep 0.5
     echo "=== 6. Post-Clean-Exit CGSCopySpaces ==="
-    "$BIN" --audit-spaces | grep -E '"absoluteLevel"|"spaceID"' | paste - -
+    POST_SPACES=$("$BIN" --audit-spaces)
+    printf '%s\n' "$POST_SPACES" | grep -E '"absoluteLevel"|"spaceID"' | paste - - || true
+    if printf '%s\n' "$POST_SPACES" | grep -q '"absoluteLevel" : 401'; then
+      echo "FAIL: Leaked level-401 CGS space survived force-kill + relaunch cleanup!" >&2
+      exit 1
+    fi
+    echo "PASS: Zero leaked level-401 CGS spaces after force-kill + relaunch."
     ;;
   audit)
     exec "$BIN" --audit-spaces

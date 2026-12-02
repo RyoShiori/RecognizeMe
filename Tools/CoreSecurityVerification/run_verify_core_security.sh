@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Compiles and executes the core security & boundary regression suite (S1-S4).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/recognizeme-core-sec-build.XXXXXXXXXX")"
+chmod 700 "$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+BIN="$WORK_DIR/verify_core_security"
+
+echo "==> Compiling verify_core_security (with -warnings-as-errors)..."
+xcrun swiftc \
+    -O \
+    -warnings-as-errors \
+    -parse-as-library \
+    -target arm64-apple-macos15.0 \
+    "$ROOT/RecognizeMeShared/SharedUtilities.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \
+    "$ROOT/RecognizeMe/Tutorial/TutorialLayoutConstants.swift" \
+    "$ROOT/RecognizeMe/Tutorial/TutorialStrings.swift" \
+    "$ROOT/RecognizeMe/FaceGlyph/FaceGlyphView.swift" \
+    "$ROOT/RecognizeMe/Capture/CaptureModels.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/AmbientLightSensorReader.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureTypes.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FeedbackArbiter.swift" \
+    "$ROOT/RecognizeMeShared/Localization.swift" \
+    "$ROOT/RecognizeMeShared/FaceGlyphPaths.swift" \
+    "$ROOT/RecognizeMeShared/UniformCubicBSpline.swift" \
+    "$ROOT/Tools/CoreSecurityVerification/verify_core_security.swift" \
+    -o "$BIN"
+
+echo "==> Running S1-S4 core security verification suite..."
+"$BIN"

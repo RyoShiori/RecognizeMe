@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Note: Embedded facial contour coordinates are reference geometry excluded from GPL-3.0; see LICENSES.md.
 //
 //  FaceGlyphPaths.swift
 //  RecognizeMe

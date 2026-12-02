@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //
 //  RecognizeMePrefPaneView.swift
 //  RecognizeMeSettings (RecognizeMe.prefPane)
@@ -7,18 +8,27 @@
 //    2. `Face Recognition` section: enrolled circular Face slots, Add Face button,
 //       toggles, and template evolution controls.
 //    3. `Security & Permissions` section: failure limit, idle timeout, and permissions.
-//    4. `About` section: View Project and About Author external links.
-//    5. Footer bar: version, Open Setup…, and Uninstall….
+//    4. `About` section: View Project, Anti-Spoofing Model (Hugging Face), and About Author links.
+//    5. Footer bar: app & anti-spoofing model versions, Check for Updates…, and Uninstall….
 //
-//  Inner scrolling is disabled (`.scrollDisabled(true)`) and exact content height is reported
-//  via `.onScrollGeometryChange` so System Settings' outer `ScrollView` owns scrolling.
+//  Inner scrolling stays disabled whenever the Form fits inside the ViewBridge pane bounds
+//  so System Settings' outer `ScrollView` owns scrolling; it automatically enables only as a
+//  safety fallback if dynamic content grows taller than the host-allocated ViewBridge frame.
 //
 
 import AppKit
+import Observation
 import SwiftUI
+
+@MainActor
+@Observable
+final class PrefPaneLayoutState {
+    var isInnerScrollDisabled: Bool = true
+}
 
 struct RecognizeMePrefPaneView: View {
     @Bindable var model: PrefPaneViewModel
+    @Bindable var layoutState: PrefPaneLayoutState
     let onMeasuredHeightChange: (CGFloat) -> Void
 
     private var isUninstallConfirmPresented: Binding<Bool> {
@@ -121,6 +131,22 @@ struct RecognizeMePrefPaneView: View {
                         set: { model.setAgentEnabled($0) }
                     )
                 )
+
+                Toggle(
+                    isOn: Binding(
+                        get: { model.settings.delayUnlockAfterLock },
+                        set: { model.setDelayUnlockAfterLock($0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.string("pane.face.delayUnlockToggle"))
+                        Text(L10n.string("pane.face.delayUnlockSubtitle"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(!model.settings.agentEnabled)
 
                 if model.loginItemState == "requiresApproval" {
                     LabeledContent {
@@ -281,11 +307,11 @@ struct RecognizeMePrefPaneView: View {
                 Picker(
                     L10n.string("pane.security.maxFailuresLabel"),
                     selection: Binding(
-                        get: { model.settings.maxFailedAttempts },
+                        get: { min(10, max(1, model.settings.maxFailedAttempts)) },
                         set: { model.setMaxFailedAttempts($0) }
                     )
                 ) {
-                    ForEach([3, 5, 8, 10], id: \.self) { count in
+                    ForEach(1...10, id: \.self) { count in
                         Text(L10n.format("pane.security.maxFailuresOption", Int64(count))).tag(count)
                     }
                 }
@@ -299,6 +325,28 @@ struct RecognizeMePrefPaneView: View {
                                 model.resetLockout()
                             }
                         }
+                    }
+                }
+
+                Picker(
+                    selection: Binding(
+                        get: { roundedReauthTimeoutBucket(model.settings.reauthTimeoutSeconds) },
+                        set: { model.setReauthTimeout($0) }
+                    )
+                ) {
+                    Text(L10n.string("pane.security.reauthTimeoutOff")).tag(TimeInterval(0))
+                    Text(L10n.string("pane.security.reauthTimeout15Min")).tag(TimeInterval(900))
+                    Text(L10n.string("pane.security.reauthTimeout30Min")).tag(TimeInterval(1800))
+                    Text(L10n.string("pane.security.reauthTimeout45Min")).tag(TimeInterval(2700))
+                    Text(L10n.string("pane.security.reauthTimeout1Hour")).tag(TimeInterval(3600))
+                    Text(L10n.string("pane.security.reauthTimeout4Hours")).tag(TimeInterval(14400))
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.string("pane.security.reauthTimeoutLabel"))
+                        Text(L10n.string("pane.security.reauthTimeoutSubtitle"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -358,6 +406,15 @@ struct RecognizeMePrefPaneView: View {
                 )
 
                 SettingsExternalLinkRow(
+                    title: L10n.string("pane.security.antiSpoofModelLabel"),
+                    displayLabel: model.antiSpoofModelRepositoryDisplayLabel,
+                    destinationURL: model.antiSpoofModelRepositoryURL,
+                    copyLinkTitle: L10n.string("pane.about.copyLink"),
+                    onOpen: { model.openAntiSpoofModelRepository() },
+                    onCopyLink: { model.copyLinkToPasteboard(model.antiSpoofModelRepositoryURL) }
+                )
+
+                SettingsExternalLinkRow(
                     title: L10n.string("pane.about.aboutAuthor"),
                     displayLabel: PrefPaneViewModel.authorProfileDisplayLabel,
                     destinationURL: PrefPaneViewModel.authorProfileURL,
@@ -378,15 +435,25 @@ struct RecognizeMePrefPaneView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text(L10n.format("pane.footer.version", model.appVersionDisplay))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 10) {
+                            Text(L10n.format("pane.footer.version", model.appVersionDisplay))
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+
+                            Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
+                                .font(.caption)
+                                .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
 
                         Spacer(minLength: 12)
 
-                        Button(L10n.string("pane.footer.openSetupButton")) {
-                            model.openSetupWindow()
+                        Button(L10n.string("pane.footer.checkForUpdatesButton")) {
+                            model.checkForUpdates()
                         }
+                        .disabled(model.isPerformingUninstall)
 
                         Button(L10n.string("pane.footer.uninstallButton"), role: .destructive) {
                             model.pendingConfirmation = .uninstall
@@ -400,7 +467,7 @@ struct RecognizeMePrefPaneView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .scrollDisabled(true)
+        .scrollDisabled(layoutState.isInnerScrollDisabled)
         .onScrollGeometryChange(for: CGFloat.self) { geo in
             geo.contentSize.height
         } action: { _, newHeight in
@@ -542,6 +609,12 @@ struct RecognizeMePrefPaneView: View {
         if value <= 90 { return 60 }
         if value >= 210 { return 300 }
         return 120
+    }
+
+    private func roundedReauthTimeoutBucket(_ value: TimeInterval) -> TimeInterval {
+        guard value.isFinite, value > 0 else { return 0 }
+        let presets: [TimeInterval] = [900, 1800, 2700, 3600, 14400]
+        return presets.min(by: { abs($0 - value) < abs($1 - value) }) ?? 2700
     }
 }
 

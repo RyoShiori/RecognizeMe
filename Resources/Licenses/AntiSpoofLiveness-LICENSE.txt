@@ -1,0 +1,45 @@
+NON-COMMERCIAL RESEARCH USE LICENSE (MODEL WEIGHTS)
+
+Copyright (c) 2026 RecognizeMe / Ryo (RyouDYFZ)
+
+Scope of This License:
+This Non-Commercial Research Use License governs the `AntiSpoofLiveness` v1.0.0 model
+weights and compiled/exported model packages (`AntiSpoofLiveness.mlpackage`,
+`AntiSpoofLiveness_fp32.mlpackage`, and `manifest.json`), which are released strictly for
+NON-COMMERCIAL RESEARCH AND PERSONAL EDUCATIONAL USE ONLY.
+
+Note on Accompanying Scripts (`scripts/`):
+The Python training, calibration, export, and evaluation scripts under `scripts/` are
+separately licensed under the GNU General Public License v3.0 (`GPL-3.0-only`); see
+`scripts/LICENSE` and `LICENSES.md`. That GPL-3.0 grant applies solely to the script
+source code and does NOT extend to or override the non-commercial restrictions on the
+model weights.
+
+1. Upstream Dataset Attribution & Non-Commercial Restriction (CelebA-Spoof & ImageNet-1K):
+- Fine-tuning dataset: CelebA-Spoof (`ZhangYuanhan-AI/CelebA-Spoof`,
+  https://github.com/ZhangYuanhan-AI/CelebA-Spoof), which restricts use of its images
+  and derived data strictly to non-commercial research and educational purposes.
+- Backbone initialization: `tf_efficientnetv2_b0.in1k` pretrained on ImageNet-1K
+  (https://www.image-net.org/download.php, non-commercial research and educational terms).
+Any commercial use, redistribution for commercial gain, or deployment in commercial
+products or services is strictly prohibited unless separate commercial authorization is
+obtained from all upstream rights holders (or the weights are replaced with independently
+trained commercial-clear weights).
+
+2. Upstream Model Architecture Attribution (`Apache-2.0`):
+The exported CoreML graph incorporates the `tf_efficientnetv2_b0` network architecture
+and converted stem/backbone weights from `pytorch-image-models` (`timm`,
+https://github.com/huggingface/pytorch-image-models, Copyright (c) 2019-2024 Ross Wightman)
+derived from Google `automl/efficientnetv2` (https://github.com/google/automl/tree/master/efficientnetv2,
+Copyright 2021 Google LLC), licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). Modifications made for `AntiSpoofLiveness`:
+3-channel RGB stem summed into a 1-channel `[0, 255]` `/255` grayscale stem, appended
+256-d L2-normalized embedding head, `live_center` cosine projection, and Platt-calibrated
+`log_cosine` output port.
+
+3. Disclaimer of Warranty:
+THE MODEL AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR
+A PARTICULAR PURPOSE, SECURITY, OR NON-INFRINGEMENT. Known failure modes (including
+full-screen borderless HD monitor replay and hyper-realistic 3D silicone masks) are
+documented in `MODEL_CARD.md`.
