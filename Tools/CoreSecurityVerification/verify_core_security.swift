@@ -35,7 +35,7 @@ private nonisolated func check(_ condition: @autoclosure () -> Bool, _ message: 
     }
 }
 
-private final class LockedFlagBox: @unchecked Sendable {
+private nonisolated final class LockedFlagBox: @unchecked Sendable {
     var isLocked = false
     var isUIShown = false
     var isScreenSaver = false

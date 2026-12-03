@@ -140,12 +140,8 @@ private final class PrefPaneContainerView: NSView {
         self.initialContentHeight = initialHeight
         self.measuredContentHeight = initialHeight
 
-        let placeholderRoot = RecognizeMePrefPaneView(
-            model: model,
-            layoutState: layoutState,
-            onMeasuredHeightChange: { _ in }
-        )
-        let hosting = NSHostingView(rootView: placeholderRoot)
+        let rootView = RecognizeMePrefPaneView(model: model, layoutState: layoutState)
+        let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.sizingOptions = []
@@ -166,7 +162,7 @@ private final class PrefPaneContainerView: NSView {
             hosting.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        hosting.rootView = RecognizeMePrefPaneView(model: model, layoutState: layoutState) { [weak self] newHeight in
+        layoutState.onMeasuredHeightChange = { [weak self] newHeight in
             self?.handleMeasuredHeightChange(newHeight)
         }
     }
@@ -215,8 +211,7 @@ private final class PrefPaneContainerView: NSView {
         let probeView = NSHostingView(
             rootView: RecognizeMePrefPaneView(
                 model: model,
-                layoutState: probeLayoutState,
-                onMeasuredHeightChange: { _ in }
+                layoutState: probeLayoutState
             )
         )
         probeView.sizingOptions = []

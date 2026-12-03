@@ -33,10 +33,6 @@ nonisolated enum UniformCubicBSpline {
     /// Resting-state radial scale factor.
     static let restingStateScale: Double = 1.0
 
-    /// Compact and expanded radial scale constants.
-    static let compactStateScale: Double = 0.9874699711799622
-    static let expandedStateScale: Double = 1.4
-
     // MARK: - Quadrant Transforms
 
     /// `(sx, sy, isReversed)` transforms mapping the 9-point base arc to all four quadrants CCW.
@@ -146,45 +142,22 @@ nonisolated enum UniformCubicBSpline {
         (1.5 * diameter * stateScale) / radiusConstant
     }
 
-    /// Generates the 9 control points in math space (origin at center, +x right, +y up) for a quadrant.
-    static func controlPoints(
-        for quadrant: Quadrant,
-        diameter: Double,
-        stateScale: Double = restingStateScale
-    ) -> [CGPoint] {
-        let rho = controlPolygonRadius(diameter: diameter, stateScale: stateScale)
-        var points: [CGPoint] = []
-        points.reserveCapacity(controlPointsPerQuadrant)
-
-        for i in 0..<controlPointsPerQuadrant {
-            let theta = baseArcStartRad + Double(i) * angleStepRad
-            let x = quadrant.sx * rho * cos(theta)
-            let y = quadrant.sy * rho * sin(theta)
-            points.append(CGPoint(x: x, y: y))
-        }
-
-        if quadrant.isReversed {
-            points.reverse()
-        }
-        return points
-    }
-
-    /// Converts the 6 uniform cubic B-spline spans of a quadrant into exact equivalent cubic Bezier
-    /// segments, optionally rotated and trimmed in normalized quadrant parameter space `0...1`.
+    /// Evaluates the exact cubic Bezier spans of a quadrant without allocating an intermediate array.
     ///
     /// Exact basis identity for uniform cubic B-spline span `(P0, P1, P2, P3)`:
     /// - `Q0 = (1/6) P0 + (4/6) P1 + (1/6) P2`
     /// - `Q1 =            (4/6) P1 + (2/6) P2`
     /// - `Q2 =            (2/6) P1 + (4/6) P2`
     /// - `Q3 =            (1/6) P1 + (4/6) P2 + (1/6) P3`
-    static func bezierSegments(
+    static func forEachBezierSegment(
         for quadrant: Quadrant,
         diameter: Double,
         stateScale: Double = restingStateScale,
         rotationRadians: Double = 0.0,
         trimStart: Double = 0.0,
-        trimEnd: Double = 1.0
-    ) -> [CubicBezierSegment] {
+        trimEnd: Double = 1.0,
+        _ body: (CubicBezierSegment) -> Void
+    ) {
         let scale = diameter * stateScale
         let unitSpans = unitQuadrantBeziers[quadrant.rawValue]
         let hasRotation = rotationRadians != 0.0
@@ -207,9 +180,6 @@ nonisolated enum UniformCubicBSpline {
         let tStart = clampedStart * Double(spansPerQuadrant)
         let tEnd = clampedEnd * Double(spansPerQuadrant)
 
-        var segments: [CubicBezierSegment] = []
-        segments.reserveCapacity(spansPerQuadrant)
-
         for j in 0..<spansPerQuadrant {
             let spanStart = Double(j)
             let spanEnd = Double(j + 1)
@@ -223,14 +193,35 @@ nonisolated enum UniformCubicBSpline {
                 p3: transform(u.p3)
             )
             if isFullRange {
-                segments.append(full)
+                body(full)
             } else {
                 let localStart = max(0.0, tStart - spanStart)
                 let localEnd = min(1.0, tEnd - spanStart)
-                segments.append(full.trimmed(from: localStart, to: localEnd))
+                body(full.trimmed(from: localStart, to: localEnd))
             }
         }
+    }
 
+    /// Converts the 6 uniform cubic B-spline spans of a quadrant into exact equivalent cubic Bezier
+    /// segments, optionally rotated and trimmed in normalized quadrant parameter space `0...1`.
+    static func bezierSegments(
+        for quadrant: Quadrant,
+        diameter: Double,
+        stateScale: Double = restingStateScale,
+        rotationRadians: Double = 0.0,
+        trimStart: Double = 0.0,
+        trimEnd: Double = 1.0
+    ) -> [CubicBezierSegment] {
+        var segments: [CubicBezierSegment] = []
+        segments.reserveCapacity(spansPerQuadrant)
+        forEachBezierSegment(
+            for: quadrant,
+            diameter: diameter,
+            stateScale: stateScale,
+            rotationRadians: rotationRadians,
+            trimStart: trimStart,
+            trimEnd: trimEnd
+        ) { segments.append($0) }
         return segments
     }
 
@@ -244,18 +235,20 @@ nonisolated enum UniformCubicBSpline {
         trimStart: Double = 0.0,
         trimEnd: Double = 1.0
     ) -> Path {
-        let segments = bezierSegments(
-            for: quadrant,
-            diameter: diameter,
-            stateScale: stateScale,
-            rotationRadians: rotationRadians,
-            trimStart: trimStart,
-            trimEnd: trimEnd
-        )
-        return Path { path in
-            guard let first = segments.first else { return }
-            path.move(to: toCanvasPoint(first.p0, center: center))
-            for seg in segments {
+        Path { path in
+            var started = false
+            forEachBezierSegment(
+                for: quadrant,
+                diameter: diameter,
+                stateScale: stateScale,
+                rotationRadians: rotationRadians,
+                trimStart: trimStart,
+                trimEnd: trimEnd
+            ) { seg in
+                if !started {
+                    path.move(to: toCanvasPoint(seg.p0, center: center))
+                    started = true
+                }
                 path.addCurve(
                     to: toCanvasPoint(seg.p3, center: center),
                     control1: toCanvasPoint(seg.p1, center: center),
@@ -275,13 +268,12 @@ nonisolated enum UniformCubicBSpline {
         Path { path in
             var started = false
             for quadrant in Quadrant.allCases {
-                let segments = bezierSegments(
+                forEachBezierSegment(
                     for: quadrant,
                     diameter: diameter,
                     stateScale: stateScale,
                     rotationRadians: rotationRadians
-                )
-                for seg in segments {
+                ) { seg in
                     if !started {
                         path.move(to: toCanvasPoint(seg.p0, center: center))
                         started = true

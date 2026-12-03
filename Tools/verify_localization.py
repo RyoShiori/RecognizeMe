@@ -175,13 +175,8 @@ def verify_swift_sources(catalog_keys: set[str]):
     ui_literal_re = re.compile(
         r'\b(?:Text|Button|Toggle|Picker|LabeledContent|SecureField|confirmationDialog)\s*\(\s*"([^"]+)"'
         r'|\.help\s*\(\s*"([^"]+)"'
-        r'|NSMenuItem\s*\(\s*title:\s*"([^"]+)"'
         r'|window\.title\s*=\s*"([^"]+)"'
     )
-
-    ALLOWED_DIAGNOSTIC_LITERALS = {
-        "Step-0 Probe Active (L\\(options.spaceLevel))",
-    }
 
     for sf in swift_files:
         rel = sf.relative_to(REPO_ROOT)
@@ -210,8 +205,6 @@ def verify_swift_sources(catalog_keys: set[str]):
                 continue
             for m in ui_literal_re.finditer(line):
                 lit = next(g for g in m.groups() if g is not None)
-                if lit in ALLOWED_DIAGNOSTIC_LITERALS:
-                    continue
                 fail(f"{rel}:{idx}: hardcoded UI string literal {lit!r}")
 
     for k in sorted(catalog_keys - used_keys):

@@ -128,6 +128,24 @@ nonisolated final class FaceCropExtractor {
         marginRatio: Double,
         maxDimension: Int
     ) -> CGImage? {
+        extractCropWithLandmarks(
+            from: pixelBuffer,
+            faceBoundingBox: faceBoundingBox,
+            landmarkFace: nil,
+            marginRatio: marginRatio,
+            maxDimension: maxDimension
+        )?.image
+    }
+
+    /// Extracts the cropped face `CGImage` AND projects the already-detected full-frame 5-point landmarks
+    /// into the crop's top-left pixel coordinates so enrollment skips 25–45 redundant Vision landmark passes.
+    func extractCropWithLandmarks(
+        from pixelBuffer: CVPixelBuffer,
+        faceBoundingBox: CGRect,
+        landmarkFace: VNFaceObservation?,
+        marginRatio: Double,
+        maxDimension: Int
+    ) -> (image: CGImage, fivePoints: FivePointFaceLandmarks?)? {
         guard faceBoundingBox.width > 0.01, faceBoundingBox.height > 0.01 else {
             return nil
         }
@@ -164,10 +182,11 @@ nonisolated final class FaceCropExtractor {
             )
         }
 
+        var outputScale: CGFloat = 1.0
         let longestSide = max(cropped.extent.width, cropped.extent.height)
         if maxDimension > 0, longestSide > CGFloat(maxDimension) {
-            let scale = CGFloat(maxDimension) / longestSide
-            cropped = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            outputScale = CGFloat(maxDimension) / longestSide
+            cropped = cropped.transformed(by: CGAffineTransform(scaleX: outputScale, y: outputScale))
         }
 
         let renderRect = cropped.extent.integral
@@ -175,7 +194,54 @@ nonisolated final class FaceCropExtractor {
             return nil
         }
 
-        return ciContext.createCGImage(cropped, from: renderRect)
+        guard let cgImage = ciContext.createCGImage(cropped, from: renderRect) else {
+            return nil
+        }
+
+        var mappedFivePoints: FivePointFaceLandmarks?
+        if let landmarkFace,
+           let fullFramePts = FaceAligner.extractFivePoints(
+               from: landmarkFace,
+               imageWidth: Int(extent.width.rounded()),
+               imageHeight: Int(extent.height.rounded())
+           ) {
+            let fullH = Double(extent.height)
+            let cropMinX = Double(expandedRect.minX)
+            let cropMinY = Double(expandedRect.minY)
+            let renderMinX = Double(renderRect.minX)
+            let renderMinY = Double(renderRect.minY)
+            let scale = Double(outputScale)
+            let outH = Double(cgImage.height)
+
+            func mapPoint(_ p: CGPoint) -> CGPoint {
+                let bx = Double(p.x) - cropMinX
+                let by = (fullH - Double(p.y)) - cropMinY
+                let outX = bx * scale - renderMinX
+                let outYBottom = by * scale - renderMinY
+                return CGPoint(x: outX, y: outH - outYBottom)
+            }
+
+            let leftEye = mapPoint(fullFramePts.leftEye)
+            let rightEye = mapPoint(fullFramePts.rightEye)
+            let noseTip = mapPoint(fullFramePts.noseTip)
+            let leftMouth = mapPoint(fullFramePts.leftMouth)
+            let rightMouth = mapPoint(fullFramePts.rightMouth)
+
+            let interocular = hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y)
+            let eyeMidY = (leftEye.y + rightEye.y) * 0.5
+            let mouthMidY = (leftMouth.y + rightMouth.y) * 0.5
+            if interocular >= 6.0 && mouthMidY > eyeMidY {
+                mappedFivePoints = FivePointFaceLandmarks(
+                    leftEye: leftEye,
+                    rightEye: rightEye,
+                    noseTip: noseTip,
+                    leftMouth: leftMouth,
+                    rightMouth: rightMouth
+                )
+            }
+        }
+
+        return (cgImage, mappedFivePoints)
     }
 
     // MARK: - 2. Mac Ambient Lighting Measurement (Direct ALS with Automatic EXIF Fallback)

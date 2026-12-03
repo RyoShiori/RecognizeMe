@@ -17,22 +17,30 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import Synchronization
 import Vision
 
-/// 5-point facial landmarks in top-left-origin pixel coordinates of the source image.
-nonisolated struct FivePointFaceLandmarks: Equatable, Sendable {
-    let leftEye: CGPoint
-    let rightEye: CGPoint
-    let noseTip: CGPoint
-    let leftMouth: CGPoint
-    let rightMouth: CGPoint
-
-    var asArray: [CGPoint] {
-        [leftEye, rightEye, noseTip, leftMouth, rightMouth]
-    }
-}
-
 nonisolated final class FaceAligner: @unchecked Sendable {
+    private struct VisionRequests: @unchecked Sendable {
+        let rectRequest: VNDetectFaceRectanglesRequest = {
+            let req = VNDetectFaceRectanglesRequest()
+            req.revision = VNDetectFaceRectanglesRequestRevision3
+            return req
+        }()
+        let landmarksRequest: VNDetectFaceLandmarksRequest = {
+            let req = VNDetectFaceLandmarksRequest()
+            req.revision = VNDetectFaceLandmarksRequestRevision3
+            return req
+        }()
+        let qualityRequest = VNDetectFaceCaptureQualityRequest()
+    }
+
+    private struct ObservationBox: @unchecked Sendable {
+        let observation: VNFaceObservation?
+        let quality: Double?
+        let faceCount: Int
+    }
+
     /// Standard InsightFace / ArcFace / AdaFace 5-point template in 112x112 top-left pixel coordinates.
     static let arcFaceTemplate112: [CGPoint] = [
         CGPoint(x: 38.2946, y: 51.6963), // left eye (viewer's left)
@@ -45,13 +53,7 @@ nonisolated final class FaceAligner: @unchecked Sendable {
     private static let grayColorSpace: CGColorSpace = CGColorSpaceCreateDeviceGray()
 
     private let ciContext: CIContext
-    private let visionLock = NSLock()
-    private let landmarksRequest: VNDetectFaceLandmarksRequest = {
-        let req = VNDetectFaceLandmarksRequest()
-        req.revision = VNDetectFaceLandmarksRequestRevision3
-        return req
-    }()
-    private let qualityRequest = VNDetectFaceCaptureQualityRequest()
+    private let visionRequests = Mutex<VisionRequests>(VisionRequests())
 
     init() {
         self.ciContext = CIContext(options: [
@@ -102,53 +104,82 @@ nonisolated final class FaceAligner: @unchecked Sendable {
         )
     }
 
-    /// Runs `VNDetectFaceLandmarksRequest` rev 3 on a standalone `CGImage` reusing the persistent request instance.
+    /// Two-stage primary face landmark detection: locates the largest face rectangle first so
+    /// 76-point landmarks run strictly on the primary subject instead of small background faces.
     func detectPrimaryFaceWithLandmarks(in image: CGImage) -> VNFaceObservation? {
-        visionLock.withLock {
-            landmarksRequest.inputFaceObservations = nil
+        visionRequests.withLock { reqs -> ObservationBox in
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
             do {
-                try handler.perform([landmarksRequest])
+                try handler.perform([reqs.rectRequest])
             } catch {
-                return nil
+                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
             }
-            guard let faces = landmarksRequest.results, !faces.isEmpty else { return nil }
-            return faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) })
-        }
+            guard let faces = reqs.rectRequest.results,
+                  let primaryRect = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) else {
+                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
+            }
+            reqs.landmarksRequest.inputFaceObservations = [primaryRect]
+            do {
+                try handler.perform([reqs.landmarksRequest])
+            } catch {
+                return ObservationBox(observation: primaryRect, quality: nil, faceCount: faces.count)
+            }
+            return ObservationBox(
+                observation: reqs.landmarksRequest.results?.first ?? primaryRect,
+                quality: nil,
+                faceCount: faces.count
+            )
+        }.observation
     }
 
-    /// Runs landmarks + capture quality in a SINGLE shared `VNImageRequestHandler` so Vision reuses
-    /// the same image pyramid and skips duplicate face detection.
+    /// Two-stage primary face detection + batched `[landmarks, captureQuality]` in a SINGLE shared
+    /// `VNImageRequestHandler` so Vision reuses the image pyramid and runs landmarks/quality strictly
+    /// on the single largest face.
     func detectPrimaryFaceWithLandmarksAndQuality(
         in image: CGImage
     ) -> (observation: VNFaceObservation, captureQuality: Double?)? {
-        visionLock.withLock {
-            landmarksRequest.inputFaceObservations = nil
+        guard let result = detectPrimaryFaceWithLandmarksQualityAndCount(in: image) else {
+            return nil
+        }
+        return (result.observation, result.captureQuality)
+    }
+
+    /// Two-stage primary face detection + batched `[landmarks, captureQuality]` plus total detected
+    /// face count in a SINGLE shared `VNImageRequestHandler` so single-person evolution gates can
+    /// invalidate the active update window immediately when a second person appears in frame.
+    func detectPrimaryFaceWithLandmarksQualityAndCount(
+        in image: CGImage
+    ) -> (observation: VNFaceObservation, captureQuality: Double?, detectedFaceCount: Int)? {
+        let box = visionRequests.withLock { reqs -> ObservationBox in
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
             do {
-                try handler.perform([landmarksRequest])
+                try handler.perform([reqs.rectRequest])
             } catch {
-                return nil
+                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
             }
-            guard let faces = landmarksRequest.results,
-                  let primary = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) else {
-                return nil
+            guard let faces = reqs.rectRequest.results,
+                  let primaryRect = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) else {
+                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
             }
+            let faceCount = faces.count
 
-            if let existingQuality = primary.faceCaptureQuality {
-                return (primary, Double(existingQuality))
-            }
+            reqs.landmarksRequest.inputFaceObservations = [primaryRect]
+            reqs.qualityRequest.inputFaceObservations = [primaryRect]
+            _ = try? handler.perform([reqs.landmarksRequest, reqs.qualityRequest])
 
-            qualityRequest.inputFaceObservations = [primary]
+            let observation = reqs.landmarksRequest.results?.first ?? primaryRect
             let quality: Double?
-            if (try? handler.perform([qualityRequest])) != nil,
-               let q = qualityRequest.results?.first?.faceCaptureQuality {
+            if let q = reqs.qualityRequest.results?.first?.faceCaptureQuality {
                 quality = Double(q)
+            } else if let existing = observation.faceCaptureQuality {
+                quality = Double(existing)
             } else {
                 quality = nil
             }
-            return (primary, quality)
+            return ObservationBox(observation: observation, quality: quality, faceCount: faceCount)
         }
+        guard let observation = box.observation else { return nil }
+        return (observation, box.quality, box.faceCount)
     }
 
     /// Evaluates capture quality for a precomputed `VNFaceObservation` using the persistent Vision request.
@@ -156,11 +187,11 @@ nonisolated final class FaceAligner: @unchecked Sendable {
         if let existing = observation.faceCaptureQuality {
             return Double(existing)
         }
-        return visionLock.withLock {
-            qualityRequest.inputFaceObservations = [observation]
+        return visionRequests.withLock { reqs in
+            reqs.qualityRequest.inputFaceObservations = [observation]
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-            guard (try? handler.perform([qualityRequest])) != nil,
-                  let q = qualityRequest.results?.first?.faceCaptureQuality else {
+            guard (try? handler.perform([reqs.qualityRequest])) != nil,
+                  let q = reqs.qualityRequest.results?.first?.faceCaptureQuality else {
                 return nil
             }
             return Double(q)

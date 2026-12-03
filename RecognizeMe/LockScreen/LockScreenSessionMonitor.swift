@@ -16,6 +16,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import notify
+import Synchronization
 
 nonisolated struct LockScreenSessionSnapshot: Equatable, Sendable {
     let isSessionLocked: Bool
@@ -48,20 +49,20 @@ final class LockScreenSessionMonitor {
     var onChange: Handler?
 
     private var isMonitoring = false
+    private var isDisplayAsleep = false
     nonisolated(unsafe) private var distributedObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var notifyPushTokens: [Int32] = []
     nonisolated(unsafe) private var debounceWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var followUpRecalibrateWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var calibrationTimer: Timer?
-    private var calibrationTimerIsLockedCadence: Bool?
+    private var isLockedTimerRunning = false
     /// Monotonic timestamp when `CGSSessionScreenIsLocked` first flipped to `false` while waiting for
     /// `loginwindow` to tear down the Lock UI (`screenLockUIIsShowing -> 0`).
     private var sessionUnlockedSinceMediaTime: CFTimeInterval?
 
-    /// Low-power fallback cadence when unlocked (lock events arrive immediately via DistributedNotificationCenter).
-    private static let unlockedCalibrationInterval: TimeInterval = 5.0
-    private static let unlockedCalibrationTolerance: TimeInterval = 1.5
-    /// Tighter safety cadence while locked so a dropped unlock notification never leaves a lingering panel.
+    /// Tighter safety cadence while locked & display-awake so a dropped unlock notification never leaves a lingering panel.
+    /// While unlocked or during display sleep, zero periodic timer wakeups occur (Darwin `notifyd` + DNC push instead).
     private static let lockedCalibrationInterval: TimeInterval = 0.25
     private static let lockedCalibrationTolerance: TimeInterval = 0.05
     /// Single bounded retry when a notification arrives slightly ahead of WindowServer state propagation.
@@ -77,7 +78,7 @@ final class LockScreenSessionMonitor {
         unlockDebounce: TimeInterval = 0.08,
         deferInitialQuery: Bool = false,
         sessionLockedProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.queryCGSessionIsLocked() },
-        lockUIShowingProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.queryLockUIIsShowing() },
+        lockUIShowingProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.queryLockUIIsShowingAssumingLocked() },
         screenSaverRunningProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.isSystemScreenSaverRunning() }
     ) {
         self.lockDebounceInterval = lockDebounce
@@ -98,6 +99,9 @@ final class LockScreenSessionMonitor {
         debounceWorkItem?.cancel()
         followUpRecalibrateWorkItem?.cancel()
         calibrationTimer?.invalidate()
+        for token in notifyPushTokens {
+            _ = notify_cancel(token)
+        }
         let dnc = DistributedNotificationCenter.default()
         for token in distributedObservers {
             dnc.removeObserver(token)
@@ -122,35 +126,47 @@ final class LockScreenSessionMonitor {
         return false
     }
 
-    nonisolated private static let notifyTokenLock = NSLock()
-    nonisolated(unsafe) private static var cachedNotifyTokens: [String: Int32] = [:]
+    nonisolated private static let cachedNotifyTokens = Mutex<[String: Int32]>([:])
 
     /// Reads a Darwin `notifyd` boolean state key published by `loginwindow`'s `SessionAgentNotificationCenter`,
     /// reusing a long-lived shared-memory registration token per key to avoid Mach IPC churn during lock polling.
     nonisolated private static func queryNotifyBool(_ name: String) -> Bool? {
-        let token: Int32? = notifyTokenLock.withLock {
-            if let existing = cachedNotifyTokens[name] {
+        let token: Int32? = cachedNotifyTokens.withLock { tokens in
+            if let existing = tokens[name] {
                 return existing
             }
             var newToken: Int32 = 0
             guard notify_register_check(name, &newToken) == NOTIFY_STATUS_OK else {
                 return nil
             }
-            cachedNotifyTokens[name] = newToken
+            tokens[name] = newToken
             return newToken
         }
         guard let token else { return nil }
         var state: UInt64 = 0
         guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else {
-            notifyTokenLock.withLock {
-                if cachedNotifyTokens[name] == token {
+            cachedNotifyTokens.withLock { tokens in
+                if tokens[name] == token {
                     _ = notify_cancel(token)
-                    cachedNotifyTokens.removeValue(forKey: name)
+                    tokens.removeValue(forKey: name)
                 }
             }
             return nil
         }
         return state != 0
+    }
+
+    /// Ground-truth query indicating whether `loginwindow` has raised the Lock UI assuming the caller
+    /// already confirmed `CGSSessionScreenIsLocked == true` (avoids redundant WindowServer dictionary IPC).
+    nonisolated static func queryLockUIIsShowingAssumingLocked() -> Bool {
+        // Only treat `screenLockUIIsShowing == 0` as authoritative when the SessionAgent
+        // notify namespace confirms `screenIsLocked == 1` (future-proof fallback if Apple
+        // ever renames these keys on a later macOS release).
+        if queryNotifyBool(screenIsLockedNotifyKey) == true,
+           let uiShowing = queryNotifyBool(screenLockUIIsShowingNotifyKey) {
+            return uiShowing
+        }
+        return true
     }
 
     /// Ground-truth query indicating whether `loginwindow` has actually raised the Lock UI
@@ -163,14 +179,7 @@ final class LockScreenSessionMonitor {
         guard queryCGSessionIsLocked() else {
             return false
         }
-        // Only treat `screenLockUIIsShowing == 0` as authoritative when the SessionAgent
-        // notify namespace confirms `screenIsLocked == 1` (future-proof fallback if Apple
-        // ever renames these keys on a later macOS release).
-        if queryNotifyBool(screenIsLockedNotifyKey) == true,
-           let uiShowing = queryNotifyBool(screenLockUIIsShowingNotifyKey) {
-            return uiShowing
-        }
-        return true
+        return queryLockUIIsShowingAssumingLocked()
     }
 
     /// Checks whether the SIP-protected macOS ScreenSaver host process is currently running.
@@ -214,7 +223,35 @@ final class LockScreenSessionMonitor {
             distributedObservers.append(token)
         }
 
+        // Darwin `notifyd` push observers for zero-wakeup detection when unlocked.
+        for key in [Self.screenIsLockedNotifyKey, Self.screenLockUIIsShowingNotifyKey] {
+            var token: Int32 = 0
+            let status = notify_register_dispatch(key, &token, .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recalibrateNow()
+                }
+            }
+            if status == NOTIFY_STATUS_OK {
+                notifyPushTokens.append(token)
+            }
+        }
+
         let wsnc = NSWorkspace.shared.notificationCenter
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification,
+        ]
+        for name in sleepNames {
+            let token = wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isDisplayAsleep = true
+                    self.updateCalibrationTimerCadence(isLocked: self.snapshot.shouldPresentLockIsland)
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
         let wakeNames: [Notification.Name] = [
             NSWorkspace.screensDidWakeNotification,
             NSWorkspace.didWakeNotification,
@@ -223,12 +260,16 @@ final class LockScreenSessionMonitor {
         for name in wakeNames {
             let token = wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.recalibrateNow()
+                    guard let self else { return }
+                    self.isDisplayAsleep = false
+                    self.recalibrateNow()
+                    self.updateCalibrationTimerCadence(isLocked: self.snapshot.shouldPresentLockIsland)
                 }
             }
             workspaceObservers.append(token)
         }
 
+        isDisplayAsleep = false
         recalibrateNow()
         updateCalibrationTimerCadence(isLocked: snapshot.shouldPresentLockIsland)
     }
@@ -236,6 +277,7 @@ final class LockScreenSessionMonitor {
     func stop() {
         guard isMonitoring else { return }
         isMonitoring = false
+        isDisplayAsleep = false
 
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
@@ -243,8 +285,13 @@ final class LockScreenSessionMonitor {
         followUpRecalibrateWorkItem = nil
         calibrationTimer?.invalidate()
         calibrationTimer = nil
-        calibrationTimerIsLockedCadence = nil
+        isLockedTimerRunning = false
         sessionUnlockedSinceMediaTime = nil
+
+        for token in notifyPushTokens {
+            _ = notify_cancel(token)
+        }
+        notifyPushTokens.removeAll()
 
         let dnc = DistributedNotificationCenter.default()
         for token in distributedObservers {
@@ -305,18 +352,19 @@ final class LockScreenSessionMonitor {
     }
 
     private func updateCalibrationTimerCadence(isLocked: Bool) {
-        guard isMonitoring, calibrationTimerIsLockedCadence != isLocked else { return }
-        calibrationTimerIsLockedCadence = isLocked
+        let shouldRunTimer = isMonitoring && isLocked && !isDisplayAsleep
+        guard shouldRunTimer != isLockedTimerRunning else { return }
+        isLockedTimerRunning = shouldRunTimer
         calibrationTimer?.invalidate()
+        calibrationTimer = nil
 
-        let interval = isLocked ? Self.lockedCalibrationInterval : Self.unlockedCalibrationInterval
-        let tolerance = isLocked ? Self.lockedCalibrationTolerance : Self.unlockedCalibrationTolerance
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        guard shouldRunTimer else { return }
+        let timer = Timer(timeInterval: Self.lockedCalibrationInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.recalibrateNow()
             }
         }
-        timer.tolerance = tolerance
+        timer.tolerance = Self.lockedCalibrationTolerance
         RunLoop.main.add(timer, forMode: .common)
         calibrationTimer = timer
     }

@@ -75,8 +75,8 @@ final class LockScreenIslandPanelController {
 
     private var primaryPanel: NonActivatingLockPanel?
     private var companionPanel: NonActivatingLockPanel?
-    private var primaryHost: NSHostingView<AnyView>?
-    private var companionHost: NSHostingView<AnyView>?
+    private var primaryHost: NSView?
+    private var companionHost: NSView?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
     private var currentMetrics: LockScreenIslandMetrics
     private var isUsingExpandedFrame: Bool = false
@@ -147,8 +147,8 @@ final class LockScreenIslandPanelController {
         if primaryPanel == nil || companionPanel == nil {
             buildPanels(
                 frame: targetFrame,
-                backdropRoot: AnyView(backdrop()),
-                foregroundRoot: AnyView(foreground())
+                backdropRoot: backdrop(),
+                foregroundRoot: foreground()
             )
         }
 
@@ -205,8 +205,8 @@ final class LockScreenIslandPanelController {
         if primaryPanel == nil || companionPanel == nil {
             buildPanels(
                 frame: targetFrame,
-                backdropRoot: AnyView(backdrop()),
-                foregroundRoot: AnyView(foreground())
+                backdropRoot: backdrop(),
+                foregroundRoot: foreground()
             )
         } else {
             applyExactFrame(targetFrame)
@@ -370,10 +370,10 @@ final class LockScreenIslandPanelController {
         isUsingExpandedFrame ? metrics.expandedPanelWindowFrame : metrics.panelWindowFrame
     }
 
-    private func buildPanels(
+    private func buildPanels<Backdrop: View, Foreground: View>(
         frame: CGRect,
-        backdropRoot: AnyView,
-        foregroundRoot: AnyView
+        backdropRoot: Backdrop,
+        foregroundRoot: Foreground
     ) {
         // Primary silhouette panel uses standard WindowServer window shadow (`hasShadow = true`, Report 67 §2);
         // companion foreground glyph panel disables window shadow (`hasShadow = false`) so glyphs do not double-cast.
@@ -441,7 +441,7 @@ final class LockScreenIslandPanelController {
         return panel
     }
 
-    private func makeHostView(rootView: AnyView, size: CGSize) -> NSHostingView<AnyView> {
+    private func makeHostView<Content: View>(rootView: Content, size: CGSize) -> NSHostingView<Content> {
         let host = NSHostingView(rootView: rootView)
         // Critical: prevent NSHostingView from installing min/max/intrinsic window sizing constraints
         // that fight `panel.setFrame` and cause a first-frame vertical/horizontal jump on lock screen!

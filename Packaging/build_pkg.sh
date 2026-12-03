@@ -13,7 +13,7 @@
 #   bash Packaging/build_pkg.sh [options]
 #
 # Options:
-#   --version <ver>      Override MARKETING_VERSION (default: Xcode project setting)
+#   --version <ver>      Override MARKETING_VERSION (default: latest git v* release tag, else Xcode project setting)
 #   --build <num>        Override CFBundleVersion / build number (default: timestamp YYYYMMDDHHMM)
 #   --pkg-name <file>    Override output PKG filename (default: RecognizeMe-<version>.pkg)
 #   --no-xcode-signing   Skip Xcode automatic signing during compile (auto-enabled when DEVELOPER_ID_APP is set)
@@ -156,6 +156,23 @@ OUT_DIR="${RECOGNIZEME_PKG_OUT_DIR:-$ROOT/build}"
 # upgrade detection & SMAppService finalization without colliding on identical CFBundleVersion.
 BUILD_NUM="${OVERRIDE_BUILD:-$(date +%Y%m%d%H%M)}"
 
+# Resolve MARKETING_VERSION: explicit --version (used by GitHub Release CI) > latest git v* release tag > Xcode project default.
+RESOLVED_VERSION="$OVERRIDE_VERSION"
+VERSION_SOURCE="explicit --version"
+if [ -z "$RESOLVED_VERSION" ]; then
+    GIT_TAG="$(git -C "$ROOT" describe --tags --abbrev=0 --match '[vV][0-9]*' 2>/dev/null || true)"
+    if [ -n "$GIT_TAG" ]; then
+        TAG_VERSION_RAW="${GIT_TAG#[vV]}"
+        if [[ "$TAG_VERSION_RAW" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)([-+.][0-9A-Za-z.-]+)?$ ]]; then
+            RESOLVED_VERSION="${BASH_REMATCH[1]}"
+            VERSION_SOURCE="git tag $GIT_TAG"
+        fi
+    fi
+fi
+if [ -z "$RESOLVED_VERSION" ]; then
+    VERSION_SOURCE="Xcode project default"
+fi
+
 cleanup_build_root() {
     if [ "$KEEP_BUILD_DIR" -eq 0 ] && [ -n "${BUILD_ROOT:-}" ] && [ -d "$BUILD_ROOT" ]; then
         rm -rf "$BUILD_ROOT"
@@ -173,8 +190,8 @@ mkdir -p "$DERIVED_DATA" "$STAGE_APP" "$STAGE_PREFPANE" "$STAGE_RESOURCES" "$SCR
 XCODEBUILD_ARGS=(
   "CURRENT_PROJECT_VERSION=$BUILD_NUM"
 )
-if [ -n "$OVERRIDE_VERSION" ]; then
-    XCODEBUILD_ARGS+=("MARKETING_VERSION=$OVERRIDE_VERSION")
+if [ -n "$RESOLVED_VERSION" ]; then
+    XCODEBUILD_ARGS+=("MARKETING_VERSION=$RESOLVED_VERSION")
 fi
 if [ "$NO_XCODE_SIGNING" -eq 1 ] || [ -n "${DEVELOPER_ID_APP:-}" ]; then
     XCODEBUILD_ARGS+=(
@@ -205,7 +222,7 @@ run_xcodebuild() {
     fi
 }
 
-echo "==> [1/6] Building Release RecognizeMe.app & RecognizeMe.prefPane (build $BUILD_NUM)..."
+echo "==> [1/6] Building Release RecognizeMe.app & RecognizeMe.prefPane (version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
 # RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while
 # RecognizeMeSettings does not link Sparkle and retains arm64 + arm64e pointer authentication.
 run_xcodebuild RecognizeMe "arm64"
@@ -263,6 +280,14 @@ PANE_LABEL=$(/usr/libexec/PlistBuddy -c "Print :NSPrefPaneIconLabel" "$PREFPANE_
 
 if [ "$APP_SHORT_VER" != "$PANE_SHORT_VER" ] || [ "$APP_BUILD_VER" != "$PANE_BUILD_VER" ]; then
     echo "ERROR: Version mismatch! App=${APP_SHORT_VER}(${APP_BUILD_VER}) vs PrefPane=${PANE_SHORT_VER}(${PANE_BUILD_VER})" >&2
+    exit 1
+fi
+if [ -n "$RESOLVED_VERSION" ] && [ "$APP_SHORT_VER" != "$RESOLVED_VERSION" ]; then
+    echo "ERROR: Built CFBundleShortVersionString '$APP_SHORT_VER' does not match resolved version '$RESOLVED_VERSION' ($VERSION_SOURCE)" >&2
+    exit 1
+fi
+if [ "$APP_BUILD_VER" != "$BUILD_NUM" ]; then
+    echo "ERROR: Built CFBundleVersion '$APP_BUILD_VER' does not match requested build '$BUILD_NUM'" >&2
     exit 1
 fi
 if [ "$PANE_PKG_TYPE" != "BNDL" ] || [ "$PANE_PRINCIPAL" != "RecognizeMePrefPane" ]; then

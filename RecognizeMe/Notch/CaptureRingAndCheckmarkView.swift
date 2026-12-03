@@ -91,15 +91,14 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
         let rot = presentation.rotationDegrees
         let pad = max(0.0, presentation.segmentGapDegrees)
 
-        let fills: [Double] = [
-            max(0.0, min(1.0, presentation.fillTop)),
-            max(0.0, min(1.0, presentation.fillRight)),
-            max(0.0, min(1.0, presentation.fillBottom)),
-            max(0.0, min(1.0, presentation.fillLeft)),
-        ]
-        let minFill = fills.min() ?? 0.0
-        let maxFill = fills.max() ?? 0.0
-        let avgFill = (fills[0] + fills[1] + fills[2] + fills[3]) * 0.25
+        let f0 = max(0.0, min(1.0, presentation.fillTop))
+        let f1 = max(0.0, min(1.0, presentation.fillRight))
+        let f2 = max(0.0, min(1.0, presentation.fillBottom))
+        let f3 = max(0.0, min(1.0, presentation.fillLeft))
+        let fills = (f0, f1, f2, f3)
+        let minFill = min(min(f0, f1), min(f2, f3))
+        let maxFill = max(max(f0, f1), max(f2, f3))
+        let avgFill = (f0 + f1 + f2 + f3) * 0.25
 
         // Partition segments into mutually disjoint subsets so strictly ONE glass layer covers every pixel
         // AND every layer stays inside `GlassEffectContainer` (preventing WindowServer dark backing transitions!):
@@ -158,6 +157,25 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
         }
     }
 
+    private static func fillValue(_ segment: RingSegment, in fills: (Double, Double, Double, Double)) -> Double {
+        switch segment {
+        case .top: return fills.0
+        case .right: return fills.1
+        case .bottom: return fills.2
+        case .left: return fills.3
+        }
+    }
+
+    private static func masks(for fills: (Double, Double, Double, Double)) -> (clear: RingSegmentMask, filled: RingSegmentMask) {
+        var clear: RingSegmentMask = []
+        var filled: RingSegmentMask = []
+        if fills.0 <= 0.01 { clear.insert(.top) } else if fills.0 >= 0.99 { filled.insert(.top) }
+        if fills.1 <= 0.01 { clear.insert(.right) } else if fills.1 >= 0.99 { filled.insert(.right) }
+        if fills.2 <= 0.01 { clear.insert(.bottom) } else if fills.2 >= 0.99 { filled.insert(.bottom) }
+        if fills.3 <= 0.01 { clear.insert(.left) } else if fills.3 >= 0.99 { filled.insert(.left) }
+        return (clear, filled)
+    }
+
     @available(macOS 26.0, *)
     @ViewBuilder
     private func liquidGlassRing(
@@ -165,7 +183,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
         lineWidth w: CGFloat,
         rotationDegrees rot: Double,
         padDegrees pad: Double,
-        fills: [Double],
+        fills: (Double, Double, Double, Double),
         avgFill: Double,
         usesUnifiedSingleShape: Bool
     ) -> some View {
@@ -175,7 +193,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                     rotationDegrees: rot,
                     padDegrees: pad,
                     lineWidth: w,
-                    segmentMask: [true, true, true, true]
+                    segmentMask: .all
                 )
                 let tintAlpha = Self.maxGlassTintOpacity * avgFill
                 let glassStyle: Glass = tintAlpha > 0.001
@@ -192,14 +210,11 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                         y: 2.0 * avgFill
                     )
             } else {
-                let clearMask = fills.map { $0 <= 0.01 }
-                let filledMask = fills.map { $0 >= 0.99 }
-                let hasClear = clearMask.contains(true)
-                let hasFilled = filledMask.contains(true)
+                let (clearMask, filledMask) = Self.masks(for: fills)
 
                 ZStack {
                     // Disjoint pure-transparent unrecognized segments.
-                    if hasClear {
+                    if !clearMask.isEmpty {
                         let clearShape = UnifiedRingGlassShape(
                             rotationDegrees: rot,
                             padDegrees: pad,
@@ -212,7 +227,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                     }
 
                     // Disjoint fully-recognized blue Liquid Glass segments.
-                    if hasFilled {
+                    if !filledMask.isEmpty {
                         let filledShape = UnifiedRingGlassShape(
                             rotationDegrees: rot,
                             padDegrees: pad,
@@ -230,7 +245,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
 
                     // Any segment currently mid-bloom (`0.01 < f < 0.99`): smooth tint transition.
                     ForEach(RingSegment.allCases) { segment in
-                        let f = fills[segment.rawValue]
+                        let f = Self.fillValue(segment, in: fills)
                         if f > 0.01 && f < 0.99 {
                             let segArc = StrokedCircleArc(
                                 startDegrees: segment.baseStartDegrees + rot + pad,
@@ -260,7 +275,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
         lineWidth w: CGFloat,
         rotationDegrees rot: Double,
         padDegrees pad: Double,
-        fills: [Double],
+        fills: (Double, Double, Double, Double),
         avgFill: Double,
         usesUnifiedSingleShape: Bool
     ) -> some View {
@@ -270,16 +285,13 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                     rotationDegrees: rot,
                     padDegrees: pad,
                     lineWidth: w,
-                    segmentMask: [true, true, true, true]
+                    segmentMask: .all
                 )
                 legacyGlassShape(unifiedShape, diameter: d, fill: avgFill)
             } else {
-                let clearMask = fills.map { $0 <= 0.01 }
-                let filledMask = fills.map { $0 >= 0.99 }
-                let hasClear = clearMask.contains(true)
-                let hasFilled = filledMask.contains(true)
+                let (clearMask, filledMask) = Self.masks(for: fills)
 
-                if hasClear {
+                if !clearMask.isEmpty {
                     let clearShape = UnifiedRingGlassShape(
                         rotationDegrees: rot,
                         padDegrees: pad,
@@ -289,7 +301,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                     legacyGlassShape(clearShape, diameter: d, fill: 0.0)
                 }
 
-                if hasFilled {
+                if !filledMask.isEmpty {
                     let filledShape = UnifiedRingGlassShape(
                         rotationDegrees: rot,
                         padDegrees: pad,
@@ -300,7 +312,7 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
                 }
 
                 ForEach(RingSegment.allCases) { segment in
-                    let f = fills[segment.rawValue]
+                    let f = Self.fillValue(segment, in: fills)
                     if f > 0.01 && f < 0.99 {
                         let segArc = StrokedCircleArc(
                             startDegrees: segment.baseStartDegrees + rot + pad,
@@ -357,6 +369,21 @@ private struct AnimatableCaptureRingLayer: View, Animatable {
 
 // MARK: - Unified True-Circle / Boolean-Union Ring Shape & Individual Arc Shape
 
+/// Zero-allocation bitmask over the 4 cardinal `RingSegment`s.
+nonisolated struct RingSegmentMask: OptionSet, Hashable, Sendable {
+    let rawValue: UInt8
+
+    static let top = RingSegmentMask(rawValue: 1 << 0)
+    static let right = RingSegmentMask(rawValue: 1 << 1)
+    static let bottom = RingSegmentMask(rawValue: 1 << 2)
+    static let left = RingSegmentMask(rawValue: 1 << 3)
+    static let all: RingSegmentMask = [.top, .right, .bottom, .left]
+
+    func contains(_ segment: RingSegment) -> Bool {
+        contains(RingSegmentMask(rawValue: 1 << UInt8(segment.rawValue)))
+    }
+}
+
 /// Single closed `Shape` passed to `.glassEffect(_:in:)`:
 /// - When all 4 segments are active and `padDegrees <= 0.02`: returns ONE true mathematical 360° stroked `Circle`
 ///   (zero 4-piece gluing, zero overlap, zero seam!).
@@ -365,14 +392,14 @@ nonisolated struct UnifiedRingGlassShape: Shape {
     var rotationDegrees: Double
     var padDegrees: Double
     var lineWidth: CGFloat
-    var segmentMask: [Bool] = [true, true, true, true]
+    var segmentMask: RingSegmentMask = .all
 
     func path(in rect: CGRect) -> Path {
         let radius = max(1.0, min(rect.width, rect.height) * 0.5 - lineWidth * 0.5)
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let strokeStyle = StrokeStyle(lineWidth: lineWidth, lineCap: .round)
 
-        let allFourActive = segmentMask.count == 4 && segmentMask[0] && segmentMask[1] && segmentMask[2] && segmentMask[3]
+        let allFourActive = (segmentMask == .all)
 
         if padDegrees <= 0.02 && allFourActive {
             let circleRect = CGRect(
@@ -403,7 +430,7 @@ nonisolated struct UnifiedRingGlassShape: Shape {
 
         var combined = Path()
         var hasAny = false
-        for segment in RingSegment.allCases where segmentMask[segment.rawValue] {
+        for segment in RingSegment.allCases where segmentMask.contains(segment) {
             var centerline = Path()
             centerline.addArc(
                 center: center,

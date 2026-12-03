@@ -601,11 +601,25 @@ nonisolated struct LAUIBreathingSample: Equatable, Sendable {
     let quaternion: simd_quatf
     /// Pre-linearization sRGB color from the 4-stop 3-segment smoothstep band (alpha = 1.0).
     let srgbColor: SIMD4<Float>
-    /// Linearized RGBA color (alpha = 1.0).
-    let linearColor: SIMD4<Float>
-    /// Projected 3D tilt angles derived from `quaternion`.
-    let tiltXRadians: Double
-    let tiltYRadians: Double
+
+    /// Linearized RGBA color (alpha = 1.0), computed lazily when inspected.
+    var linearColor: SIMD4<Float> {
+        SIMD4<Float>(
+            LAUIBreathingEngine.srgbToLinear(srgbColor.x),
+            LAUIBreathingEngine.srgbToLinear(srgbColor.y),
+            LAUIBreathingEngine.srgbToLinear(srgbColor.z),
+            srgbColor.w
+        )
+    }
+
+    /// Projected 3D tilt angles derived lazily from `quaternion`.
+    var tiltXRadians: Double {
+        Double(-quaternion.act(SIMD3<Float>(0, 0, 1)).y)
+    }
+
+    var tiltYRadians: Double {
+        Double(quaternion.act(SIMD3<Float>(0, 0, 1)).x)
+    }
 
     /// Display sRGB `CGColor` suitable for `CALayer` stroke/fill.
     var displayCGColor: CGColor {
@@ -670,26 +684,12 @@ nonisolated enum LAUIBreathingEngine {
         let srgb3 = simd_mix(c012, stopC3, SIMD3<Float>(repeating: w3))
         let srgb4 = SIMD4<Float>(srgb3.x, srgb3.y, srgb3.z, 1.0)
 
-        let linear4 = SIMD4<Float>(
-            srgbToLinear(srgb3.x),
-            srgbToLinear(srgb3.y),
-            srgbToLinear(srgb3.z),
-            1.0
-        )
-
-        let rotatedZ = q.act(SIMD3<Float>(0, 0, 1))
-        let tiltY = Double(rotatedZ.x)
-        let tiltX = Double(-rotatedZ.y)
-
         return LAUIBreathingSample(
             phaseMs: phaseMs,
             theta1Rad: theta1,
             theta2Rad: theta2,
             quaternion: q,
-            srgbColor: srgb4,
-            linearColor: linear4,
-            tiltXRadians: tiltX,
-            tiltYRadians: tiltY
+            srgbColor: srgb4
         )
     }
 
@@ -698,7 +698,7 @@ nonisolated enum LAUIBreathingEngine {
         return clamped * clamped * (3.0 - 2.0 * clamped)
     }
 
-    private static func srgbToLinear(_ c: Float) -> Float {
+    static func srgbToLinear(_ c: Float) -> Float {
         if c > 0.04045 {
             return powf((c + 0.055) / 1.055, 2.4)
         } else {

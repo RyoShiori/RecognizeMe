@@ -44,8 +44,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing GitHub Release tag to build and upload PKG + Sparkle appcast for (e.g. v1.0.1)"
-        required: true
+        description: "Existing GitHub Release tag (optional; defaults to latest GitHub Release, e.g. v1.1.0)"
+        required: false
         type: string
 
 env:
@@ -57,7 +57,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-pkg-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-pkg-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
   cancel-in-progress: false
 
 jobs:
@@ -77,9 +77,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          REQUESTED_TAG="${EVENT_TAG:-$INPUT_TAG}"
+          # Fetch authoritative tag metadata directly from GitHub Release before spending time compiling.
+          # When no tag is supplied (`workflow_dispatch` left blank), `gh release view` resolves the
+          # latest published (non-draft, non-prerelease) GitHub Release automatically.
+          if [ -n "$REQUESTED_TAG" ]; then
+            TAG="$(gh release view "$REQUESTED_TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName // ""' || true)"
+          else
+            TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName // ""' || true)"
+          fi
           if [ -z "$TAG" ]; then
-            echo "::error::Could not determine release tag."
+            echo "::error::Could not resolve published GitHub Release tag (requested='${REQUESTED_TAG:-latest}')."
             exit 1
           fi
 
@@ -90,12 +98,6 @@ jobs:
           fi
 
           MARKETING_VERSION="${BASH_REMATCH[1]}"
-
-          # Confirm the target GitHub Release exists before spending time compiling.
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
-            echo "::error::GitHub Release for tag '$TAG' does not exist."
-            exit 1
-          fi
 
           SAFE_VERSION_LABEL="$(printf '%s' "$VERSION_RAW" | tr -c 'A-Za-z0-9._-' '-')"
           PKG_NAME="RecognizeMe-${SAFE_VERSION_LABEL}.pkg"

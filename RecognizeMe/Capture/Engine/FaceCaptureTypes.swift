@@ -232,7 +232,7 @@ nonisolated enum FacePoseDirection: Int, CaseIterable, Codable, Hashable, Identi
 
 /// Two sequential bucket sets: Group A (`Center`) -> Group B (`Cardinals`).
 nonisolated enum PoseBucketSetPhase: Equatable, Sendable {
-    /// Set A: `center` required (`5` crops). Ring remains unbroken until center reaches `5/5`.
+    /// Set A: `center` required (`5` crops). Ring segments immediately on the first qualified face frame.
     case center
     /// Set B: `north`, `east`, `south`, `west` required (`5` crops each); diagonals opportunistic (`5` each).
     case cardinals
@@ -461,22 +461,40 @@ nonisolated struct FaceSampleMetadata: Codable, Equatable, Sendable {
     }
 }
 
+/// 5-point facial landmarks in top-left-origin pixel coordinates of the source image.
+nonisolated struct FivePointFaceLandmarks: Equatable, Sendable {
+    let leftEye: CGPoint
+    let rightEye: CGPoint
+    let noseTip: CGPoint
+    let leftMouth: CGPoint
+    let rightMouth: CGPoint
+
+    var asArray: [CGPoint] {
+        [leftEye, rightEye, noseTip, leftMouth, rightMouth]
+    }
+}
+
 /// Qualified cropped face sample stored in a pose bucket for downstream embedding extraction.
 nonisolated struct FaceCropSample: Identifiable, Sendable {
     let id: UUID
     let direction: FacePoseDirection
     let image: CGImage
     let metadata: FaceSampleMetadata
-}
+    let fivePoints: FivePointFaceLandmarks?
 
-/// Snapshot of a single pose bucket's progress.
-nonisolated struct PoseBucketSnapshot: Equatable, Sendable {
-    let direction: FacePoseDirection
-    let count: Int
-    let requiredCount: Int
-    let isRequired: Bool
-
-    var isFull: Bool { count >= requiredCount }
+    init(
+        id: UUID,
+        direction: FacePoseDirection,
+        image: CGImage,
+        metadata: FaceSampleMetadata,
+        fivePoints: FivePointFaceLandmarks? = nil
+    ) {
+        self.id = id
+        self.direction = direction
+        self.image = image
+        self.metadata = metadata
+        self.fivePoints = fivePoints
+    }
 }
 
 /// Finalized sample bundle produced upon normal completion (25..45 samples) or forced fewer-angles completion.
@@ -585,8 +603,6 @@ nonisolated enum FaceCaptureEvent: @unchecked Sendable {
     /// First frame passing all engine frame gates (`validFaceCount == 1 && isQualifiedFrame`):
     /// IMMEDIATE one-shot trigger for morphing the unbroken ring into 4 segments (never waits for 5 center crops).
     case qualifiedFaceRecognized
-    /// Valid face entered/left frame (diagnostic / presence tracking).
-    case facePresenceChanged(Bool)
     /// Center bucket reached `5/5` — transitions guidance text from center positioning to cardinal head turns.
     case centerBucketCompleted(sampleCount: Int)
     /// Current target bucket updated (`center` -> unfilled cardinals -> `nil`).

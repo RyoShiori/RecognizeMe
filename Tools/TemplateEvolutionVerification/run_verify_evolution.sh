@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Compiles and executes the standalone template continuous evolution verification suite (T1-T5).
+# Compiles and executes the TemplateVault v2 dynamic observation evolution verification suite (T0-T10).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -15,6 +15,11 @@ mkdir -p "$RUN_DIR"
 echo "==> Compiling verify_evolution (with -warnings-as-errors)..."
 xcrun swiftc \
     -O \
+    -swift-version 6 \
+    -default-isolation=MainActor \
+    -enable-upcoming-feature MemberImportVisibility \
+    -enable-upcoming-feature InferIsolatedConformances \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -warnings-as-errors \
     -parse-as-library \
     -target arm64-apple-macos15.0 \
@@ -41,14 +46,13 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Pipeline/Boundary/AdjudicationBoundary.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/EscrowSecretVault.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateVault.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateEvolutionAlgorithms.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/UnlockAdjudicator.swift" \
     "$ROOT/Tools/SharedTestSupport/InMemoryTestKeyStore.swift" \
     "$ROOT/Tools/TemplateEvolutionVerification/verify_evolution.swift" \
     -o "$BIN"
 
-echo "==> Running T1-T5 template evolution verification suite..."
+echo "==> Running TemplateVault v2 dynamic observation verification suite (T0-T10)..."
 "$BIN" \
     "$RUN_DIR" \
-    "$ROOT/Resources/Models/calibration_lut.json" \
-    "$ROOT/Resources/Models/FacePrintArcFace.mlmodelc" \
-    "${1:-${LFW_CALIBRATION_DIR:-}}"
+    "$ROOT/Resources/Models/calibration_lut.json"

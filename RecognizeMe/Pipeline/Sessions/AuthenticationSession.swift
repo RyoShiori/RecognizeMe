@@ -13,6 +13,7 @@
 
 import CoreGraphics
 import Foundation
+import Synchronization
 import Vision
 
 /// Match payload carrying discrete confidence tier and opaque unlock receipt (no float probability).
@@ -36,16 +37,19 @@ nonisolated enum IdentityMatchingResult: Equatable, Sendable {
     case precheckFailure(AdjudicatorReadinessState)
 }
 
-nonisolated final class AuthenticationSession: @unchecked Sendable {
+nonisolated final class AuthenticationSession: Sendable {
+    private struct SessionState: Sendable {
+        var activeOperationID: UUID?
+        var isCompleted = false
+        var isCancelled = false
+        var isProcessingFrame = false
+        var resultCallback: (@Sendable (IdentityMatchingResult) -> Void)?
+    }
+
     private let matcher: IdentityMatcher
     private let adjudicator: any UnlockAdjudicating
 
-    private let lock = NSLock()
-    private var activeOperationID: UUID?
-    private var isCompleted = false
-    private var isCancelled = false
-    private var isProcessingFrame = false
-    private var resultCallback: (@Sendable (IdentityMatchingResult) -> Void)?
+    private let state = Mutex<SessionState>(SessionState())
 
     init(
         provider: any FacePrintModelProvider,
@@ -91,11 +95,11 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
             return false
         }
 
-        lock.withLock {
-            activeOperationID = operationID
-            isCompleted = false
-            isCancelled = false
-            resultCallback = onResult
+        state.withLock { s in
+            s.activeOperationID = operationID
+            s.isCompleted = false
+            s.isCancelled = false
+            s.resultCallback = onResult
         }
         return true
     }
@@ -109,20 +113,19 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
         timestamp: TimeInterval,
         poseDirection: FacePoseDirection? = nil,
         precomputedObservation: VNFaceObservation? = nil,
-        precomputedCaptureQuality: Double? = nil
+        precomputedCaptureQuality: Double? = nil,
+        precomputedFaceCount: Int = 1
     ) async -> DualVerdictResult? {
-        let (shouldProcess, callback) = lock.withLock { () -> (Bool, (@Sendable (IdentityMatchingResult) -> Void)?) in
-            guard activeOperationID != nil, !isCompleted, !isCancelled, !isProcessingFrame else {
+        let (shouldProcess, callback) = state.withLock { s -> (Bool, (@Sendable (IdentityMatchingResult) -> Void)?) in
+            guard s.activeOperationID != nil, !s.isCompleted, !s.isCancelled, !s.isProcessingFrame else {
                 return (false, nil)
             }
-            isProcessingFrame = true
-            return (true, resultCallback)
+            s.isProcessingFrame = true
+            return (true, s.resultCallback)
         }
         guard shouldProcess else { return nil }
         defer {
-            lock.withLock {
-                isProcessingFrame = false
-            }
+            state.withLock { $0.isProcessingFrame = false }
         }
 
         guard let step = try? await matcher.processProbeImage(
@@ -130,13 +133,14 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
             timestamp: timestamp,
             poseDirection: poseDirection,
             precomputedObservation: precomputedObservation,
-            precomputedCaptureQuality: precomputedCaptureQuality
+            precomputedCaptureQuality: precomputedCaptureQuality,
+            precomputedFaceCount: precomputedFaceCount
         ) else {
             return nil
         }
 
-        let stillActiveAfterStep = lock.withLock {
-            activeOperationID == step.operationID && !isCompleted && !isCancelled
+        let stillActiveAfterStep = state.withLock { s in
+            s.activeOperationID == step.operationID && !s.isCompleted && !s.isCancelled
         }
         guard stillActiveAfterStep else {
             return nil
@@ -155,19 +159,18 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
             return nil
         }
 
-        let stillActiveBeforeFinalize = lock.withLock {
-            activeOperationID == step.operationID && !isCompleted && !isCancelled
+        let stillActiveBeforeFinalize = state.withLock { s in
+            s.activeOperationID == step.operationID && !s.isCompleted && !s.isCancelled
         }
         guard stillActiveBeforeFinalize else {
             return nil
         }
 
-        _ = await adjudicator.finalizeOperation(
+        let adjudicatorLookup = await adjudicator.finalizeOperation(
             operationID: step.operationID,
             antiSpoofingVerified: matcherDecision.antiSpoofingVerified,
             spoofSuspected: matcherDecision.spoofSuspected
         )
-        let adjudicatorLookup = await adjudicator.lookUpOutcome(operationID: step.operationID)
         let verdict = DualVerdictCoordinator.resolve(
             matcherDecision: matcherDecision,
             adjudicatorLookup: adjudicatorLookup
@@ -176,11 +179,11 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
             await adjudicator.recordVerdictDisagreement()
         }
 
-        let shouldEmit = lock.withLock { () -> Bool in
-            let emit = !isCompleted && !isCancelled && activeOperationID == step.operationID
+        let shouldEmit = state.withLock { s -> Bool in
+            let emit = !s.isCompleted && !s.isCancelled && s.activeOperationID == step.operationID
             if emit {
-                isCompleted = true
-                activeOperationID = nil
+                s.isCompleted = true
+                s.activeOperationID = nil
             }
             return emit
         }
@@ -204,11 +207,11 @@ nonisolated final class AuthenticationSession: @unchecked Sendable {
     }
 
     func cancel() async {
-        lock.withLock {
-            isCancelled = true
-            isCompleted = true
-            activeOperationID = nil
-            resultCallback = nil
+        state.withLock { s in
+            s.isCancelled = true
+            s.isCompleted = true
+            s.activeOperationID = nil
+            s.resultCallback = nil
         }
         await matcher.cancelOperation()
     }

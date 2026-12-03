@@ -449,6 +449,7 @@ struct LockScreenIslandForegroundView: View {
                             deterministicAnimator: model.deterministicAnimator,
                             onShakeApplied: model.onShakeApplied
                         )
+                        .equatable()
                         .frame(width: m.biometricGlyphSize, height: m.biometricGlyphSize)
                         Spacer().frame(width: m.biometricRightInset)
                     }
@@ -458,10 +459,7 @@ struct LockScreenIslandForegroundView: View {
                 .frame(width: pillBodyW, height: islandH, alignment: .center)
                 .padding(.top, m.topEdgeInset)
                 .compositingGroup()
-                .opacity(model.resolvedGlyphDirectParentOpacity)
-                // 2nd ancestor container (Anc2)
-                .compositingGroup()
-                .opacity(model.resolvedGlyphSecondAncestorOpacity)
+                .opacity(model.resolvedGlyphDirectParentOpacity * model.resolvedGlyphSecondAncestorOpacity)
             }
         }
         .frame(

@@ -13,12 +13,15 @@ import SwiftUI
 private final class NotchFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
 final class NotchPanelController {
     private var panel: NotchFloatingPanel?
-    private var hostingView: NSHostingView<AnyView>?
+    private var hostingView: NSView?
 
     var isVisible: Bool {
         panel?.isVisible ?? false
@@ -28,12 +31,21 @@ final class NotchPanelController {
         metrics: NotchPanelMetrics,
         @ViewBuilder content: () -> Content
     ) {
-        let rootView = AnyView(content())
+        let rootView = content()
 
-        if let existingPanel = panel, let existingHost = hostingView {
+        if let existingPanel = panel, let existingHost = hostingView as? NSHostingView<Content> {
             existingHost.rootView = rootView
             existingPanel.setFrame(metrics.panelWindowFrame, display: true)
             existingPanel.orderFrontRegardless()
+            return
+        }
+
+        if let existingPanel = panel {
+            let host = makeHostView(rootView: rootView, size: metrics.panelWindowFrame.size)
+            existingPanel.contentView = host
+            existingPanel.setFrame(metrics.panelWindowFrame, display: true)
+            existingPanel.orderFrontRegardless()
+            self.hostingView = host
             return
         }
 
@@ -60,11 +72,7 @@ final class NotchPanelController {
         ]
         newPanel.animationBehavior = .none
 
-        let host = NSHostingView(rootView: rootView)
-        host.wantsLayer = true
-        host.layer?.backgroundColor = NSColor.clear.cgColor
-        host.frame = CGRect(origin: .zero, size: metrics.panelWindowFrame.size)
-        host.autoresizingMask = [.width, .height]
+        let host = makeHostView(rootView: rootView, size: metrics.panelWindowFrame.size)
 
         newPanel.contentView = host
         newPanel.setFrame(metrics.panelWindowFrame, display: true)
@@ -74,6 +82,16 @@ final class NotchPanelController {
         self.hostingView = host
     }
 
+    private func makeHostView<Content: View>(rootView: Content, size: CGSize) -> NSHostingView<Content> {
+        let host = NSHostingView(rootView: rootView)
+        host.sizingOptions = []
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        host.frame = CGRect(origin: .zero, size: size)
+        host.autoresizingMask = [.width, .height]
+        return host
+    }
+
     func orderOut() {
         panel?.orderOut(nil)
     }
@@ -81,6 +99,7 @@ final class NotchPanelController {
     func closeAndRelease() {
         panel?.orderOut(nil)
         panel?.contentView = nil
+        panel?.close()
         panel = nil
         hostingView = nil
     }

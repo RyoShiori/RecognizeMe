@@ -87,16 +87,6 @@ nonisolated enum RingSegment: Int, CaseIterable, Identifiable, Hashable, Sendabl
         case .left: return 225.0
         }
     }
-
-    /// Corresponding `FaceGlyphCardinal` for reusing `FaceGlyphView` outer arcs.
-    var glyphCardinal: FaceGlyphCardinal {
-        switch self {
-        case .top: return .top
-        case .right: return .right
-        case .bottom: return .bottom
-        case .left: return .left
-        }
-    }
 }
 
 /// Independent 4-boolean ring fill state.

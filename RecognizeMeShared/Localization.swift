@@ -13,6 +13,7 @@
 //
 
 import Foundation
+import Synchronization
 
 /// Explicit locale override used only by SwiftUI previews and `RECOGNIZEME_LOCALE`
 /// verification scenarios. Normal runtime uses `nil` to follow macOS system language.
@@ -55,6 +56,7 @@ nonisolated enum L10n {
     /// The bundle owning the compiled `Localizable.loctable` for the current target
     /// (`RecognizeMe.app` or `RecognizeMe.prefPane`).
     static let bundle: Bundle = Bundle(for: BundleAnchor.self)
+    private static let bundleDescription: LocalizedStringResource.BundleDescription = .atURL(bundle.bundleURL)
 
     /// Optional process-wide override from `RECOGNIZEME_LOCALE` (Debug builds only).
     static let environmentLocaleOverride: AppLocaleOverride? = {
@@ -69,6 +71,17 @@ nonisolated enum L10n {
     }()
 
     private static let supportedLocalizations: [String] = bundle.localizations.filter { $0 != "Base" }
+    private static let cachedPreferredLocale = Mutex<Locale?>(nil)
+    private static let localeChangeObserverInstalled: Bool = {
+        NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            cachedPreferredLocale.withLock { $0 = nil }
+        }
+        return true
+    }()
 
     /// Resolves a String Catalog key from `Localizable.xcstrings`.
     static func string(
@@ -95,7 +108,7 @@ nonisolated enum L10n {
             String.LocalizationValue(stringLiteral: key),
             table: "Localizable",
             locale: targetLocale,
-            bundle: .atURL(bundle.bundleURL)
+            bundle: bundleDescription
         )
         return String(localized: resource)
     }
@@ -107,17 +120,25 @@ nonisolated enum L10n {
         return preferredTargetLocale()
     }
 
-    /// Resolves the active user locale via Apple's BCP-47 bundle negotiation so both
-    /// `RecognizeMe.app` and `RecognizeMe.prefPane` (hosted inside System Settings)
-    /// match macOS's preferred UI language cleanly across all supported languages.
+    /// Resolves and caches the active user locale via Apple's BCP-47 bundle negotiation so both
+    /// `RecognizeMe.app` and `RecognizeMe.prefPane` match macOS's preferred UI language without
+    /// re-running `Bundle.preferredLocalizations` on every string lookup.
     private static func preferredTargetLocale() -> Locale {
+        _ = localeChangeObserverInstalled
+        if let cached = cachedPreferredLocale.withLock({ $0 }) {
+            return cached
+        }
+        let resolved: Locale
         if !supportedLocalizations.isEmpty,
            let matched = Bundle.preferredLocalizations(
                from: supportedLocalizations,
                forPreferences: Locale.preferredLanguages
            ).first {
-            return Locale(identifier: matched)
+            resolved = Locale(identifier: matched)
+        } else {
+            resolved = Locale.autoupdatingCurrent
         }
-        return Locale.autoupdatingCurrent
+        cachedPreferredLocale.withLock { $0 = resolved }
+        return resolved
     }
 }

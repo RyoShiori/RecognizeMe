@@ -117,21 +117,51 @@ nonisolated enum AntiSpoofCropExtractor {
         }
         guard drawn else { return nil }
 
-        // Bit-exact Rec.601 luminance matching OpenCV `cv2.COLOR_BGR2GRAY`:
-        // Y = round(0.299 * R + 0.587 * G + 0.114 * B) using 15-bit fixed-point weights
-        // (9798 / 32768 = 0.299011, 19235 / 32768 = 0.587006, 3735 / 32768 = 0.113983).
+        // Bit-exact Rec.601 luminance matching OpenCV `cv2.COLOR_BGR2GRAY` via Accelerate NEON SIMD:
+        // Y = (9798 * R + 19235 * G + 3735 * B + 16384) >> 15 (divisor 32768, post_bias 16384).
         let pixelCount = side * side
         var gray = [UInt8](repeating: 0, count: pixelCount)
-        rgbx.withUnsafeBufferPointer { src in
-            gray.withUnsafeMutableBufferPointer { dst in
-                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                var srcIdx = 0
-                for i in 0..<pixelCount {
-                    let r = Int(s[srcIdx])
-                    let g = Int(s[srcIdx + 1])
-                    let b = Int(s[srcIdx + 2])
-                    d[i] = UInt8((9798 * r + 19235 * g + 3735 * b + 16384) >> 15)
-                    srcIdx += 4
+        var rec601Matrix: [Int16] = [9798, 19235, 3735, 0]
+        let simdError: vImage_Error = rgbx.withUnsafeMutableBytes { srcBuf in
+            gray.withUnsafeMutableBytes { dstBuf in
+                guard let srcPtr = srcBuf.baseAddress, let dstPtr = dstBuf.baseAddress else {
+                    return kvImageNullPointerArgument
+                }
+                var srcVImage = vImage_Buffer(
+                    data: srcPtr,
+                    height: vImagePixelCount(side),
+                    width: vImagePixelCount(side),
+                    rowBytes: bytesPerRow
+                )
+                var dstVImage = vImage_Buffer(
+                    data: dstPtr,
+                    height: vImagePixelCount(side),
+                    width: vImagePixelCount(side),
+                    rowBytes: side
+                )
+                return vImageMatrixMultiply_ARGB8888ToPlanar8(
+                    &srcVImage,
+                    &dstVImage,
+                    &rec601Matrix,
+                    32768,
+                    nil,
+                    16384,
+                    vImage_Flags(kvImageNoFlags)
+                )
+            }
+        }
+        if simdError != kvImageNoError {
+            rgbx.withUnsafeBufferPointer { src in
+                gray.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    var srcIdx = 0
+                    for i in 0..<pixelCount {
+                        let r = Int(s[srcIdx])
+                        let g = Int(s[srcIdx + 1])
+                        let b = Int(s[srcIdx + 2])
+                        d[i] = UInt8((9798 * r + 19235 * g + 3735 * b + 16384) >> 15)
+                        srcIdx += 4
+                    }
                 }
             }
         }
@@ -286,13 +316,7 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
     let inputSideLength: Int = AntiSpoofCropSpec.targetSize
     let auditLogURL: URL
 
-    private let model: MLModel
-    private let expectedInputDataType: MLMultiArrayDataType
-    private let predictLock = NSLock()
-    private let reusableInputArray: MLMultiArray
-    private let reusableFeatureProvider: MLDictionaryFeatureProvider
-    private let inputRowStride: Int
-    private let inputColStride: Int
+    private let runner: GrayscaleCoreMLModelRunner
 
     var isAvailable: Bool { true }
 
@@ -380,17 +404,9 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
         }
 
         // 3. Load CoreML model with `.all` compute units (ANE + GPU + CPU).
-        let config = MLModelConfiguration()
-        config.computeUnits = computeUnits
         let loadedModel: MLModel
         do {
-            let finalURL: URL
-            if resolvedURL.pathExtension == "mlpackage" || resolvedURL.pathExtension == "mlmodel" {
-                finalURL = try MLModel.compileModel(at: resolvedURL)
-            } else {
-                finalURL = resolvedURL
-            }
-            loadedModel = try MLModel(contentsOf: finalURL, configuration: config)
+            loadedModel = try GrayscaleCoreMLModelRunner.loadModel(at: resolvedURL, computeUnits: computeUnits)
         } catch {
             let err = AntiSpoofProviderError.modelLoadFailed(error.localizedDescription)
             AntiSpoofAuditLog.record(
@@ -401,12 +417,11 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
             )
             throw err
         }
-        self.model = loadedModel
 
         // 4. Verify 1-input / 3-port Duo-aligned output contract.
         let inputs = loadedModel.modelDescription.inputDescriptionsByName
         let outputs = loadedModel.modelDescription.outputDescriptionsByName
-        guard let inputDesc = inputs[Self.inputFeatureName],
+        guard inputs[Self.inputFeatureName] != nil,
               outputs[Self.livenessScoreFeatureName] != nil,
               outputs[Self.embeddingFeatureName] != nil,
               outputs[Self.logCosineFeatureName] != nil else {
@@ -422,19 +437,12 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
             throw err
         }
 
-        let dataType = inputDesc.multiArrayConstraint?.dataType ?? .float32
-        self.expectedInputDataType = dataType
-
-        let shape: [NSNumber] = [1, 1, NSNumber(value: inputSideLength), NSNumber(value: inputSideLength)]
         do {
-            let arr = try MLMultiArray(shape: shape, dataType: dataType)
-            self.reusableInputArray = arr
-            self.reusableFeatureProvider = try MLDictionaryFeatureProvider(dictionary: [
-                Self.inputFeatureName: MLFeatureValue(multiArray: arr),
-            ])
-            let strides = arr.strides.map(\.intValue)
-            self.inputRowStride = strides.count >= 4 ? strides[2] : inputSideLength
-            self.inputColStride = strides.count >= 4 ? strides[3] : 1
+            self.runner = try GrayscaleCoreMLModelRunner(
+                model: loadedModel,
+                inputFeatureName: Self.inputFeatureName,
+                inputSideLength: inputSideLength
+            )
         } catch {
             let err = AntiSpoofProviderError.modelLoadFailed(
                 "Reusable MLMultiArray allocation failed: \(error.localizedDescription)"
@@ -461,25 +469,16 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
             )
         }
 
-        let output: MLFeatureProvider = try predictLock.withLock {
-            // Raw [0, 255] grayscale values written directly as Float32; MIL graph performs `/255` ONLY.
-            Self.fillInputArray(
-                reusableInputArray,
-                dataType: expectedInputDataType,
-                pixels: grayscaleCrop384.pixels,
-                sideLength: inputSideLength,
-                rowStride: inputRowStride,
-                colStride: inputColStride
-            )
-            do {
-                return try model.prediction(from: reusableFeatureProvider)
-            } catch {
-                throw AntiSpoofProviderError.predictionFailed(error.localizedDescription)
-            }
+        // Raw [0, 255] grayscale values written directly as Float32; MIL graph performs `/255` ONLY.
+        let output: MLFeatureProvider
+        do {
+            output = try runner.predict(grayscalePixels: grayscaleCrop384.pixels)
+        } catch {
+            throw AntiSpoofProviderError.predictionFailed(error.localizedDescription)
         }
 
         guard let scoreArray = output.featureValue(for: Self.livenessScoreFeatureName)?.multiArrayValue,
-              let rawScore = Self.readFloatArray(scoreArray).first,
+              let rawScore = CoreMLMultiArrayBuffer.readScalarFloat(scoreArray),
               rawScore.isFinite else {
             throw AntiSpoofProviderError.invalidOutputTensor("Invalid or non-finite '\(Self.livenessScoreFeatureName)'.")
         }
@@ -487,7 +486,7 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
         guard let embArray = output.featureValue(for: Self.embeddingFeatureName)?.multiArrayValue else {
             throw AntiSpoofProviderError.invalidOutputTensor("Missing output tensor '\(Self.embeddingFeatureName)'.")
         }
-        let embedding = Self.readFloatArray(embArray)
+        let embedding = CoreMLMultiArrayBuffer.readFloatArray(embArray)
         guard embedding.count == Self.expectedEmbeddingDimension,
               embedding.allSatisfy(\.isFinite) else {
             throw AntiSpoofProviderError.invalidOutputTensor(
@@ -496,7 +495,7 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
         }
 
         guard let probArray = output.featureValue(for: Self.logCosineFeatureName)?.multiArrayValue,
-              let logCosine = Self.readFloatArray(probArray).first,
+              let logCosine = CoreMLMultiArrayBuffer.readScalarFloat(probArray),
               logCosine.isFinite,
               logCosine >= 0.0,
               logCosine <= 1.0 else {
@@ -506,30 +505,7 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
         return AntiSpoofModelOutput(
             livenessScore: rawScore,
             logCosine: logCosine,
-            embedding256: embedding,
-            planarityScore: nil
+            embedding256: embedding
         )
-    }
-
-    private static func fillInputArray(
-        _ array: MLMultiArray,
-        dataType: MLMultiArrayDataType,
-        pixels: [UInt8],
-        sideLength: Int,
-        rowStride: Int,
-        colStride: Int
-    ) {
-        CoreMLMultiArrayBuffer.fillGrayscaleInputArray(
-            array,
-            dataType: dataType,
-            pixels: pixels,
-            sideLength: sideLength,
-            rowStride: rowStride,
-            colStride: colStride
-        )
-    }
-
-    private static func readFloatArray(_ array: MLMultiArray) -> [Float] {
-        CoreMLMultiArrayBuffer.readFloatArray(array)
     }
 }

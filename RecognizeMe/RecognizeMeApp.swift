@@ -3,19 +3,17 @@
 //  RecognizeMeApp.swift
 //  RecognizeMe
 //
-//  Resident `LSUIElement` lock-screen unlock agent + menu bar controller:
+//  Resident `LSUIElement` lock-screen unlock agent:
 //    - Window discipline: only one window opens inside `RecognizeMe.app` — the Setup & Enrollment
 //      window (`FirstLaunchSetupWindowView`: first-launch onboarding -> `ContentView` enrollment flow).
 //    - All settings (agent enable/disable, enrollment & template evolution controls, failure limits,
 //      uninstall) live in `RecognizeMe.prefPane` inside macOS System Settings.
-//    - Menu bar icon uses the circular face asset rendered as a monochrome template image
-//      (`CircularFaceIconRenderer.makeMenuBarTemplateImage()`).
 //    - Upgrade finalization: detects version changes via `settings.lastSeenAppVersion`, re-registers
 //      `SMAppService.mainApp` once, and cleanly syncs the running agent.
 //
 
 import AppKit
-import Carbon
+import CoreServices
 import Foundation
 import SwiftUI
 
@@ -147,8 +145,9 @@ struct RecognizeMeApp: App {
 // MARK: - Resident Agent App Delegate
 
 @MainActor
-final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let options = AgentLaunchOptions.parse(CommandLine.arguments)
+    private var pipelineRuntime: RecognitionPipelineRuntime?
     private var agent: LockScreenUnlockAgent?
     #if DEBUG
     private var step0Controller: LockScreenIslandController?
@@ -156,12 +155,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     private var captureCoordinator: CaptureCoordinator?
     private var sparkleUpdater: SparkleUpdateController?
 
-    private var statusItem: NSStatusItem?
-    private var statusMenu: NSMenu?
-
     /// The ONLY window `RecognizeMe.app` ever opens (first-launch setup + enrollment flow).
     private var setupWindow: NSWindow?
     private let setupWindowState = SetupWindowState()
+    private var shakeTask: Task<Void, Never>?
+    private var shakeBaseOrigin: NSPoint?
 
     private let commandServer = RecognizeMeCommandServer()
     private var distributedObservers: [NSObjectProtocol] = []
@@ -213,23 +211,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             preserveConfigurationLimits: true,
             pipelineRuntime: runtime
         )
+        self.pipelineRuntime = runtime
         self.agent = unlockAgent
 
-        // Enrollment coordinator shares the EXACT same `RecognitionPipelineRuntime` & `UnlockAdjudicator`.
-        let coordinator = CaptureCoordinator(
-            initialStep: .tutorial(ContentView.resolveInitialTutorialPage()),
-            language: ContentView.resolveEnvironmentLanguage(),
-            pipelineRuntime: runtime
-        )
-        self.captureCoordinator = coordinator
-
         unlockAgent.start()
-        installMenuBarStatusItem()
         installDistributedIPCObservers()
-
-        // One-shot install/upgrade finalization:
-        // registers/re-registers `SMAppService.mainApp` cleanly when version changes or on fresh install.
-        performVersionFinalizationIfNeeded(agent: unlockAgent)
 
         // Start Sparkle 2 automatic updater (launch check + 24-hour background schedule, silent download).
         let updater = SparkleUpdateController(
@@ -241,9 +227,19 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             }
         )
         self.sparkleUpdater = updater
+        unlockAgent.onScreenUnlocked = { [weak updater] in
+            updater?.handleScreenUnlocked()
+        }
         updater.start(performInitialBackgroundCheck: !options.checkForUpdatesOnLaunch)
 
         let launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
+        let hasExplicitLaunchAction = options.checkForUpdatesOnLaunch
+            || options.reenrollUserIDOnLaunch != nil
+            || options.openAddAlternateOnLaunch
+            || options.openEnrollmentOnLaunch
+            || options.openPasscodeSetupOnLaunch
+            || options.openSetupOnLaunch
+
         if options.checkForUpdatesOnLaunch {
             updater.checkForUpdatesFromUser()
         } else if let reenrollUID = options.reenrollUserIDOnLaunch {
@@ -257,10 +253,15 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             openSetupWindow(stage: .passcodePrompt(standalone: true))
         } else if options.openSetupOnLaunch {
             openSetupWindowForCurrentReadiness()
-        } else if !options.backgroundOnly && !launchedAsLoginItem {
-            Task { @MainActor [weak self] in
-                guard let self, let agent = self.agent else { return }
-                await agent.refreshReadinessState()
+        }
+
+        // One-shot install/upgrade finalization runs after `refreshReadinessState()` populates
+        // `loginItemState` via `SMAppService.mainApp.status`, then handles default interactive launch routing.
+        Task { @MainActor [weak self] in
+            guard let self, let agent = self.agent else { return }
+            await agent.refreshReadinessState()
+            await self.performVersionFinalizationIfNeeded(agent: agent)
+            if !hasExplicitLaunchAction && !self.options.backgroundOnly && !launchedAsLoginItem {
                 if self.isInitialSetupComplete(agent: agent) {
                     // Already configured -> open System Settings prefPane (ZERO in-app settings window!).
                     if !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
@@ -279,7 +280,12 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag, let agent else { return true }
+        if flag {
+            setupWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return true
+        }
+        guard let agent else { return true }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await agent.refreshReadinessState()
@@ -307,7 +313,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
 
     // MARK: - One-Shot Install / Upgrade Version Finalization
 
-    private func performVersionFinalizationIfNeeded(agent: LockScreenUnlockAgent) {
+    private func performVersionFinalizationIfNeeded(agent: LockScreenUnlockAgent) async {
         let currentVersion = RecognizeMeSettingsStore.currentBundleVersionString()
         var settings = agent.currentSettings
         guard settings.lastSeenAppVersion != currentVersion else { return }
@@ -318,8 +324,12 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             agent.permissions.setLoginItemEnabled(true)
         }
         settings.lastSeenAppVersion = currentVersion
-        RecognizeMeSettingsStore.saveSettings(settings, notify: false)
-        Task { await agent.refreshReadinessState() }
+        let settingsToSave = settings
+        _ = await Task.detached(priority: .utility) {
+            RecognizeMeSettingsStore.saveSettings(settingsToSave, notify: false)
+        }.value
+        agent.recordFinalizedAppVersion(currentVersion)
+        await agent.refreshReadinessState()
     }
 
     private func isInitialSetupComplete(agent: LockScreenUnlockAgent) -> Bool {
@@ -406,9 +416,6 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
                 Task { await agent.rollbackAllEvolvedTemplatesToOriginal() }
             }
 
-        case .clearTemplates:
-            Task { await agent.clearAllEnrolledTemplates() }
-
         case .clearEscrowSecret:
             Task { await agent.clearEscrowedPasscode() }
 
@@ -460,7 +467,6 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         }
         ctrl.start()
         self.step0Controller = ctrl
-        installMenuBarStatusItem()
 
         if let audit = ctrl.lastSpaceAudit {
             print("[Step0Probe] Ready PID=\(getpid()) space=\(audit.activeSpaceID.map(String.init) ?? "nil") level=\(options.spaceLevel) staleReclaimed=\(audit.reclaimedLiveSpaceIDs)")
@@ -469,106 +475,20 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     }
     #endif
 
-    // MARK: - Menu Bar Status Item (Circular Face Asset as Monochrome Template)
-
-    private func installMenuBarStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            button.image = CircularFaceIconRenderer.makeMenuBarTemplateImage(pointSize: 18.0)
-            button.image?.accessibilityDescription = L10n.string("app.name")
-        }
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
-        self.statusItem = item
-        self.statusMenu = menu
-        rebuildMenu(menu)
-    }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        rebuildMenu(menu)
-    }
-
-    private func rebuildMenu(_ menu: NSMenu) {
-        menu.removeAllItems()
-
-        if let agent {
-            statusItem?.button?.alphaValue = agent.currentSettings.agentEnabled ? 1.0 : 0.45
-
-            let summary: String
-            if !agent.currentSettings.agentEnabled {
-                summary = L10n.string("menubar.status.disabled")
-            } else if isInitialSetupComplete(agent: agent) {
-                summary = L10n.string("menubar.status.running")
-            } else {
-                summary = L10n.string("menubar.status.setupIncomplete")
-            }
-            menu.addItem(.sectionHeader(title: summary))
-
-            let sysSettingsRow = NSMenuItem(
-                title: L10n.string("menubar.openSystemSettings"),
-                action: #selector(handleOpenSystemSettings),
-                keyEquivalent: ","
-            )
-            sysSettingsRow.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-            sysSettingsRow.target = self
-            menu.addItem(sysSettingsRow)
-
-            let setupRow = NSMenuItem(
-                title: L10n.string("menubar.openSetup"),
-                action: #selector(handleOpenSetupWindow),
-                keyEquivalent: ""
-            )
-            setupRow.image = NSImage(systemSymbolName: "person.crop.circle", accessibilityDescription: nil)
-            setupRow.target = self
-            menu.addItem(setupRow)
-
-            if agent.canEnrollAlternateFace {
-                let altRow = NSMenuItem(
-                    title: L10n.string("menubar.setUpAlternateFace"),
-                    action: #selector(handleOpenAddAlternateFace),
-                    keyEquivalent: ""
-                )
-                altRow.image = NSImage(systemSymbolName: "person.crop.circle.badge.plus", accessibilityDescription: nil)
-                altRow.target = self
-                menu.addItem(altRow)
-            }
-
-            menu.addItem(.separator())
-        }
-        #if DEBUG
-        if agent == nil, step0Controller != nil {
-            menu.addItem(.sectionHeader(title: "Step-0 Probe Active (L\(options.spaceLevel))"))
-        }
-        #endif
-
-        let quitItem = NSMenuItem(
-            title: L10n.format("menubar.quit", L10n.string("app.name")),
-            action: #selector(handleQuit),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-    }
-
     // MARK: - Single Window Management (Setup & Enrollment ONLY — Zero In-App Settings Window)
 
-    @objc private func handleOpenSystemSettings() {
-        if !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
-            openSetupWindowForCurrentReadiness()
+    private func ensureCaptureCoordinator() -> CaptureCoordinator? {
+        if let existing = captureCoordinator {
+            return existing
         }
-    }
-
-    @objc private func handleOpenSetupWindow() {
-        openSetupWindowForCurrentReadiness()
-    }
-
-    @objc private func handleOpenAddAlternateFace() {
-        openAddAlternateFaceWindow()
-    }
-
-    @objc private func handleQuit() {
-        NSApp.terminate(nil)
+        guard let runtime = pipelineRuntime else { return nil }
+        let coordinator = CaptureCoordinator(
+            initialStep: .tutorial(ContentView.resolveInitialTutorialPage()),
+            language: ContentView.resolveEnvironmentLanguage(),
+            pipelineRuntime: runtime
+        )
+        self.captureCoordinator = coordinator
+        return coordinator
     }
 
     private func nextIncompleteOnboardingStage(for agent: LockScreenUnlockAgent) -> SetupWindowStage {
@@ -592,7 +512,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             } else {
                 target = .newPrimary
             }
-            self.captureCoordinator?.prepareEnrollment(target: target)
+            self.ensureCaptureCoordinator()?.prepareEnrollment(target: target)
             self.openSetupWindow(stage: self.nextIncompleteOnboardingStage(for: agent))
         }
     }
@@ -610,7 +530,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             } else {
                 target = .newAlternate
             }
-            self.captureCoordinator?.prepareEnrollment(target: target)
+            self.ensureCaptureCoordinator()?.prepareEnrollment(target: target)
             self.openSetupWindow(stage: self.nextIncompleteOnboardingStage(for: agent))
         }
     }
@@ -644,17 +564,18 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             } else {
                 resolvedTarget = .newPrimary
             }
-            self.captureCoordinator?.prepareEnrollment(target: resolvedTarget)
+            self.ensureCaptureCoordinator()?.prepareEnrollment(target: resolvedTarget)
             self.openSetupWindow(stage: .enrollment)
         }
     }
 
     private func openSetupWindow(stage: SetupWindowStage) {
-        guard let agent, let coordinator = captureCoordinator else { return }
+        guard let agent, let coordinator = ensureCaptureCoordinator() else { return }
         if case .enrollment = stage {
             coordinator.returnToTutorial(.welcome)
         }
         setupWindowState.stage = stage
+        setupWindowState.sessionNonce &+= 1
 
         if let existing = setupWindow {
             let wasVisible = existing.isVisible
@@ -729,6 +650,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             }
 
             // Keep window centered around its current midpoint while smoothly morphing between stages.
+            self.shakeTask?.cancel()
+            self.shakeTask = nil
+            self.shakeBaseOrigin = nil
             let newOrigin = NSPoint(
                 x: round(currentFrame.midX - targetFrameSize.width * 0.5),
                 y: round(currentFrame.midY - targetFrameSize.height * 0.5)
@@ -741,27 +665,47 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
     /// Classic macOS authentication horizontal window shake on incorrect password.
     private func shakeSetupWindow() {
         guard let window = setupWindow, window.isVisible else { return }
-        let baseOrigin = window.frame.origin
+        shakeTask?.cancel()
+        let baseOrigin = shakeBaseOrigin ?? window.frame.origin
+        shakeBaseOrigin = baseOrigin
         let totalSteps = 20
         let amplitude: CGFloat = 10.0
 
-        Task { @MainActor [weak window] in
+        shakeTask = Task { @MainActor [weak self, weak window] in
+            defer {
+                if let window, window.isVisible {
+                    window.setFrameOrigin(baseOrigin)
+                }
+                if self?.shakeBaseOrigin == baseOrigin {
+                    self?.shakeBaseOrigin = nil
+                }
+            }
             for step in 1...totalSteps {
-                guard let window, window.isVisible else { return }
+                guard !Task.isCancelled, let window, window.isVisible else { return }
                 let progress = Double(step) / Double(totalSteps)
                 let decay = 1.0 - progress
                 let offset = CGFloat(-sin(progress * .pi * 6.0) * Double(amplitude) * decay)
                 window.setFrameOrigin(NSPoint(x: round(baseOrigin.x + offset), y: baseOrigin.y))
                 try? await Task.sleep(for: .milliseconds(16))
             }
-            window?.setFrameOrigin(baseOrigin)
         }
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === setupWindow else { return }
+        guard let closingWindow = notification.object as? NSWindow,
+              closingWindow === setupWindow else { return }
+        shakeTask?.cancel()
+        shakeTask = nil
+        shakeBaseOrigin = nil
         captureCoordinator?.shutdown()
+        captureCoordinator = nil
+        closingWindow.delegate = nil
+        closingWindow.contentViewController = nil
+        setupWindow = nil
         if let agent {
+            if !agent.isScreenLocked {
+                pipelineRuntime?.evictModels()
+            }
             Task { await agent.refreshReadinessState() }
         }
     }
@@ -803,7 +747,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             let runtime = RecognitionPipelineRuntime()
             await runtime.adjudicator.updateRuntimePolicy(
                 maxConsecutiveFailures: settings.maxFailedAttempts,
-                driftCosineFloor: settings.templateEvolutionDriftFloor,
+                templateEvolutionEnabled: settings.templateEvolutionEnabled,
                 reauthTimeoutSeconds: settings.reauthTimeoutSeconds
             )
             let summary = await runtime.adjudicator.readinessSummary()
@@ -814,9 +758,10 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
                 [
                     "userID": evo.userID.uuidString,
                     "role": evo.faceRole.rawValue,
-                    "hasEvolvedTemplate": evo.hasEvolvedTemplate,
-                    "evolutionVersion": evo.evolutionVersion,
-                    "driftFloorReached": evo.driftFloorReached,
+                    "hasDynamicObservations": evo.hasDynamicObservations,
+                    "confirmedDynamicCount": evo.confirmedDynamicCount,
+                    "inferredDynamicCount": evo.inferredDynamicCount,
+                    "maxDynamicObservations": evo.maxDynamicObservations,
                 ]
             }
 
@@ -875,7 +820,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
             if !alive {
                 break
             }
-            usleep(25_000)
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.025))
         }
     }
 

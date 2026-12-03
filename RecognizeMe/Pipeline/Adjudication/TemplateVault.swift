@@ -6,15 +6,25 @@
 //  Isolated encrypted biometric template vault belonging EXCLUSIVELY to the Adjudication module
 //  (`RecognizeMe/Pipeline/Adjudication/`).
 //
-//  Security & versioning invariants:
-//    - Dual-version encrypted storage:
-//        1. Immutable original enrolled baseline (`template_<UUID>_original.enc`, key `template.<UUID>`,
-//           with seamless legacy fallback reading `template_<UUID>.enc`). NEVER modified by evolution!
-//        2. Separately versioned evolved template (`template_<UUID>_evolved.enc`, key `template.evolved.<UUID>`)
-//           created & incremented only when all post-unlock evolution gates pass and anti-drift cosine
-//           similarity to the immutable original stays `>= 0.85`.
-//    - One-click rollback securely zero-overwrites and deletes `template_<UUID>_evolved.enc` + its Keychain key,
-//      restoring the active template to the exact immutable original bit-for-bit.
+//  TemplateVault v2 storage architecture (three separated encrypted categories, static read-only):
+//    1. `static` (`template_<UUID>_static.enc`, key `template.static.<UUID>`):
+//         Enrollment 9-bucket means + global centroid. Strictly READ-ONLY for all template
+//         evolution paths — enrollment (`aggregateAndSaveTemplate`) and one-time legacy vault
+//         migration are the sole writers.
+//    2. `confirmedDynamic` (`template_<UUID>_confirmed_dynamic.enc`, key `template.confirmed_dynamic.<UUID>`):
+//         Individual 512-d unit observations committed via the authenticated manual-unlock
+//         confirmation path (stored individually, NEVER averaged into static bucket means).
+//    3. `inferredDynamic` (`template_<UUID>_inferred_dynamic.enc`, key `template.inferred_dynamic.<UUID>`):
+//         Individual 512-d unit observations donated on `.certain` face-unlock success when the
+//         winning reference is `static` or `confirmedDynamic` (anti-wandering invariant).
+//
+//  Security & migration invariants:
+//    - All three stores use AES-256-GCM, `0600` atomic writes inside `0700` Vault directory, and
+//      per-category macOS Keychain symmetric keys with domain-separated AAD.
+//    - One-time legacy migration: if a user has legacy v1/v1.1 files (`_evolved.enc`, `_original.enc`,
+//      or bare `.enc`) without `_static.enc`, the currently active merged mean (`_evolved ?? _original ?? legacy`)
+//      is promoted whole into frozen `_static.enc`, verified readable, and legacy files/keys are securely deleted.
+//    - `resetDynamic(userID:)` wipes `confirmedDynamic` and `inferredDynamic` only, NEVER touching `static`.
 //    - Zero plaintext templates or images ever touch disk, and raw template embeddings NEVER leave
 //      the Adjudication module.
 //
@@ -31,16 +41,7 @@ nonisolated struct EnrollmentKeyReference: Codable, Equatable, Hashable, Sendabl
     let account: String
     let algorithm: String
 
-    static let defaultService = "ryo.RecognizeMe.enrollment-crop-key"
     static let defaultAlgorithm = "AES-256-GCM"
-
-    static func make(enrollmentID: UUID, service: String = defaultService) -> EnrollmentKeyReference {
-        EnrollmentKeyReference(
-            service: service,
-            account: "enrollment.\(enrollmentID.uuidString)",
-            algorithm: defaultAlgorithm
-        )
-    }
 }
 
 nonisolated enum EnrollmentStorageError: Error, Equatable, Sendable {
@@ -99,7 +100,9 @@ nonisolated struct KeychainEnrollmentKeyStore: EnrollmentKeyStore {
     }
 }
 
-/// Per-bucket aggregated embedding and quality statistics stored inside the encrypted template.
+// MARK: - Static Template & Dynamic Observation Schemas
+
+/// Per-bucket aggregated embedding and quality statistics stored inside the read-only `static` template.
 nonisolated struct BucketTemplateEntry: Codable, Equatable, Sendable {
     let direction: FacePoseDirection
     /// Mean-aggregated then L2-normalized 512-dim embedding for this pose bucket.
@@ -110,33 +113,21 @@ nonisolated struct BucketTemplateEntry: Codable, Equatable, Sendable {
     let meanDetectionConfidence: Double
 }
 
-/// Versioned evolution metadata embedded inside an evolved `SealedIdentityTemplate`.
-nonisolated struct TemplateEvolutionMetadata: Codable, Equatable, Sendable {
-    let evolutionVersion: Int
-    let totalUpdatesApplied: Int
+/// Legacy v1.1 evolution metadata retained strictly for backwards-compatible decoding during
+/// one-time migration to frozen `static`. Never written by TemplateVault v2.
+nonisolated struct LegacyTemplateEvolutionMetadata: Codable, Equatable, Sendable {
+    let evolutionVersion: Int?
+    let totalUpdatesApplied: Int?
     let lastUpdatedAt: Date?
     let lastUpdatedBucket: FacePoseDirection?
-    let globalCosineToOriginal: Float
-    let minBucketCosineToOriginal: Float
-    let driftFloorReached: Bool
-    let driftCosineFloor: Float
-
-    static func originalBaseline(driftFloor: Float = 0.85) -> TemplateEvolutionMetadata {
-        TemplateEvolutionMetadata(
-            evolutionVersion: 0,
-            totalUpdatesApplied: 0,
-            lastUpdatedAt: nil,
-            lastUpdatedBucket: nil,
-            globalCosineToOriginal: 1.0,
-            minBucketCosineToOriginal: 1.0,
-            driftFloorReached: false,
-            driftCosineFloor: driftFloor
-        )
-    }
+    let globalCosineToOriginal: Float?
+    let minBucketCosineToOriginal: Float?
+    let driftFloorReached: Bool?
+    let driftCosineFloor: Float?
 }
 
-/// Sealed enrolled identity template — created, stored, decrypted, and compared EXCLUSIVELY
-/// inside `RecognizeMe/Pipeline/Adjudication/`.
+/// Sealed `static` enrolled identity template — created, stored, decrypted, and compared EXCLUSIVELY
+/// inside `RecognizeMe/Pipeline/Adjudication/`. Strictly read-only to all evolution paths.
 nonisolated struct SealedIdentityTemplate: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let userID: UUID
@@ -148,8 +139,8 @@ nonisolated struct SealedIdentityTemplate: Codable, Equatable, Sendable {
     let bucketEntries: [BucketTemplateEntry]
     /// Global centroid across all bucket prototypes (L2-normalized) for fallback when pose is unlabeled.
     let globalCentroidEmbedding: [Float]
-    /// Evolution metadata (`nil` or `evolutionVersion == 0` on immutable original templates).
-    let evolutionMetadata: TemplateEvolutionMetadata?
+    /// Always `nil` on TemplateVault v2 static templates; decoded optionally only during legacy migration.
+    let evolutionMetadata: LegacyTemplateEvolutionMetadata?
     /// Slot role for this enrolled face (`.primary` or `.alternate`; `nil` on legacy templates).
     let faceRole: EnrolledFaceRole?
 
@@ -162,7 +153,7 @@ nonisolated struct SealedIdentityTemplate: Codable, Equatable, Sendable {
         totalSampleCount: Int,
         bucketEntries: [BucketTemplateEntry],
         globalCentroidEmbedding: [Float],
-        evolutionMetadata: TemplateEvolutionMetadata? = nil,
+        evolutionMetadata: LegacyTemplateEvolutionMetadata? = nil,
         faceRole: EnrolledFaceRole? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -184,34 +175,83 @@ nonisolated struct SealedIdentityTemplate: Codable, Equatable, Sendable {
         return map
     }
 
-    /// Deterministic SHA-256 hex digest of all bucket embeddings + global centroid (strictly inside Adjudication;
-    /// used to verify exact bitwise equality on rollback without ever exposing raw embeddings!).
+    /// Deterministic SHA-256 hex digest of all static bucket embeddings + global centroid
+    /// (strictly inside Adjudication; streamed directly into `SHA256` with zero heap copy).
     func embeddingBitwiseSHA256Hex() -> String {
-        var data = Data()
+        var hasher = SHA256()
         for entry in bucketEntries.sorted(by: { $0.direction.rawValue < $1.direction.rawValue }) {
             var dirRaw = Int32(entry.direction.rawValue).littleEndian
-            withUnsafeBytes(of: &dirRaw) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &dirRaw) { hasher.update(bufferPointer: $0) }
             for v in entry.aggregatedEmbedding {
                 var bits = v.bitPattern.littleEndian
-                withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
+                withUnsafeBytes(of: &bits) { hasher.update(bufferPointer: $0) }
             }
         }
         for v in globalCentroidEmbedding {
             var bits = v.bitPattern.littleEndian
-            withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &bits) { hasher.update(bufferPointer: $0) }
         }
-        let digest = SHA256.hash(data: data)
+        let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
 
-/// Pair of immutable original template and optional versioned evolved template for one user.
-nonisolated struct DualVersionTemplateRecord: Equatable, Sendable {
-    let original: SealedIdentityTemplate
-    let evolved: SealedIdentityTemplate?
+/// Source category for a dynamic observation stored outside the read-only `static` template.
+nonisolated enum DynamicObservationSource: String, Codable, Equatable, Hashable, Sendable {
+    /// Committed when the user authenticates manually (password / Touch ID) within the confirmation window
+    /// following a near-miss face-unlock failure. Participates in matching with unrestricted tier (equal to `static`).
+    case confirmedDynamic
+    /// Donated on `.certain` face-unlock success when the winning reference is `static` or `confirmedDynamic`.
+    /// Prohibited from serving as the winning reference for subsequent donations (anti-wandering invariant).
+    case inferredDynamic
+}
 
-    var userID: UUID { original.userID }
-    var active: SealedIdentityTemplate { evolved ?? original }
+/// Individual dynamic observation embedding persisted in `TemplateVault v2` (NEVER averaged into static means).
+nonisolated struct DynamicFaceObservation: Codable, Equatable, Sendable, Identifiable {
+    let id: UUID
+    /// L2-normalized 512-d unit embedding vector.
+    let embedding: [Float]
+    let source: DynamicObservationSource
+    let poseDirection: FacePoseDirection
+    /// FacePrint raw confidence / quality score (`FacePrintOutput.confidence`).
+    let facePrintConfidence: Float
+    /// Capture-side Vision frame quality (`VNDetectFaceCaptureQualityRequest`, `0...1`).
+    let frameQualityScore: Double
+    /// Capture-side Vision face detection confidence (`0...1`).
+    let detectionConfidence: Double
+    let createdAt: Date
+    var expiresAt: Date
+    var lastMatchedAt: Date?
+    var hitCount: Int
+
+    /// Effective timestamp used for LRU eviction when capacity overflows (oldest `lastMatchedAt`, fallback `createdAt`).
+    var lruTimestamp: Date {
+        lastMatchedAt ?? createdAt
+    }
+
+    func isExpired(at now: Date) -> Bool {
+        now >= expiresAt
+    }
+}
+
+/// Encrypted per-category dynamic observation container written to `_confirmed_dynamic.enc` or `_inferred_dynamic.enc`.
+nonisolated struct SealedDynamicCategoryStore: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let userID: UUID
+    let source: DynamicObservationSource
+    let updatedAt: Date
+    let observations: [DynamicFaceObservation]
+}
+
+/// Complete three-category in-memory record for one enrolled user inside `UnlockAdjudicator`.
+nonisolated struct UserTemplateVaultRecord: Equatable, Sendable {
+    let staticTemplate: SealedIdentityTemplate
+    var confirmedDynamic: [DynamicFaceObservation]
+    var inferredDynamic: [DynamicFaceObservation]
+    let migratedFromLegacy: Bool
+
+    var userID: UUID { staticTemplate.userID }
+    var totalDynamicCount: Int { confirmedDynamic.count + inferredDynamic.count }
 }
 
 nonisolated enum TemplateVaultError: Error, Equatable, Sendable {
@@ -222,7 +262,16 @@ nonisolated enum TemplateVaultError: Error, Equatable, Sendable {
     case templateNotFound
 }
 
-/// Isolated dual-version encrypted template store owned solely by `UnlockAdjudicator`.
+// MARK: - Isolated Three-Category Encrypted Template Vault (TemplateVault v2)
+
+/// Isolated three-category encrypted template store owned solely by `UnlockAdjudicator`.
+///
+/// Architectural isolation:
+///   - `static` (`template_<UUID>_static.enc`) is ONLY written by `aggregateAndSaveTemplate` (enrollment)
+///     and one-time legacy migration. No evolution method can write to `static`.
+///   - `confirmedDynamic` (`template_<UUID>_confirmed_dynamic.enc`) and `inferredDynamic`
+///     (`template_<UUID>_inferred_dynamic.enc`) are stored in separate AES-256-GCM files with distinct
+///     Keychain keys and AAD tags.
 nonisolated struct TemplateVault: Sendable {
     let vaultDirectoryURL: URL
     let keychainService: String
@@ -240,8 +289,11 @@ nonisolated struct TemplateVault: Sendable {
         self.keyStore = keyStore
     }
 
-    /// Aggregates per-bucket samples (`mean -> L2 normalize`), encrypts the immutable original baseline
-    /// (`template_<UUID>_original.enc`), and removes any prior evolved artifact for this `userID`.
+    // MARK: - Enrollment Write Path (Sole Non-Migration Writer of `static`)
+
+    /// Aggregates per-bucket enrollment samples (`mean -> L2 normalize`), seals the read-only `static`
+    /// template (`template_<UUID>_static.enc`), clears any prior dynamic observations for this `userID`,
+    /// and cleans up any superseded legacy artifacts.
     func aggregateAndSaveTemplate(
         userID: UUID,
         samples: [EnrollmentFeatureSample],
@@ -253,7 +305,6 @@ nonisolated struct TemplateVault: Sendable {
             throw TemplateVaultError.insufficientEnrollmentSamples
         }
 
-        // Group samples by pose bucket and compute mean + L2-normalized embedding per bucket.
         var grouped: [FacePoseDirection: [EnrollmentFeatureSample]] = [:]
         for sample in samples {
             guard sample.embedding.count == FacePrintOutput.embeddingDimension else { continue }
@@ -287,7 +338,7 @@ nonisolated struct TemplateVault: Sendable {
         }
 
         let template = SealedIdentityTemplate(
-            schemaVersion: 2,
+            schemaVersion: 3,
             userID: userID,
             createdAt: Date(),
             providerID: providerID,
@@ -295,36 +346,98 @@ nonisolated struct TemplateVault: Sendable {
             totalSampleCount: entries.reduce(0) { $0 + $1.sampleCount },
             bucketEntries: entries,
             globalCentroidEmbedding: globalCentroid,
-            evolutionMetadata: .originalBaseline(),
+            evolutionMetadata: nil,
             faceRole: faceRole
         )
 
-        try persistEncrypted(
+        try persistEncryptedPayload(
             template,
-            fileURL: originalTemplateFileURL(for: userID),
-            keyRef: originalKeyReference(for: userID),
-            aad: originalTemplateAAD(userID: userID)
+            fileURL: staticTemplateFileURL(for: userID),
+            keyRef: staticKeyReference(for: userID),
+            aad: staticTemplateAAD(userID: userID)
         )
-        // Clean up superseded evolved and v1 legacy artifacts only after the new original template is safely persisted.
-        deleteEvolvedTemplateOnly(userID: userID)
-        securelyDeleteFile(at: legacyTemplateFileURL(for: userID))
+        // Re-enrollment establishes a clean baseline: remove prior dynamic observations & any legacy files.
+        resetDynamic(userID: userID)
+        cleanupLegacyFilesAndKeys(userID: userID)
         return template
     }
 
-    /// Persists a separately versioned evolved template (`template_<UUID>_evolved.enc`) with its own
-    /// AES-256-GCM key and AAD, leaving `template_<UUID>_original.enc` completely untouched.
-    func saveEvolvedTemplate(_ template: SealedIdentityTemplate) throws {
-        try persistEncrypted(
-            template,
-            fileURL: evolvedTemplateFileURL(for: template.userID),
-            keyRef: evolvedKeyReference(for: template.userID),
-            aad: evolvedTemplateAAD(userID: template.userID)
+    // MARK: - Dynamic Observation Persistence (NEVER Touches `static`)
+
+    /// Persists the `confirmedDynamic` observation list for `userID` to its isolated encrypted file.
+    /// Deletes the file & key cleanly if `observations` is empty. NEVER touches `static`.
+    func saveConfirmedDynamic(
+        _ observations: [DynamicFaceObservation],
+        for userID: UUID,
+        updatedAt: Date = Date()
+    ) throws {
+        try saveDynamicCategory(
+            observations,
+            source: .confirmedDynamic,
+            for: userID,
+            updatedAt: updatedAt
         )
     }
 
-    /// Loads all enrolled users as `(original, evolved?)` pairs, transparently supporting both
-    /// v2 dual-version files (`template_<UUID>_original.enc`) and v1 legacy files (`template_<UUID>.enc`).
-    func loadAllTemplatePairs() -> [DualVersionTemplateRecord] {
+    /// Persists the `inferredDynamic` observation list for `userID` to its isolated encrypted file.
+    /// Deletes the file & key cleanly if `observations` is empty. NEVER touches `static`.
+    func saveInferredDynamic(
+        _ observations: [DynamicFaceObservation],
+        for userID: UUID,
+        updatedAt: Date = Date()
+    ) throws {
+        try saveDynamicCategory(
+            observations,
+            source: .inferredDynamic,
+            for: userID,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func saveDynamicCategory(
+        _ observations: [DynamicFaceObservation],
+        source: DynamicObservationSource,
+        for userID: UUID,
+        updatedAt: Date
+    ) throws {
+        let fileURL = dynamicFileURL(for: userID, source: source)
+        let keyRef = dynamicKeyReference(for: userID, source: source)
+        let aad = dynamicAAD(userID: userID, source: source)
+
+        let filtered = observations.filter {
+            $0.source == source && $0.embedding.count == FacePrintOutput.embeddingDimension
+        }
+
+        if filtered.isEmpty {
+            keyStore.deleteKey(for: keyRef)
+            securelyDeleteFile(at: fileURL)
+            return
+        }
+
+        let payload = SealedDynamicCategoryStore(
+            schemaVersion: 2,
+            userID: userID,
+            source: source,
+            updatedAt: updatedAt,
+            observations: filtered
+        )
+        try persistEncryptedPayload(payload, fileURL: fileURL, keyRef: keyRef, aad: aad)
+    }
+
+    /// One-click dynamic reset: securely deletes both `confirmedDynamic` and `inferredDynamic`
+    /// encrypted files and their Keychain keys. Strictly NEVER touches `static`.
+    func resetDynamic(userID: UUID) {
+        keyStore.deleteKey(for: dynamicKeyReference(for: userID, source: .confirmedDynamic))
+        securelyDeleteFile(at: dynamicFileURL(for: userID, source: .confirmedDynamic))
+        keyStore.deleteKey(for: dynamicKeyReference(for: userID, source: .inferredDynamic))
+        securelyDeleteFile(at: dynamicFileURL(for: userID, source: .inferredDynamic))
+    }
+
+    // MARK: - Loading & One-Time Legacy Migration
+
+    /// Loads all enrolled user records (`static` + `confirmedDynamic` + `inferredDynamic`),
+    /// transparently migrating any legacy v1/v1.1 vaults into frozen `static` on first load.
+    func loadAllUserRecords() -> [UserTemplateVaultRecord] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: vaultDirectoryURL, includingPropertiesForKeys: nil) else {
             return []
@@ -332,121 +445,247 @@ nonisolated struct TemplateVault: Sendable {
 
         var userIDs = Set<UUID>()
         for url in files where url.lastPathComponent.hasPrefix("template_") && url.pathExtension == "enc" {
-            let stem = url.deletingPathExtension().lastPathComponent
-            let strippedPrefix = String(stem.dropFirst("template_".count))
-            let uuidCandidate: String
-            if strippedPrefix.hasSuffix("_original") {
-                uuidCandidate = String(strippedPrefix.dropLast("_original".count))
-            } else if strippedPrefix.hasSuffix("_evolved") {
-                uuidCandidate = String(strippedPrefix.dropLast("_evolved".count))
-            } else {
-                uuidCandidate = strippedPrefix
-            }
-            if let uid = UUID(uuidString: uuidCandidate) {
+            if let uid = Self.extractUserID(fromVaultFilename: url.lastPathComponent) {
                 userIDs.insert(uid)
             }
         }
 
-        var loaded: [DualVersionTemplateRecord] = []
-        for uid in userIDs {
-            if let pair = try? loadTemplatePair(userID: uid) {
-                loaded.append(pair)
+        var loaded: [UserTemplateVaultRecord] = []
+        for uid in userIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            if let record = try? loadUserRecord(userID: uid) {
+                loaded.append(record)
             }
         }
         return loaded
     }
 
-    /// Returns the currently active template (`evolved ?? original`) for every enrolled user.
-    func loadAllTemplates() -> [SealedIdentityTemplate] {
-        loadAllTemplatePairs().map(\.active)
-    }
-
-    func loadTemplatePair(userID: UUID) throws -> DualVersionTemplateRecord {
-        let original = try loadOriginalTemplate(userID: userID)
-        let evolved = try? loadEvolvedTemplate(userID: userID)
-        return DualVersionTemplateRecord(original: original, evolved: evolved)
-    }
-
-    func loadOriginalTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        let origURL = originalTemplateFileURL(for: userID)
-        if FileManager.default.fileExists(atPath: origURL.path) {
-            return try openEncrypted(
-                fileURL: origURL,
-                keyRef: originalKeyReference(for: userID),
-                aad: originalTemplateAAD(userID: userID)
-            )
-        }
-
-        // Seamless backwards compatibility with v1 `template_<UUID>.enc` enrollments.
-        let legacyURL = legacyTemplateFileURL(for: userID)
-        if FileManager.default.fileExists(atPath: legacyURL.path) {
-            return try openEncrypted(
-                fileURL: legacyURL,
-                keyRef: originalKeyReference(for: userID),
-                aad: legacyTemplateAAD(userID: userID)
-            )
-        }
-
-        throw TemplateVaultError.templateNotFound
-    }
-
-    func loadEvolvedTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        let evolvedURL = evolvedTemplateFileURL(for: userID)
-        guard FileManager.default.fileExists(atPath: evolvedURL.path) else {
-            throw TemplateVaultError.templateNotFound
-        }
-        return try openEncrypted(
-            fileURL: evolvedURL,
-            keyRef: evolvedKeyReference(for: userID),
-            aad: evolvedTemplateAAD(userID: userID)
+    /// Loads a single user's three-category vault record, migrating legacy templates to frozen `static` once if needed.
+    func loadUserRecord(userID: UUID) throws -> UserTemplateVaultRecord {
+        let (staticTemplate, migrated) = try loadOrMigrateStaticTemplate(userID: userID)
+        let confirmed = (try? loadDynamicCategory(.confirmedDynamic, userID: userID)) ?? []
+        let inferred = (try? loadDynamicCategory(.inferredDynamic, userID: userID)) ?? []
+        return UserTemplateVaultRecord(
+            staticTemplate: staticTemplate,
+            confirmedDynamic: confirmed,
+            inferredDynamic: inferred,
+            migratedFromLegacy: migrated
         )
     }
 
+    /// Read-only loader for `static` template (runs one-time legacy migration only when `_static.enc` does not exist).
+    func loadStaticTemplate(userID: UUID) throws -> SealedIdentityTemplate {
+        try loadOrMigrateStaticTemplate(userID: userID).template
+    }
+
+    /// Compatibility helper returning every enrolled user's read-only `static` template.
+    func loadAllTemplates() -> [SealedIdentityTemplate] {
+        loadAllUserRecords().map(\.staticTemplate)
+    }
+
+    /// Compatibility helper returning a single user's read-only `static` template.
     func loadEncryptedTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        try loadTemplatePair(userID: userID).active
+        try loadStaticTemplate(userID: userID)
     }
 
-    /// One-click rollback: securely deletes the evolved artifact & its Keychain key and returns
-    /// the untouched immutable original template directly from disk (guaranteed bitwise identical).
-    func rollbackToOriginal(userID: UUID) throws -> SealedIdentityTemplate {
-        let original = try loadOriginalTemplate(userID: userID)
-        deleteEvolvedTemplateOnly(userID: userID)
-        return original
+    /// Loads one dynamic observation category (`confirmedDynamic` or `inferredDynamic`) for `userID`.
+    func loadDynamicCategory(
+        _ source: DynamicObservationSource,
+        userID: UUID
+    ) throws -> [DynamicFaceObservation] {
+        let fileURL = dynamicFileURL(for: userID, source: source)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return []
+        }
+        let store: SealedDynamicCategoryStore = try openEncryptedPayload(
+            SealedDynamicCategoryStore.self,
+            fileURL: fileURL,
+            keyRef: dynamicKeyReference(for: userID, source: source),
+            aad: dynamicAAD(userID: userID, source: source)
+        )
+        return store.observations.compactMap { obs -> DynamicFaceObservation? in
+            guard obs.source == source, obs.embedding.count == FacePrintOutput.embeddingDimension else {
+                return nil
+            }
+            // Enforce unit-norm invariant at the vault load boundary so runtime matching can
+            // safely use fast `dotSimilarityUnit` without recomputing vector norms on every frame.
+            let (unit, norm) = FacePrintVectorMath.l2Normalize(obs.embedding)
+            guard norm > FacePrintVectorMath.l2NormEpsilon else { return nil }
+            if abs(norm - 1.0) <= 1e-3 {
+                return obs
+            }
+            return DynamicFaceObservation(
+                id: obs.id,
+                embedding: unit,
+                source: obs.source,
+                poseDirection: obs.poseDirection,
+                facePrintConfidence: obs.facePrintConfidence,
+                frameQualityScore: obs.frameQualityScore,
+                detectionConfidence: obs.detectionConfidence,
+                createdAt: obs.createdAt,
+                expiresAt: obs.expiresAt,
+                lastMatchedAt: obs.lastMatchedAt,
+                hitCount: obs.hitCount
+            )
+        }
     }
 
-    func deleteEvolvedTemplateOnly(userID: UUID) {
-        keyStore.deleteKey(for: evolvedKeyReference(for: userID))
-        securelyDeleteFile(at: evolvedTemplateFileURL(for: userID))
-    }
-
+    /// Permanently deletes an enrolled user's `static`, `confirmedDynamic`, `inferredDynamic`,
+    /// and any legacy encrypted files + Keychain keys.
     func deleteTemplate(userID: UUID) {
-        deleteEvolvedTemplateOnly(userID: userID)
-        keyStore.deleteKey(for: originalKeyReference(for: userID))
-        securelyDeleteFile(at: originalTemplateFileURL(for: userID))
-        securelyDeleteFile(at: legacyTemplateFileURL(for: userID))
+        resetDynamic(userID: userID)
+        keyStore.deleteKey(for: staticKeyReference(for: userID))
+        securelyDeleteFile(at: staticTemplateFileURL(for: userID))
+        cleanupLegacyFilesAndKeys(userID: userID)
+    }
+
+    // MARK: - Immutability Verification Helpers (Strictly Digest-Only)
+
+    /// Returns the SHA-256 hex digest of the raw encrypted bytes of `template_<UUID>_static.enc` on disk.
+    /// Used to verify byte-for-byte immutability of the on-disk `static` artifact across evolution runs.
+    func staticTemplateFileSHA256Hex(userID: UUID) -> String? {
+        let url = staticTemplateFileURL(for: userID)
+        guard let bytes = try? Data(contentsOf: url) else { return nil }
+        let digest = SHA256.hash(data: bytes)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func staticTemplateFileURL(for userID: UUID) -> URL {
+        vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString)_static.enc")
+    }
+
+    func dynamicFileURL(for userID: UUID, source: DynamicObservationSource) -> URL {
+        switch source {
+        case .confirmedDynamic:
+            return vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString)_confirmed_dynamic.enc")
+        case .inferredDynamic:
+            return vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString)_inferred_dynamic.enc")
+        }
+    }
+
+    // MARK: - One-Time Legacy Migration (`v1 / v1.1` -> Frozen `static`)
+
+    private func loadOrMigrateStaticTemplate(
+        userID: UUID
+    ) throws -> (template: SealedIdentityTemplate, migratedFromLegacy: Bool) {
+        let staticURL = staticTemplateFileURL(for: userID)
+        if FileManager.default.fileExists(atPath: staticURL.path) {
+            let tpl: SealedIdentityTemplate = try openEncryptedPayload(
+                SealedIdentityTemplate.self,
+                fileURL: staticURL,
+                keyRef: staticKeyReference(for: userID),
+                aad: staticTemplateAAD(userID: userID)
+            )
+            return (tpl, false)
+        }
+
+        // Legacy migration: historical EMA updates merged into the active mean cannot be separated
+        // back into individual observations. Promote the currently active legacy mean
+        // (`_evolved.enc` if present and valid, else `_original.enc`, else v1 `.enc`) as the new
+        // frozen `static` template, verify readability, and securely remove superseded legacy files.
+        let legacyCandidate: SealedIdentityTemplate?
+        if let evolved = try? openLegacyEvolvedTemplate(userID: userID) {
+            legacyCandidate = evolved
+        } else if let original = try? openLegacyOriginalTemplate(userID: userID) {
+            legacyCandidate = original
+        } else if let v1 = try? openLegacyV1Template(userID: userID) {
+            legacyCandidate = v1
+        } else {
+            legacyCandidate = nil
+        }
+
+        guard let sourceTemplate = legacyCandidate else {
+            throw TemplateVaultError.templateNotFound
+        }
+
+        let frozenStatic = SealedIdentityTemplate(
+            schemaVersion: 3,
+            userID: sourceTemplate.userID,
+            createdAt: sourceTemplate.createdAt,
+            providerID: sourceTemplate.providerID,
+            usedFewerAngles: sourceTemplate.usedFewerAngles,
+            totalSampleCount: sourceTemplate.totalSampleCount,
+            bucketEntries: sourceTemplate.bucketEntries,
+            globalCentroidEmbedding: sourceTemplate.globalCentroidEmbedding,
+            evolutionMetadata: nil,
+            faceRole: sourceTemplate.faceRole
+        )
+
+        try persistEncryptedPayload(
+            frozenStatic,
+            fileURL: staticURL,
+            keyRef: staticKeyReference(for: userID),
+            aad: staticTemplateAAD(userID: userID)
+        )
+
+        // Verify the newly written static file decrypts cleanly before removing legacy files/keys.
+        let verified: SealedIdentityTemplate = try openEncryptedPayload(
+            SealedIdentityTemplate.self,
+            fileURL: staticURL,
+            keyRef: staticKeyReference(for: userID),
+            aad: staticTemplateAAD(userID: userID)
+        )
+        cleanupLegacyFilesAndKeys(userID: userID)
+        return (verified, true)
+    }
+
+    private func openLegacyEvolvedTemplate(userID: UUID) throws -> SealedIdentityTemplate {
+        try openEncryptedPayload(
+            SealedIdentityTemplate.self,
+            fileURL: legacyEvolvedFileURL(for: userID),
+            keyRef: legacyEvolvedKeyReference(for: userID),
+            aad: legacyEvolvedTemplateAAD(userID: userID)
+        )
+    }
+
+    private func openLegacyOriginalTemplate(userID: UUID) throws -> SealedIdentityTemplate {
+        try openEncryptedPayload(
+            SealedIdentityTemplate.self,
+            fileURL: legacyOriginalFileURL(for: userID),
+            keyRef: legacyOriginalKeyReference(for: userID),
+            aad: legacyOriginalTemplateAAD(userID: userID)
+        )
+    }
+
+    private func openLegacyV1Template(userID: UUID) throws -> SealedIdentityTemplate {
+        try openEncryptedPayload(
+            SealedIdentityTemplate.self,
+            fileURL: legacyV1FileURL(for: userID),
+            keyRef: legacyOriginalKeyReference(for: userID),
+            aad: legacyV1TemplateAAD(userID: userID)
+        )
+    }
+
+    private func cleanupLegacyFilesAndKeys(userID: UUID) {
+        keyStore.deleteKey(for: legacyEvolvedKeyReference(for: userID))
+        keyStore.deleteKey(for: legacyOriginalKeyReference(for: userID))
+        securelyDeleteFile(at: legacyEvolvedFileURL(for: userID))
+        securelyDeleteFile(at: legacyOriginalFileURL(for: userID))
+        securelyDeleteFile(at: legacyV1FileURL(for: userID))
     }
 
     // MARK: - Private Encrypted Persistence
 
-    private func openEncrypted(
+    private func openEncryptedPayload<T: Decodable>(
+        _ type: T.Type,
         fileURL: URL,
         keyRef: EnrollmentKeyReference,
         aad: Data
-    ) throws -> SealedIdentityTemplate {
+    ) throws -> T {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw TemplateVaultError.templateNotFound
         }
         let key = try keyStore.loadKey(for: keyRef)
         let encrypted = try Data(contentsOf: fileURL)
         let box = try AES.GCM.SealedBox(combined: encrypted)
-        let plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
+        var plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
+        defer { RecognizeMeSecureMemory.zeroOut(&plaintext) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(SealedIdentityTemplate.self, from: plaintext)
+        return try decoder.decode(T.self, from: plaintext)
     }
 
-    private func persistEncrypted(
-        _ template: SealedIdentityTemplate,
+    private func persistEncryptedPayload<T: Encodable>(
+        _ value: T,
         fileURL: URL,
         keyRef: EnrollmentKeyReference,
         aad: Data
@@ -465,11 +704,11 @@ nonisolated struct TemplateVault: Sendable {
             createdNewKey = true
         }
 
-        // Encode and seal strictly in memory BEFORE modifying Keychain or disk.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let plaintext = try encoder.encode(template)
+        var plaintext = try encoder.encode(value)
+        defer { RecognizeMeSecureMemory.zeroOut(&plaintext) }
 
         let sealed = try AES.GCM.seal(
             plaintext,
@@ -498,19 +737,51 @@ nonisolated struct TemplateVault: Sendable {
         RecognizeMeSecureFileIO.securelyDeleteFile(at: fileURL)
     }
 
-    private func originalTemplateFileURL(for userID: UUID) -> URL {
+    // MARK: - Filenames, Key References & AAD Tags
+
+    static func extractUserID(fromVaultFilename filename: String) -> UUID? {
+        RecognizeMeVaultFileName.parse(filename)?.userID
+    }
+
+    private func legacyOriginalFileURL(for userID: UUID) -> URL {
         vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString)_original.enc")
     }
 
-    private func evolvedTemplateFileURL(for userID: UUID) -> URL {
+    private func legacyEvolvedFileURL(for userID: UUID) -> URL {
         vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString)_evolved.enc")
     }
 
-    private func legacyTemplateFileURL(for userID: UUID) -> URL {
+    private func legacyV1FileURL(for userID: UUID) -> URL {
         vaultDirectoryURL.appendingPathComponent("template_\(userID.uuidString).enc")
     }
 
-    private func originalKeyReference(for userID: UUID) -> EnrollmentKeyReference {
+    private func staticKeyReference(for userID: UUID) -> EnrollmentKeyReference {
+        EnrollmentKeyReference(
+            service: keychainService,
+            account: "template.static.\(userID.uuidString)",
+            algorithm: EnrollmentKeyReference.defaultAlgorithm
+        )
+    }
+
+    private func dynamicKeyReference(
+        for userID: UUID,
+        source: DynamicObservationSource
+    ) -> EnrollmentKeyReference {
+        let prefix: String
+        switch source {
+        case .confirmedDynamic:
+            prefix = "template.confirmed_dynamic."
+        case .inferredDynamic:
+            prefix = "template.inferred_dynamic."
+        }
+        return EnrollmentKeyReference(
+            service: keychainService,
+            account: "\(prefix)\(userID.uuidString)",
+            algorithm: EnrollmentKeyReference.defaultAlgorithm
+        )
+    }
+
+    private func legacyOriginalKeyReference(for userID: UUID) -> EnrollmentKeyReference {
         EnrollmentKeyReference(
             service: keychainService,
             account: "template.\(userID.uuidString)",
@@ -518,7 +789,7 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    private func evolvedKeyReference(for userID: UUID) -> EnrollmentKeyReference {
+    private func legacyEvolvedKeyReference(for userID: UUID) -> EnrollmentKeyReference {
         EnrollmentKeyReference(
             service: keychainService,
             account: "template.evolved.\(userID.uuidString)",
@@ -526,15 +797,28 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    private func originalTemplateAAD(userID: UUID) -> Data {
+    private func staticTemplateAAD(userID: UUID) -> Data {
+        Data("RecognizeMe:vault-template-static:\(userID.uuidString)".utf8)
+    }
+
+    private func dynamicAAD(userID: UUID, source: DynamicObservationSource) -> Data {
+        switch source {
+        case .confirmedDynamic:
+            return Data("RecognizeMe:vault-template-confirmed-dynamic:\(userID.uuidString)".utf8)
+        case .inferredDynamic:
+            return Data("RecognizeMe:vault-template-inferred-dynamic:\(userID.uuidString)".utf8)
+        }
+    }
+
+    private func legacyOriginalTemplateAAD(userID: UUID) -> Data {
         Data("RecognizeMe:vault-template-original:\(userID.uuidString)".utf8)
     }
 
-    private func evolvedTemplateAAD(userID: UUID) -> Data {
+    private func legacyEvolvedTemplateAAD(userID: UUID) -> Data {
         Data("RecognizeMe:vault-template-evolved:\(userID.uuidString)".utf8)
     }
 
-    private func legacyTemplateAAD(userID: UUID) -> Data {
+    private func legacyV1TemplateAAD(userID: UUID) -> Data {
         Data("RecognizeMe:vault-template:\(userID.uuidString)".utf8)
     }
 }
@@ -543,16 +827,35 @@ nonisolated struct TemplateVault: Sendable {
 
 nonisolated struct TemplateEvolutionAuditLog: Sendable {
     let fileURL: URL
+    /// Production defaults to asynchronous background writes (`false`) so lock-screen adjudication
+    /// never blocks on JSONL disk I/O; verification suites pass `true` for immediate read-back.
+    let synchronous: Bool
 
-    init(fileURL: URL? = nil) {
+    init(fileURL: URL? = nil, synchronous: Bool = false) {
         self.fileURL = fileURL ?? RecognizeMeSharedPaths.templateEvolutionAuditLogFileURL
+        self.synchronous = synchronous
     }
 
     func append(_ record: TemplateEvolutionAuditRecord) {
-        RecognizeMeJSONLLogger.appendSync(record, to: fileURL, sortedKeys: true)
+        if synchronous {
+            RecognizeMeJSONLLogger.appendSync(record, to: fileURL, sortedKeys: true)
+        } else {
+            RecognizeMeJSONLLogger.appendAsync(record, to: fileURL, sortedKeys: true)
+        }
+    }
+
+    func appendBatch(_ records: [TemplateEvolutionAuditRecord]) {
+        if synchronous {
+            RecognizeMeJSONLLogger.appendBatchSync(records, to: fileURL, sortedKeys: true)
+        } else {
+            RecognizeMeJSONLLogger.appendBatchAsync(records, to: fileURL, sortedKeys: true)
+        }
     }
 
     func readRecentRecords(limit: Int = 50) -> [TemplateEvolutionAuditRecord] {
+        if !synchronous {
+            RecognizeMeJSONLLogger.flush()
+        }
         guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return [] }
         let lines = text.split(separator: "\n").suffix(max(1, limit))
         let decoder = JSONDecoder()

@@ -15,8 +15,11 @@
 //
 
 import CoreGraphics
+import CoreVideo
 import Foundation
+import ImageIO
 import QuartzCore
+import Synchronization
 import Vision
 
 // MARK: - Centralized Unlock Gate Constants
@@ -543,23 +546,27 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
 
 nonisolated protocol LockScreenFacePresenceDetecting: Sendable {
     func detectFacePresent(in image: CGImage) -> Bool
+    func detectFacePresent(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Bool
     func warmUpIfNeeded()
 }
 
 nonisolated extension LockScreenFacePresenceDetecting {
+    func detectFacePresent(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Bool {
+        false
+    }
+
     func warmUpIfNeeded() {}
 }
 
 /// Fast, persistent Vision face-rectangle detector (`VNDetectFaceRectanglesRequestRevision3`)
 /// used strictly during the lock-screen observation period without invoking ArcFace CoreML inference
 /// or creating an `UnlockAdjudicator` operation.
-nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePresenceDetecting, @unchecked Sendable {
+nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePresenceDetecting, Sendable {
     private let minConfidence: Double
-    private let visionLock = NSLock()
-    private let rectRequest: VNDetectFaceRectanglesRequest = {
+    private let rectRequest: Mutex<VNDetectFaceRectanglesRequest> = {
         let req = VNDetectFaceRectanglesRequest()
         req.revision = VNDetectFaceRectanglesRequestRevision3
-        return req
+        return Mutex(req)
     }()
 
     init(minConfidence: Double = LockScreenUnlockGateDefaults.observationMinFaceConfidence) {
@@ -585,17 +592,45 @@ nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePres
     }
 
     func detectFacePresent(in image: CGImage) -> Bool {
-        visionLock.withLock {
+        rectRequest.withLock { req in
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-            do {
-                try handler.perform([rectRequest])
-            } catch {
-                return false
-            }
-            guard let observations = rectRequest.results, !observations.isEmpty else {
-                return false
-            }
-            return observations.contains { Double($0.confidence) >= minConfidence }
+            return performFacePresenceRequest(req, using: handler)
         }
+    }
+
+    private struct PixelBufferRef: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+    }
+
+    func detectFacePresent(
+        in pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation = .upMirrored
+    ) -> Bool {
+        // `withLock` runs synchronously and never retains `pixelBuffer` past return;
+        // bridging through a local Sendable box keeps `req` disconnected from the caller's region.
+        let bufferRef = PixelBufferRef(buffer: pixelBuffer)
+        return rectRequest.withLock { req in
+            let handler = VNImageRequestHandler(
+                cvPixelBuffer: bufferRef.buffer,
+                orientation: orientation,
+                options: [:]
+            )
+            return performFacePresenceRequest(req, using: handler)
+        }
+    }
+
+    private func performFacePresenceRequest(
+        _ request: VNDetectFaceRectanglesRequest,
+        using handler: VNImageRequestHandler
+    ) -> Bool {
+        do {
+            try handler.perform([request])
+        } catch {
+            return false
+        }
+        guard let observations = request.results, !observations.isEmpty else {
+            return false
+        }
+        return observations.contains { Double($0.confidence) >= minConfidence }
     }
 }

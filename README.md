@@ -49,7 +49,7 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ### First-time setup
 
-Open the setup window (automatically on first install, via **Open Setup…** in the RecognizeMe menu bar menu, or by clicking **Add Face** in **System Settings** > **RecognizeMe**) and work through each item:
+Open the setup window (automatically on first install, by opening RecognizeMe, or by clicking **Add Face** in **System Settings** > **RecognizeMe**) and work through each item:
 
 1. Enable **Start RecognizeMe automatically at login** if you want it running after reboot.
 2. Grant **Camera** and **Accessibility** permissions.
@@ -114,7 +114,7 @@ tccutil reset Camera ryo.RecognizeMe
 
 Or do it manually without Terminal:
 
-1. Quit RecognizeMe.
+1. Quit RecognizeMe in Activity Monitor.
 2. In **System Settings** > **Privacy & Security** > **Accessibility**, first toggle RecognizeMe off, then remove it with the minus (`-`) button.
 3. Relaunch RecognizeMe and re-enable the permission when prompted.
 

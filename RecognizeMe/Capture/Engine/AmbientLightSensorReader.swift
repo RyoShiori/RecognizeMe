@@ -14,6 +14,7 @@ import Darwin
 import Foundation
 import IOKit
 import os
+import Synchronization
 
 // MARK: - Lighting Supply Source & Fallback Contracts
 
@@ -132,18 +133,20 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         let getTimestamp: EventGetTimestampFn?
     }
 
+    private struct SensorState: @unchecked Sendable {
+        var clientRef: UnsafeMutableRawPointer?
+        var serviceObject: AnyObject?
+        var matchedServiceClass: String = "unavailable"
+        var activeClientTypeName: String = "none"
+        var lastUnavailableReason: ALSFallbackReason?
+        var lastReprobeTime: CFAbsoluteTime = 0
+    }
+
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "Lighting")
 
-    private let lock = NSLock()
+    private let state = Mutex<SensorState>(SensorState())
     private let iokitHandle: UnsafeMutableRawPointer?
     private let symbols: ResolvedSymbols?
-
-    private var clientRef: UnsafeMutableRawPointer?
-    private var serviceObject: AnyObject?
-    private var matchedServiceClass: String = "unavailable"
-    private var activeClientTypeName: String = "none"
-    private var lastUnavailableReason: ALSFallbackReason?
-    private var lastReprobeTime: CFAbsoluteTime = 0
     private let reprobeCooldownSeconds: CFAbsoluteTime = 2.0
 
     /// Factory respecting `FaceCaptureConfiguration.enablesDirectALS` (and `RECOGNIZEME_DISABLE_ALS=1` in Debug).
@@ -164,7 +167,7 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else {
             self.iokitHandle = nil
             self.symbols = nil
-            self.lastUnavailableReason = .iokitSymbolsUnavailable
+            self.state.withLock { $0.lastUnavailableReason = .iokitSymbolsUnavailable }
             Self.logger.notice("[ALS] Unavailable: dlopen(IOKit) failed -> source=exif_fallback reason=iokit_symbols_unavailable")
             return
         }
@@ -180,12 +183,12 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
               let getFloat = Self.loadSymbol(handle, "IOHIDEventGetFloatValue", as: EventGetFloatFn.self),
               let getInt = Self.loadSymbol(handle, "IOHIDEventGetIntegerValue", as: EventGetIntFn.self) else {
             self.symbols = nil
-            self.lastUnavailableReason = .iokitSymbolsUnavailable
+            self.state.withLock { $0.lastUnavailableReason = .iokitSymbolsUnavailable }
             Self.logger.notice("[ALS] Unavailable: required IOHIDEventSystem symbols missing -> source=exif_fallback reason=iokit_symbols_unavailable")
             return
         }
 
-        self.symbols = ResolvedSymbols(
+        let resolvedSymbols = ResolvedSymbols(
             createWithType: createWithType,
             createClient: createClient,
             setMatching: setMatching,
@@ -196,12 +199,12 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             getInt: getInt,
             getTimestamp: Self.loadSymbol(handle, "IOHIDEventGetTimeStamp", as: EventGetTimestampFn.self)
         )
+        self.symbols = resolvedSymbols
 
-        lock.lock()
-        let initialReading = connectLocked()
-        let desc = describeLocked()
-        let reason = lastUnavailableReason
-        lock.unlock()
+        let (initialReading, desc, reason) = state.withLock { s -> (ALSReading?, String, ALSFallbackReason?) in
+            let reading = Self.connectLocked(state: &s, symbols: resolvedSymbols)
+            return (reading, Self.describeLocked(state: s), s.lastUnavailableReason)
+        }
 
         if let reading = initialReading {
             let luxFormatted = String(format: "%.2f", reading.lux)
@@ -217,76 +220,66 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
     }
 
     deinit {
-        lock.lock()
-        releaseClientLocked()
-        lock.unlock()
+        state.withLock { Self.releaseClientLocked(state: &$0) }
         if let handle = iokitHandle {
             dlclose(handle)
         }
     }
 
     var isHardwareAvailable: Bool {
-        lock.lock()
-        let available = (clientRef != nil && serviceObject != nil)
-        lock.unlock()
-        return available
+        state.withLock { $0.clientRef != nil && $0.serviceObject != nil }
     }
 
     var unavailableReason: ALSFallbackReason? {
-        lock.lock()
-        let reason = lastUnavailableReason
-        lock.unlock()
-        return reason
+        state.withLock { $0.lastUnavailableReason }
     }
 
     var serviceDescription: String {
-        lock.lock()
-        let desc = describeLocked()
-        lock.unlock()
-        return desc
+        state.withLock { Self.describeLocked(state: $0) }
     }
 
     func readCurrentLux() -> ALSReading? {
-        lock.lock()
-        defer { lock.unlock() }
+        let syms = symbols
+        let cooldown = reprobeCooldownSeconds
+        return state.withLock { s in
+            guard let syms else {
+                s.lastUnavailableReason = .iokitSymbolsUnavailable
+                return nil
+            }
 
-        guard let syms = symbols else {
-            lastUnavailableReason = .iokitSymbolsUnavailable
+            if let svcObj = s.serviceObject {
+                if let reading = Self.readFromServiceLocked(svcObj, symbols: syms, state: s) {
+                    s.lastUnavailableReason = nil
+                    return reading
+                }
+                // Service handle stopped returning valid events (e.g., sleep/wake or clamshell transition).
+                s.lastUnavailableReason = .eventReadFailed
+            }
+
+            // Throttled reconnect attempt: back off to 60 s on cameraless desktops lacking ALS hardware
+            // (`.sensorServiceNotFound`, while still re-checking slowly in case a Studio Display is plugged in).
+            let effectiveCooldown = (s.lastUnavailableReason == .sensorServiceNotFound)
+                ? max(cooldown, 60.0)
+                : cooldown
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - s.lastReprobeTime >= effectiveCooldown {
+                s.lastReprobeTime = now
+                if let recovered = Self.connectLocked(state: &s, symbols: syms) {
+                    s.lastUnavailableReason = nil
+                    return recovered
+                }
+            }
+
             return nil
         }
-
-        if let svcObj = serviceObject {
-            if let reading = readFromServiceLocked(svcObj, symbols: syms) {
-                lastUnavailableReason = nil
-                return reading
-            }
-            // Service handle stopped returning valid events (e.g., sleep/wake or clamshell transition).
-            lastUnavailableReason = .eventReadFailed
-        }
-
-        // Throttled reconnect attempt: back off to 60 s on cameraless desktops lacking ALS hardware
-        // (`.sensorServiceNotFound`, while still re-checking slowly in case a Studio Display is plugged in).
-        let effectiveCooldown = (lastUnavailableReason == .sensorServiceNotFound)
-            ? max(reprobeCooldownSeconds, 60.0)
-            : reprobeCooldownSeconds
-        let now = CFAbsoluteTimeGetCurrent()
-        if now - lastReprobeTime >= effectiveCooldown {
-            lastReprobeTime = now
-            if let recovered = connectLocked() {
-                lastUnavailableReason = nil
-                return recovered
-            }
-        }
-
-        return nil
     }
 
-    // MARK: - Private IOHID Helpers (Strictly Read-Only, Called Under `lock`)
+    // MARK: - Private IOHID Helpers (Strictly Read-Only, Called Under `state` Mutex)
 
-    private func connectLocked() -> ALSReading? {
-        releaseClientLocked()
-        guard let syms = symbols else {
-            lastUnavailableReason = .iokitSymbolsUnavailable
+    private static func connectLocked(state s: inout SensorState, symbols syms: ResolvedSymbols?) -> ALSReading? {
+        releaseClientLocked(state: &s)
+        guard let syms else {
+            s.lastUnavailableReason = .iokitSymbolsUnavailable
             return nil
         }
 
@@ -312,7 +305,7 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         }
 
         guard !candidateFactories.isEmpty else {
-            lastUnavailableReason = .hidClientUnavailable
+            s.lastUnavailableReason = .hidClientUnavailable
             return nil
         }
 
@@ -333,40 +326,44 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
 
             // Prefer built-in SPU ALS service if multiple ALS services exist (e.g., Studio Display + MacBook).
             let sortedServices = services.sorted { lhs, rhs in
-                let lhsBuiltIn = Self.boolProperty(lhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
-                let rhsBuiltIn = Self.boolProperty(rhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
+                let lhsBuiltIn = boolProperty(lhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
+                let rhsBuiltIn = boolProperty(rhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
                 return lhsBuiltIn && !rhsBuiltIn
             }
 
             for svcObj in sortedServices {
-                let ioClass = Self.stringProperty(svcObj, key: "IOClass", copyProperty: syms.copyProperty)
-                    ?? Self.stringProperty(svcObj, key: "Product", copyProperty: syms.copyProperty)
+                let ioClass = stringProperty(svcObj, key: "IOClass", copyProperty: syms.copyProperty)
+                    ?? stringProperty(svcObj, key: "Product", copyProperty: syms.copyProperty)
                     ?? "IOHIDService"
 
-                self.matchedServiceClass = ioClass
-                self.activeClientTypeName = candidate.name
+                s.matchedServiceClass = ioClass
+                s.activeClientTypeName = candidate.name
 
-                if let reading = readFromServiceLocked(svcObj, symbols: syms) {
-                    self.clientRef = ref
-                    self.serviceObject = svcObj
-                    self.lastUnavailableReason = nil
+                if let reading = readFromServiceLocked(svcObj, symbols: syms, state: s) {
+                    s.clientRef = ref
+                    s.serviceObject = svcObj
+                    s.lastUnavailableReason = nil
                     return reading
                 }
             }
             Unmanaged<AnyObject>.fromOpaque(ref).release()
         }
 
-        matchedServiceClass = "unavailable"
-        activeClientTypeName = "none"
+        s.matchedServiceClass = "unavailable"
+        s.activeClientTypeName = "none"
         if !sawAnyClient {
-            lastUnavailableReason = .hidClientUnavailable
+            s.lastUnavailableReason = .hidClientUnavailable
         } else {
-            lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
+            s.lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
         }
         return nil
     }
 
-    private func readFromServiceLocked(_ svcObj: AnyObject, symbols syms: ResolvedSymbols) -> ALSReading? {
+    private static func readFromServiceLocked(
+        _ svcObj: AnyObject,
+        symbols syms: ResolvedSymbols,
+        state s: SensorState
+    ) -> ALSReading? {
         let svcPtr = Unmanaged.passUnretained(svcObj).toOpaque()
         guard let eventPtr = syms.copyEvent(svcPtr, HIDConstants.eventTypeAmbientLightSensor, nil, 0) else {
             return nil
@@ -408,24 +405,24 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             levelLux: level,
             cieYLux: cieY,
             timestampTicks: timestamp,
-            serviceClass: matchedServiceClass,
-            clientTypeName: activeClientTypeName
+            serviceClass: s.matchedServiceClass,
+            clientTypeName: s.activeClientTypeName
         )
     }
 
-    private func releaseClientLocked() {
-        serviceObject = nil
-        if let ref = clientRef {
+    private static func releaseClientLocked(state s: inout SensorState) {
+        s.serviceObject = nil
+        if let ref = s.clientRef {
             Unmanaged<AnyObject>.fromOpaque(ref).release()
-            clientRef = nil
+            s.clientRef = nil
         }
     }
 
-    private func describeLocked() -> String {
-        guard clientRef != nil, serviceObject != nil else {
-            return "unavailable(\(lastUnavailableReason?.rawValue ?? "unknown"))"
+    private static func describeLocked(state s: SensorState) -> String {
+        guard s.clientRef != nil, s.serviceObject != nil else {
+            return "unavailable(\(s.lastUnavailableReason?.rawValue ?? "unknown"))"
         }
-        return "\(matchedServiceClass) (IOHIDEventSystem/\(activeClientTypeName), 0xFF00/0x04)"
+        return "\(s.matchedServiceClass) (IOHIDEventSystem/\(s.activeClientTypeName), 0xFF00/0x04)"
     }
 
     private static func loadSymbol<T>(_ handle: UnsafeMutableRawPointer, _ name: String, as type: T.Type) -> T? {

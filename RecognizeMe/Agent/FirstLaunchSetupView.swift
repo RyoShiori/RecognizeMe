@@ -58,6 +58,7 @@ enum SetupWindowStage: Equatable {
 @Observable
 final class SetupWindowState {
     var stage: SetupWindowStage = .permissions
+    var sessionNonce: UInt64 = 0
 }
 
 // MARK: - Offline Local macOS Login Password Verifier (OpenDirectory)
@@ -148,6 +149,7 @@ struct FirstLaunchSetupWindowView: View {
                         onCloseWindow()
                     }
                 )
+                .id(setupState.sessionNonce)
                 .transition(.opacity)
 
             case .passcodePrompt(let standalone):
@@ -170,6 +172,7 @@ struct FirstLaunchSetupWindowView: View {
                         }
                     }
                 )
+                .id(setupState.sessionNonce)
                 .transition(.opacity)
 
             case .enrollment:

@@ -17,6 +17,7 @@
 import CryptoKit
 import Foundation
 import Sparkle
+import Synchronization
 
 private nonisolated enum VerificationFailure: Error, CustomStringConvertible {
     case assertion(String)
@@ -164,7 +165,7 @@ private nonisolated func testT2PolicyRules() throws {
 
 private nonisolated func testT3AuditLogRoundTrip(tempDir: URL) throws {
     let auditURL = tempDir.appendingPathComponent("update-audit-t3.jsonl")
-    let log = SparkleUpdateAuditLog(fileURL: auditURL)
+    let log = SparkleUpdateAuditLog(fileURL: auditURL, synchronous: true)
 
     let r1 = SparkleUpdateAuditRecord(
         currentVersion: "1.0.1 (202612022100)",
@@ -208,13 +209,13 @@ private nonisolated func testT4IPCCommand() throws {
 @MainActor
 private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
     let auditURL = tempDir.appendingPathComponent("update-audit-t5.jsonl")
-    var isLocked = true
+    let isLocked = Mutex(true)
     var mirroredEvents: [(String, String)] = []
 
     let controller = SparkleUpdateController(
         auditLogURL: auditURL,
         currentVersion: "1.0.1 (202612022100)",
-        isScreenLockedProvider: { isLocked },
+        isScreenLockedProvider: { isLocked.withLock { $0 } },
         onAuditEvent: { ev, detail in
             mirroredEvents.append((ev, detail))
         }
@@ -240,7 +241,7 @@ private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
     try check(threwDeferred, "Controller must defer background update check while screen is locked")
 
     // 2. Screen unlocked -> mayPerform must succeed.
-    isLocked = false
+    isLocked.withLock { $0 = false }
     try controller.updater(dummyUpdater, mayPerform: .updatesInBackground)
 
     // 3. Signature failure -> didAbortWithError must write failed audit record AND mirror to agent events.

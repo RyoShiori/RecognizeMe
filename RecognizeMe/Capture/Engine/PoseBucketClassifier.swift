@@ -45,14 +45,6 @@ nonisolated struct PoseBucketClassifier: Sendable {
         self.extremePitchHalfSpanDegrees = extremePitchHalfSpanDegrees
     }
 
-    /// Returns the pitch-offset-adjusted bounds for a direction.
-    func adjustedBounds(for direction: FacePoseDirection) -> PoseAngleBounds {
-        let base = Self.v4Bounds[direction]!
-        let low = base.pitchRange.lowerBound + effectivePitchOffsetDegrees
-        let high = base.pitchRange.upperBound + effectivePitchOffsetDegrees
-        return PoseAngleBounds(pitchRange: low...high, yawRange: base.yawRange)
-    }
-
     /// Iterates directions `0...8` and returns the first bucket whose `(pitchRange + offset, yawRange)`
     /// contains `(pitchDegrees, yawDegrees)`.
     func classify(pitchDegrees: Double, yawDegrees: Double) -> FacePoseDirection? {

@@ -13,6 +13,11 @@ BIN="$WORK_DIR/verify_core_security"
 echo "==> Compiling verify_core_security (with -warnings-as-errors)..."
 xcrun swiftc \
     -O \
+    -swift-version 6 \
+    -default-isolation=MainActor \
+    -enable-upcoming-feature MemberImportVisibility \
+    -enable-upcoming-feature InferIsolatedConformances \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -warnings-as-errors \
     -parse-as-library \
     -target arm64-apple-macos15.0 \

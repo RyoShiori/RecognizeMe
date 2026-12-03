@@ -3,79 +3,120 @@
 //  LockScreenSoundFeedback.swift
 //  RecognizeMe
 //
-//  Audio feedback for the Lock-Screen Notch Island:
+//  Shared non-isolated serial `AVAudioPlayer` playback backend (`QueuedAudioEffectBackend`)
+//  plus Lock-Screen Notch Island audio feedback (`LockScreenSoundFeedback`):
 //    - Success: bundled `Resources/Sounds/unlock.caf` (falls back to system `unlock.aif` if missing).
 //    - Failure: silent by default (visual shake only); optional tone `1162` via `RECOGNIZEME_ENABLE_FAILURE_1162=1`.
 //
-//  Runs AVAudioPlayer setup on a dedicated background serial queue so CoreAudio HAL never
-//  stalls `@MainActor`. Respects `RECOGNIZEME_MUTE_AUDIO=1` for silent testing.
+//  All `AVAudioPlayer` setup, `prepareToPlay()`, and CoreAudio HAL playback run strictly on
+//  a dedicated background serial queue so CoreAudio startup never stalls `@MainActor`.
 //
 
 import AudioToolbox
 import AVFoundation
 import Foundation
+import Synchronization
+
+/// Shared non-isolated CoreAudio playback worker used by both `SoundEffectPlayer` and `LockScreenSoundFeedback`
+/// so `AVAudioPlayer` setup and `AudioDeviceStart` never stall `@MainActor`.
+nonisolated final class QueuedAudioEffectBackend: @unchecked Sendable {
+    private struct CounterState: Sendable {
+        var loadedCount: Int = 0
+        var stopGeneration: UInt64 = 0
+    }
+
+    private let queue: DispatchQueue
+    private let state = Mutex<CounterState>(CounterState())
+    private var players: [String: AVAudioPlayer] = [:]
+
+    init(queueLabel: String) {
+        self.queue = DispatchQueue(label: queueLabel, qos: .userInteractive)
+    }
+
+    var loadedEffectCount: Int {
+        state.withLock { $0.loadedCount }
+    }
+
+    func preload(urls: [String: URL]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for (key, url) in urls {
+                if self.players[key] != nil { continue }
+                if let player = try? AVAudioPlayer(contentsOf: url) {
+                    player.prepareToPlay()
+                    self.players[key] = player
+                }
+            }
+            let count = self.players.count
+            self.state.withLock { $0.loadedCount = count }
+        }
+    }
+
+    func play(key: String, fallbackURL: URL?, volume: Float? = nil) {
+        let gen = state.withLock { $0.stopGeneration }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let currentGen = self.state.withLock { $0.stopGeneration }
+            guard currentGen == gen else { return }
+
+            if self.players[key] == nil, let url = fallbackURL,
+               let player = try? AVAudioPlayer(contentsOf: url) {
+                player.prepareToPlay()
+                self.players[key] = player
+                let count = self.players.count
+                self.state.withLock { $0.loadedCount = count }
+            }
+
+            guard let player = self.players[key] else { return }
+            player.currentTime = 0
+            if let volume {
+                player.volume = volume
+            }
+            player.play()
+        }
+    }
+
+    func stopAll() {
+        state.withLock { $0.stopGeneration &+= 1 }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            for player in self.players.values where player.isPlaying {
+                player.stop()
+            }
+        }
+    }
+
+    func unloadAll() {
+        state.withLock { $0.stopGeneration &+= 1 }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            for player in self.players.values where player.isPlaying {
+                player.stop()
+            }
+            self.players.removeAll()
+            self.state.withLock { $0.loadedCount = 0 }
+        }
+    }
+}
 
 @MainActor
 final class LockScreenSoundFeedback {
-    private let backend: LockScreenAudioBackend
+    private static let unlockKey = "unlock"
+    nonisolated private static let fallbackSystemUnlockPaths: [String] = [
+        "/System/Library/Frameworks/SecurityInterface.framework/Versions/A/Resources/unlock.aif",
+        "/System/Library/Frameworks/SecurityInterface.framework/Versions/A/Resources/lockOpening.aif",
+    ]
+
+    private let backend = QueuedAudioEffectBackend(queueLabel: "ryo.RecognizeMe.lockScreenAudio")
     let isMuted: Bool
     /// Failure tone `1162` is disabled by default; opt in via `RECOGNIZEME_ENABLE_FAILURE_1162=1`.
     let enablesFailureTone1162: Bool
 
     /// Resolves the active unlock audio asset URL (prefers bundled `unlock.caf`).
     nonisolated static func resolveUnlockSoundURL() -> URL? {
-        LockScreenAudioBackend.resolveUnlockSoundURL()
-    }
-
-    init(muted: Bool? = nil, preloadImmediately: Bool = false) {
-        if let muted {
-            self.isMuted = muted
-        } else {
-            #if DEBUG
-            self.isMuted = ProcessInfo.processInfo.environment["RECOGNIZEME_MUTE_AUDIO"] == "1"
-            #else
-            self.isMuted = false
-            #endif
-        }
-        #if DEBUG
-        self.enablesFailureTone1162 = ProcessInfo.processInfo.environment["RECOGNIZEME_ENABLE_FAILURE_1162"] == "1"
-        #else
-        self.enablesFailureTone1162 = false
-        #endif
-        self.backend = LockScreenAudioBackend()
-        if preloadImmediately && !self.isMuted {
-            backend.preload()
-        }
-    }
-
-    func preloadIfNeeded() {
-        guard !isMuted else { return }
-        backend.preload()
-    }
-
-    /// Plays the bundled `unlock.caf` mechanical click sound on successful authentication.
-    func playUnlockClick() {
-        guard !isMuted else { return }
-        backend.playUnlockClick()
-    }
-
-    /// Silent by default; plays system sound `1162` only when `RECOGNIZEME_ENABLE_FAILURE_1162=1`.
-    func playFailureSound() {
-        guard !isMuted, enablesFailureTone1162 else { return }
-        AudioServicesPlaySystemSound(1162)
-    }
-}
-
-private nonisolated final class LockScreenAudioBackend: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "ryo.RecognizeMe.lockScreenAudio", qos: .userInteractive)
-    private var unlockPlayer: AVAudioPlayer?
-
-    private static let fallbackSystemUnlockPaths: [String] = [
-        "/System/Library/Frameworks/SecurityInterface.framework/Versions/A/Resources/unlock.aif",
-        "/System/Library/Frameworks/SecurityInterface.framework/Versions/A/Resources/lockOpening.aif",
-    ]
-
-    static func resolveUnlockSoundURL() -> URL? {
         let fm = FileManager.default
 
         #if DEBUG
@@ -112,32 +153,40 @@ private nonisolated final class LockScreenAudioBackend: @unchecked Sendable {
         return nil
     }
 
-    func preload() {
-        queue.async { [weak self] in
-            guard let self, self.unlockPlayer == nil else { return }
-            self.unlockPlayer = Self.loadUnlockPlayer()
+    init(muted: Bool? = nil, preloadImmediately: Bool = false) {
+        if let muted {
+            self.isMuted = muted
+        } else {
+            #if DEBUG
+            self.isMuted = ProcessInfo.processInfo.environment["RECOGNIZEME_MUTE_AUDIO"] == "1"
+            #else
+            self.isMuted = false
+            #endif
+        }
+        #if DEBUG
+        self.enablesFailureTone1162 = ProcessInfo.processInfo.environment["RECOGNIZEME_ENABLE_FAILURE_1162"] == "1"
+        #else
+        self.enablesFailureTone1162 = false
+        #endif
+        if preloadImmediately && !self.isMuted {
+            preloadIfNeeded()
         }
     }
 
+    func preloadIfNeeded() {
+        guard !isMuted, let url = Self.resolveUnlockSoundURL() else { return }
+        backend.preload(urls: [Self.unlockKey: url])
+    }
+
+    /// Plays the bundled `unlock.caf` mechanical click sound on successful authentication.
     func playUnlockClick() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if self.unlockPlayer == nil {
-                self.unlockPlayer = Self.loadUnlockPlayer()
-            }
-            guard let player = self.unlockPlayer else { return }
-            player.currentTime = 0
-            player.volume = 0.95
-            player.play()
-        }
+        guard !isMuted else { return }
+        backend.play(key: Self.unlockKey, fallbackURL: Self.resolveUnlockSoundURL(), volume: 0.95)
     }
 
-    private static func loadUnlockPlayer() -> AVAudioPlayer? {
-        guard let url = resolveUnlockSoundURL(),
-              let player = try? AVAudioPlayer(contentsOf: url) else {
-            return nil
-        }
-        player.prepareToPlay()
-        return player
+    /// Silent by default; plays system sound `1162` only when `RECOGNIZEME_ENABLE_FAILURE_1162=1`.
+    func playFailureSound() {
+        guard !isMuted, enablesFailureTone1162 else { return }
+        AudioServicesPlaySystemSound(1162)
     }
 }

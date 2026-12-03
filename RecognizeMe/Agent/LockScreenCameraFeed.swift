@@ -22,6 +22,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import QuartzCore
+import Synchronization
 
 nonisolated enum LockScreenCameraFeedError: Error, Equatable, Sendable {
     case permissionNotAuthorized
@@ -31,7 +32,8 @@ nonisolated enum LockScreenCameraFeedError: Error, Equatable, Sendable {
 }
 
 nonisolated struct LockScreenCameraFrame: @unchecked Sendable {
-    let image: CGImage
+    let image: CGImage?
+    let pixelBuffer: CVPixelBuffer?
     let timestamp: TimeInterval
     let frameIndex: Int
     /// Monotonic `CACurrentMediaTime()` captured when the sample buffer arrived,
@@ -39,12 +41,14 @@ nonisolated struct LockScreenCameraFrame: @unchecked Sendable {
     let mediaTimestamp: CFTimeInterval
 
     init(
-        image: CGImage,
+        image: CGImage? = nil,
+        pixelBuffer: CVPixelBuffer? = nil,
         timestamp: TimeInterval,
         frameIndex: Int,
         mediaTimestamp: CFTimeInterval = CACurrentMediaTime()
     ) {
         self.image = image
+        self.pixelBuffer = pixelBuffer
         self.timestamp = timestamp
         self.frameIndex = frameIndex
         self.mediaTimestamp = mediaTimestamp
@@ -74,20 +78,34 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         .cacheIntermediates: false,
     ])
 
-    private let lock = NSLock()
-    private var session: AVCaptureSession?
-    private var activeDevice: AVCaptureDevice?
-    private var isActive = false
-    private var isFrameConsumerBusy = false
-    private var receivedFrameCount = 0
-    private var emittedFrameCount = 0
-    private var firstFrameMediaTime: CFTimeInterval = 0
-    private var lastEmittedTime: CFAbsoluteTime = 0
-    private var generation: UInt64 = 0
-    private var onFrame: (@Sendable (LockScreenCameraFrame) -> Void)?
-    private var onError: (@Sendable (LockScreenCameraFeedError) -> Void)?
-    private var runtimeErrorObserver: NSObjectProtocol?
-    private var interruptedObserver: NSObjectProtocol?
+    private struct FeedState: @unchecked Sendable {
+        var session: AVCaptureSession?
+        var activeDevice: AVCaptureDevice?
+        var isActive = false
+        var isFrameConsumerBusy = false
+        var shouldRasterizeCGImage = true
+        var receivedFrameCount = 0
+        var emittedFrameCount = 0
+        var firstFrameMediaTime: CFTimeInterval = 0
+        var lastEmittedTime: CFAbsoluteTime = 0
+        var generation: UInt64 = 0
+        var onFrame: (@Sendable (LockScreenCameraFrame) -> Void)?
+        var onError: (@Sendable (LockScreenCameraFeedError) -> Void)?
+        var runtimeErrorObserver: NSObjectProtocol?
+        var interruptedObserver: NSObjectProtocol?
+    }
+
+    private struct StopSnapshot: @unchecked Sendable {
+        let session: AVCaptureSession?
+        let runtimeErrorObserver: NSObjectProtocol?
+        let interruptedObserver: NSObjectProtocol?
+    }
+
+    private struct ActiveDeviceBox: @unchecked Sendable {
+        let device: AVCaptureDevice?
+    }
+
+    private let state = Mutex<FeedState>(FeedState())
 
     init(
         minFrameIntervalSeconds: TimeInterval = 0.10,
@@ -107,15 +125,19 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     }
 
     var isRunning: Bool {
-        lock.withLock { isActive }
+        state.withLock { $0.isActive }
     }
 
-    /// Marks whether the downstream `AuthenticationSession` is currently busy processing a frame.
+    /// Marks whether the downstream consumer is currently busy processing a frame.
     /// While busy, incoming camera frames are discarded immediately without rasterizing `CGImage`.
     func setConsumerBusy(_ busy: Bool) {
-        lock.withLock {
-            isFrameConsumerBusy = busy
-        }
+        state.withLock { $0.isFrameConsumerBusy = busy }
+    }
+
+    /// Controls whether emitted frames rasterize a mirrored `CGImage` (`true` for authentication)
+    /// or emit zero-copy `CVPixelBuffer`s (`false` for post-lock face-presence observation).
+    func setRasterizeCGImage(_ enabled: Bool) {
+        state.withLock { $0.shouldRasterizeCGImage = enabled }
     }
 
     /// Starts capturing mirrored frames on `sessionQueue`.
@@ -129,18 +151,18 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             return
         }
 
-        let startGeneration: UInt64 = lock.withLock {
-            generation &+= 1
-            isActive = true
-            isFrameConsumerBusy = false
-            receivedFrameCount = 0
-            emittedFrameCount = 0
-            firstFrameMediaTime = 0
-            lastEmittedTime = 0
-            activeDevice = nil
-            self.onFrame = onFrame
-            self.onError = onError
-            return generation
+        let startGeneration: UInt64 = state.withLock { s in
+            s.generation &+= 1
+            s.isActive = true
+            s.isFrameConsumerBusy = false
+            s.receivedFrameCount = 0
+            s.emittedFrameCount = 0
+            s.firstFrameMediaTime = 0
+            s.lastEmittedTime = 0
+            s.activeDevice = nil
+            s.onFrame = onFrame
+            s.onError = onError
+            return s.generation
         }
 
         sessionQueue.async { [weak self] in
@@ -150,27 +172,29 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
 
     /// Stops capture immediately and releases the camera device (LED off).
     func stop() {
-        let (existingSession, errObs, intObs) = lock.withLock { () -> (AVCaptureSession?, NSObjectProtocol?, NSObjectProtocol?) in
-            generation &+= 1
-            isActive = false
-            isFrameConsumerBusy = false
-            onFrame = nil
-            onError = nil
-            let s = session
-            session = nil
-            activeDevice = nil
-            firstFrameMediaTime = 0
-            let eo = runtimeErrorObserver
-            runtimeErrorObserver = nil
-            let io = interruptedObserver
-            interruptedObserver = nil
-            return (s, eo, io)
+        let stopped = state.withLock { s -> StopSnapshot in
+            s.generation &+= 1
+            s.isActive = false
+            s.isFrameConsumerBusy = false
+            s.onFrame = nil
+            s.onError = nil
+            let snap = StopSnapshot(
+                session: s.session,
+                runtimeErrorObserver: s.runtimeErrorObserver,
+                interruptedObserver: s.interruptedObserver
+            )
+            s.session = nil
+            s.activeDevice = nil
+            s.firstFrameMediaTime = 0
+            s.runtimeErrorObserver = nil
+            s.interruptedObserver = nil
+            return snap
         }
 
-        if let errObs { NotificationCenter.default.removeObserver(errObs) }
-        if let intObs { NotificationCenter.default.removeObserver(intObs) }
+        if let errObs = stopped.runtimeErrorObserver { NotificationCenter.default.removeObserver(errObs) }
+        if let intObs = stopped.interruptedObserver { NotificationCenter.default.removeObserver(intObs) }
 
-        guard let existingSession else { return }
+        guard let existingSession = stopped.session else { return }
         let box = CameraFeedSessionBox(session: existingSession)
         sessionQueue.async {
             if box.session.isRunning {
@@ -229,18 +253,18 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         newSession.addOutput(videoOutput)
         newSession.commitConfiguration()
 
-        let installed = lock.withLock { () -> Bool in
-            guard generation == expectedGen && isActive else { return false }
-            session = newSession
-            activeDevice = device
-            runtimeErrorObserver = NotificationCenter.default.addObserver(
+        let installed = state.withLock { s -> Bool in
+            guard s.generation == expectedGen && s.isActive else { return false }
+            s.session = newSession
+            s.activeDevice = device
+            s.runtimeErrorObserver = NotificationCenter.default.addObserver(
                 forName: AVCaptureSession.runtimeErrorNotification,
                 object: newSession,
                 queue: nil
             ) { [weak self] _ in
                 self?.emitErrorAndStop(.sessionInterrupted, expectedGen: expectedGen)
             }
-            interruptedObserver = NotificationCenter.default.addObserver(
+            s.interruptedObserver = NotificationCenter.default.addObserver(
                 forName: AVCaptureSession.wasInterruptedNotification,
                 object: newSession,
                 queue: nil
@@ -260,13 +284,13 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     }
 
     private func isGenerationCurrent(_ expectedGen: UInt64) -> Bool {
-        lock.withLock { generation == expectedGen && isActive }
+        state.withLock { $0.generation == expectedGen && $0.isActive }
     }
 
     private func emitErrorAndStop(_ error: LockScreenCameraFeedError, expectedGen: UInt64) {
-        let errorHandler: (@Sendable (LockScreenCameraFeedError) -> Void)? = lock.withLock {
-            guard generation == expectedGen else { return nil }
-            return onError
+        let errorHandler: (@Sendable (LockScreenCameraFeedError) -> Void)? = state.withLock { s in
+            guard s.generation == expectedGen else { return nil }
+            return s.onError
         }
         stop()
         errorHandler?(error)
@@ -283,47 +307,81 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
         let mediaNow = CACurrentMediaTime()
 
         // Snapshot device reference outside the hot lock before querying AVFoundation ISP flags.
-        let currentDevice: AVCaptureDevice? = lock.withLock { isActive ? activeDevice : nil }
+        let currentDevice = state.withLock { ActiveDeviceBox(device: $0.isActive ? $0.activeDevice : nil) }.device
         let isISPAdjusting = currentDevice.map { $0.isAdjustingExposure || $0.isAdjustingWhiteBalance } ?? false
 
-        let action: (shouldEmit: Bool, frameIndex: Int, callback: (@Sendable (LockScreenCameraFrame) -> Void)?) = lock.withLock {
-            guard isActive, let cb = onFrame else {
-                return (false, 0, nil)
+        let action: (
+            shouldEmit: Bool,
+            frameIndex: Int,
+            rasterizeCGImage: Bool,
+            callback: (@Sendable (LockScreenCameraFrame) -> Void)?
+        ) = state.withLock { s in
+            guard s.isActive, let cb = s.onFrame else {
+                return (false, 0, false, nil)
             }
-            receivedFrameCount += 1
-            if firstFrameMediaTime == 0 {
-                firstFrameMediaTime = mediaNow
+            s.receivedFrameCount += 1
+            if s.firstFrameMediaTime == 0 {
+                s.firstFrameMediaTime = mediaNow
             }
-            let warmupElapsed = mediaNow - firstFrameMediaTime
-            if receivedFrameCount <= warmupFramesToSkip || warmupElapsed < minWarmupDurationSeconds {
-                return (false, 0, nil)
+            let warmupElapsed = mediaNow - s.firstFrameMediaTime
+            if s.receivedFrameCount <= warmupFramesToSkip || warmupElapsed < minWarmupDurationSeconds {
+                return (false, 0, false, nil)
             }
             if isISPAdjusting && warmupElapsed < maxExposureSettleDurationSeconds {
-                return (false, 0, nil)
+                return (false, 0, false, nil)
             }
-            guard !isFrameConsumerBusy else {
-                return (false, 0, nil)
+            guard !s.isFrameConsumerBusy else {
+                return (false, 0, false, nil)
             }
-            if lastEmittedTime > 0 && (now - lastEmittedTime) < minFrameIntervalSeconds {
-                return (false, 0, nil)
+            if s.lastEmittedTime > 0 && (now - s.lastEmittedTime) < minFrameIntervalSeconds {
+                return (false, 0, false, nil)
             }
-            lastEmittedTime = now
-            let idx = emittedFrameCount
-            emittedFrameCount += 1
-            return (true, idx, cb)
+            // Atomically latch busy state before releasing lock so a back-to-back camera frame
+            // never races ahead of downstream `setConsumerBusy(true)`.
+            s.isFrameConsumerBusy = true
+            s.lastEmittedTime = now
+            let idx = s.emittedFrameCount
+            s.emittedFrameCount += 1
+            return (true, idx, s.shouldRasterizeCGImage, cb)
         }
 
         guard action.shouldEmit, let callback = action.callback else { return }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            setConsumerBusy(false)
+            return
+        }
+
+        if !action.rasterizeCGImage {
+            guard CVPixelBufferGetWidth(pixelBuffer) >= 32,
+                  CVPixelBufferGetHeight(pixelBuffer) >= 32 else {
+                setConsumerBusy(false)
+                return
+            }
+            callback(LockScreenCameraFrame(
+                image: nil,
+                pixelBuffer: pixelBuffer,
+                timestamp: now,
+                frameIndex: action.frameIndex,
+                mediaTimestamp: mediaNow
+            ))
+            return
+        }
 
         // Match `FaceCropExtractor` orientation (`.upMirrored`) so pose geometry & symmetry match enrollment 1:1.
         let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.upMirrored)
         let extent = oriented.extent
-        guard extent.width >= 32, extent.height >= 32 else { return }
-        guard let cgImage = ciContext.createCGImage(oriented, from: extent) else { return }
+        guard extent.width >= 32, extent.height >= 32 else {
+            setConsumerBusy(false)
+            return
+        }
+        guard let cgImage = ciContext.createCGImage(oriented, from: extent) else {
+            setConsumerBusy(false)
+            return
+        }
 
         callback(LockScreenCameraFrame(
             image: cgImage,
+            pixelBuffer: pixelBuffer,
             timestamp: now,
             frameIndex: action.frameIndex,
             mediaTimestamp: mediaNow

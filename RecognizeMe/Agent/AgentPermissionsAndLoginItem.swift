@@ -21,15 +21,6 @@ nonisolated enum AgentCameraAuthorizationState: String, Codable, Equatable, Send
     case denied
     case restricted
 
-    var displayName: String {
-        switch self {
-        case .authorized: return L10n.string("permissions.camera.authorized")
-        case .notDetermined: return L10n.string("permissions.camera.notRequested")
-        case .denied: return L10n.string("permissions.camera.denied")
-        case .restricted: return L10n.string("permissions.camera.restricted")
-        }
-    }
-
     var isGranted: Bool {
         self == .authorized
     }
@@ -40,29 +31,6 @@ nonisolated enum AgentLoginItemState: String, Codable, Equatable, Sendable {
     case requiresApproval
     case notRegistered
     case notFound
-
-    var displayName: String {
-        switch self {
-        case .enabled: return L10n.string("permissions.loginItem.enabled")
-        case .requiresApproval: return L10n.string("permissions.loginItem.requiresApproval")
-        case .notRegistered: return L10n.string("permissions.loginItem.notRegistered")
-        case .notFound: return L10n.string("permissions.loginItem.unavailable")
-        }
-    }
-
-    var isEnabled: Bool {
-        self == .enabled
-    }
-}
-
-nonisolated struct AgentPermissionsSnapshot: Codable, Equatable, Sendable {
-    let camera: AgentCameraAuthorizationState
-    let accessibilityTrusted: Bool
-    let loginItem: AgentLoginItemState
-
-    var allRuntimePermissionsGranted: Bool {
-        camera.isGranted && accessibilityTrusted
-    }
 }
 
 @MainActor
@@ -71,15 +39,6 @@ final class AgentSystemPermissions {
     private(set) var cameraState: AgentCameraAuthorizationState = .notDetermined
     private(set) var isAccessibilityTrusted: Bool = false
     private(set) var loginItemState: AgentLoginItemState = .notRegistered
-    private(set) var lastLoginItemError: String? = nil
-
-    var snapshot: AgentPermissionsSnapshot {
-        AgentPermissionsSnapshot(
-            camera: cameraState,
-            accessibilityTrusted: isAccessibilityTrusted,
-            loginItem: loginItemState
-        )
-    }
 
     init() {
         refresh()
@@ -89,7 +48,10 @@ final class AgentSystemPermissions {
         cameraState = Self.currentCameraAuthorization()
         isAccessibilityTrusted = Self.currentAccessibilityTrusted()
         Task { @MainActor [weak self] in
-            await self?.refreshAsync()
+            let loginState = await Task.detached(priority: .utility) {
+                AgentSystemPermissions.currentLoginItemState()
+            }.value
+            self?.loginItemState = loginState
         }
     }
 
@@ -159,7 +121,6 @@ final class AgentSystemPermissions {
     }
 
     func setLoginItemEnabled(_ enabled: Bool) {
-        lastLoginItemError = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -167,7 +128,7 @@ final class AgentSystemPermissions {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            lastLoginItemError = error.localizedDescription
+            // Non-fatal: `SMAppService.mainApp.status` will reflect `.requiresApproval` or current state.
         }
         refresh()
     }

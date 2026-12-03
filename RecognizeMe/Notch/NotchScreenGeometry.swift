@@ -61,7 +61,7 @@ struct NotchPanelMetrics: Equatable, Sendable {
 
     @MainActor
     static func resolve(for screen: NSScreen?) -> NotchPanelMetrics {
-        let targetScreen = LockScreenIslandMetrics.preferredTargetScreen(explicit: nil)
+        let targetScreen = LockScreenIslandMetrics.preferredTargetScreen(explicit: screen)
             ?? screen
             ?? NSScreen.main
             ?? NSScreen.screens.first

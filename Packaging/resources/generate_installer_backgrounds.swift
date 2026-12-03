@@ -12,6 +12,51 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+private func drawCircularFace(
+    in ctx: CGContext,
+    rect: CGRect,
+    tint: CGColor,
+    strokeBoost: CGFloat = 1.0
+) {
+    let diameter = Double(min(rect.width, rect.height))
+    let refDiam = FaceGlyphGeometry.innerRingCenterlineDiameter + FaceGlyphGeometry.innerRingStrokeWidth
+    let s = diameter / refDiam
+    let center = CGPoint(x: Double(rect.midX), y: Double(rect.midY))
+
+    ctx.saveGState()
+    ctx.translateBy(x: 0, y: rect.minY + rect.maxY)
+    ctx.scaleBy(x: 1, y: -1)
+
+    let innerCenter = CGPoint(
+        x: center.x + FaceGlyphGeometry.innerRingOffset.x * s,
+        y: center.y - FaceGlyphGeometry.innerRingOffset.y * s
+    )
+    let ringPath = UniformCubicBSpline.closedRingPath(
+        center: innerCenter,
+        diameter: FaceGlyphGeometry.innerRingCenterlineDiameter * s,
+        stateScale: UniformCubicBSpline.restingStateScale
+    )
+    ctx.addPath(ringPath.cgPath)
+    ctx.setStrokeColor(tint)
+    ctx.setLineWidth(CGFloat(FaceGlyphGeometry.innerRingStrokeWidth * s) * strokeBoost)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.strokePath()
+
+    let features = [
+        FaceGlyphGeometry.leftEyePath(faceCenter: center, scale: s),
+        FaceGlyphGeometry.rightEyePath(faceCenter: center, scale: s),
+        FaceGlyphGeometry.nosePath(faceCenter: center, scale: s),
+        FaceGlyphGeometry.mouthPath(faceCenter: center, scale: s),
+    ]
+    ctx.setFillColor(tint)
+    for f in features {
+        ctx.addPath(f.cgPath)
+        ctx.fillPath()
+    }
+    ctx.restoreGState()
+}
+
 struct WatermarkTheme {
     let name: String
     let strokeAndFillColor: CGColor
@@ -71,7 +116,7 @@ func renderWatermarkPNG(
         )
     }
 
-    CircularFaceIconRenderer.drawCircularFace(
+    drawCircularFace(
         in: ctx,
         rect: glyphRect,
         tint: theme.strokeAndFillColor,

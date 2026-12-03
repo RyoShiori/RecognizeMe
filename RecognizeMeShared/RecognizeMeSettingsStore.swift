@@ -33,43 +33,50 @@ nonisolated enum RecognizeMeSharedPaths {
     static let installedAppURL = URL(fileURLWithPath: "/Applications/RecognizeMe.app", isDirectory: true)
     static let systemPrefPaneURL = URL(fileURLWithPath: "/Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
 
-    static var userPrefPaneURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
-    }
+    static let userPrefPaneURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
 
-    static var applicationSupportDirectory: URL {
+    static let applicationSupportDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return base.appendingPathComponent("RecognizeMe", isDirectory: true)
-    }
+    }()
 
-    static var settingsFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("settings.json")
-    }
+    static let settingsFileURL: URL = applicationSupportDirectory.appendingPathComponent("settings.json")
+    static let statusFileURL: URL = applicationSupportDirectory.appendingPathComponent("agent-status.json")
+    static let vaultDirectoryURL: URL = applicationSupportDirectory.appendingPathComponent("Vault", isDirectory: true)
+    static let agentEventLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("agent-events.jsonl")
+    static let templateEvolutionAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
+    static let antiSpoofAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("anti-spoof-audit.jsonl")
+    static let updateAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("update-audit.jsonl")
+}
 
-    static var statusFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("agent-status.json")
-    }
+// MARK: - Shared Vault Filename Parser
 
-    static var vaultDirectoryURL: URL {
-        applicationSupportDirectory.appendingPathComponent("Vault", isDirectory: true)
-    }
+nonisolated enum RecognizeMeVaultFileName {
+    static let prefix = "template_"
+    static let fileExtension = ".enc"
 
-    static var agentEventLogFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("agent-events.jsonl")
-    }
-
-    static var templateEvolutionAuditLogFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
-    }
-
-    static var antiSpoofAuditLogFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("anti-spoof-audit.jsonl")
-    }
-
-    static var updateAuditLogFileURL: URL {
-        applicationSupportDirectory.appendingPathComponent("update-audit.jsonl")
+    /// Parses a Vault template filename (TemplateVault v2 `_static`, `_confirmed_dynamic`,
+    /// `_inferred_dynamic`, or legacy v1/v1.1 `_original`, `_evolved`, bare `.enc`).
+    static func parse(_ filename: String) -> (userID: UUID, isDynamic: Bool)? {
+        guard filename.hasPrefix(prefix), filename.hasSuffix(fileExtension) else { return nil }
+        let stem = filename.dropFirst(prefix.count).dropLast(fileExtension.count)
+        let suffixes: [(suffix: String, isDynamic: Bool)] = [
+            ("_static", false),
+            ("_confirmed_dynamic", true),
+            ("_inferred_dynamic", true),
+            ("_original", false),
+            ("_evolved", false),
+        ]
+        for entry in suffixes where stem.hasSuffix(entry.suffix) {
+            let candidate = String(stem.dropLast(entry.suffix.count))
+            if let uid = UUID(uuidString: candidate) {
+                return (uid, entry.isDynamic)
+            }
+        }
+        guard let uid = UUID(uuidString: String(stem)) else { return nil }
+        return (uid, false)
     }
 }
 
@@ -100,10 +107,9 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     var delayUnlockAfterLock: Bool = true
     /// Maximum consecutive non-matching attempts before lockout & yield (`1...10`, default `5`).
     var maxFailedAttempts: Int = 5
-    /// Enables post-unlock asynchronous template continuous evolution (`updateSessionWindow = 15 s`).
+    /// Master switch for dynamic observation template evolution (`false` = neither confirmation nor
+    /// donation path writes, and no per-attempt RAM update window is opened).
     var templateEvolutionEnabled: Bool = true
-    /// Anti-drift cosine similarity floor against immutable original template (`0.75...0.95`, default `0.85`).
-    var templateEvolutionDriftFloor: Float = 0.85
     /// Safety idle timeout on unattended awake lock screen in seconds (`30...600`, default `120`).
     var idleTimeoutSeconds: TimeInterval = 120.0
     /// Optional reauthentication timeout in seconds since the last manual Touch ID / password unlock
@@ -124,7 +130,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         delayUnlockAfterLock: Bool = true,
         maxFailedAttempts: Int = 5,
         templateEvolutionEnabled: Bool = true,
-        templateEvolutionDriftFloor: Float = 0.85,
         idleTimeoutSeconds: TimeInterval = 120.0,
         reauthTimeoutSeconds: TimeInterval = 0.0,
         lastSeenAppVersion: String? = nil,
@@ -135,7 +140,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.delayUnlockAfterLock = delayUnlockAfterLock
         self.maxFailedAttempts = maxFailedAttempts
         self.templateEvolutionEnabled = templateEvolutionEnabled
-        self.templateEvolutionDriftFloor = templateEvolutionDriftFloor
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.reauthTimeoutSeconds = reauthTimeoutSeconds
         self.lastSeenAppVersion = lastSeenAppVersion
@@ -144,7 +148,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, agentEnabled, delayUnlockAfterLock, maxFailedAttempts
-        case templateEvolutionEnabled, templateEvolutionDriftFloor, idleTimeoutSeconds
+        case templateEvolutionEnabled, idleTimeoutSeconds
         case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
     }
 
@@ -155,7 +159,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         delayUnlockAfterLock = try c.decodeIfPresent(Bool.self, forKey: .delayUnlockAfterLock) ?? true
         maxFailedAttempts = try c.decodeIfPresent(Int.self, forKey: .maxFailedAttempts) ?? 5
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
-        templateEvolutionDriftFloor = try c.decodeIfPresent(Float.self, forKey: .templateEvolutionDriftFloor) ?? 0.85
         idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
         reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
         lastSeenAppVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenAppVersion)
@@ -165,13 +168,21 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     mutating func sanitize() {
         schemaVersion = 1
         maxFailedAttempts = max(1, min(10, maxFailedAttempts))
-        templateEvolutionDriftFloor = max(0.75, min(0.95, templateEvolutionDriftFloor))
         idleTimeoutSeconds = max(30.0, min(600.0, idleTimeoutSeconds))
         if !reauthTimeoutSeconds.isFinite || reauthTimeoutSeconds <= 0.0 {
             reauthTimeoutSeconds = 0.0
         } else {
             reauthTimeoutSeconds = max(60.0, min(86400.0, reauthTimeoutSeconds))
         }
+    }
+
+    /// Compares all settings fields except `updatedAtISO8601` to avoid redundant UI invalidations.
+    func isContentEquivalent(to other: RecognizeMeSettings) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.updatedAtISO8601 = ""
+        rhs.updatedAtISO8601 = ""
+        return lhs == rhs
     }
 }
 
@@ -193,16 +204,54 @@ nonisolated enum EnrolledFaceRole: String, Codable, Equatable, Hashable, Sendabl
 /// Non-secret per-face runtime status snapshot published by `RecognizeMe.app` for `RecognizeMe.prefPane`.
 /// Contains ZERO passwords, ZERO embeddings, and ZERO calibrated floating-point probabilities.
 nonisolated struct EnrolledFaceSlotSnapshot: Codable, Equatable, Hashable, Identifiable, Sendable {
+    static let defaultMaxDynamicObservations: Int = 40
+
     var id: UUID { userID }
     let userID: UUID
     let role: EnrolledFaceRole
     let createdAtISO8601: String?
-    let hasEvolvedTemplate: Bool
-    let evolutionVersion: Int
-    let globalCosineToOriginal: Float
-    let minBucketCosineToOriginal: Float
-    let driftFloorReached: Bool
-    let driftCosineFloor: Float
+    let confirmedDynamicCount: Int
+    let inferredDynamicCount: Int
+    let maxDynamicObservations: Int
+
+    var totalDynamicCount: Int {
+        confirmedDynamicCount + inferredDynamicCount
+    }
+
+    var hasDynamicObservations: Bool {
+        totalDynamicCount > 0
+    }
+
+    init(
+        userID: UUID,
+        role: EnrolledFaceRole,
+        createdAtISO8601: String?,
+        confirmedDynamicCount: Int = 0,
+        inferredDynamicCount: Int = 0,
+        maxDynamicObservations: Int = EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations
+    ) {
+        self.userID = userID
+        self.role = role
+        self.createdAtISO8601 = createdAtISO8601
+        self.confirmedDynamicCount = max(0, confirmedDynamicCount)
+        self.inferredDynamicCount = max(0, inferredDynamicCount)
+        self.maxDynamicObservations = max(1, maxDynamicObservations)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case userID, role, createdAtISO8601
+        case confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        userID = try c.decode(UUID.self, forKey: .userID)
+        role = try c.decodeIfPresent(EnrolledFaceRole.self, forKey: .role) ?? .primary
+        createdAtISO8601 = try c.decodeIfPresent(String.self, forKey: .createdAtISO8601)
+        confirmedDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .confirmedDynamicCount) ?? 0)
+        inferredDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .inferredDynamicCount) ?? 0)
+        maxDynamicObservations = max(1, try c.decodeIfPresent(Int.self, forKey: .maxDynamicObservations) ?? Self.defaultMaxDynamicObservations)
+    }
 }
 
 // MARK: - Non-Secret Runtime Status Snapshot (Agent Writes, Panel Reads)
@@ -227,18 +276,20 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var hasEscrowedSecret: Bool = false
     var readinessState: String = "noEnrolledTemplate"
 
-    var hasEvolvedTemplate: Bool = false
-    var evolutionVersion: Int = 0
-    var globalCosineToOriginal: Float = 1.0
-    var minBucketCosineToOriginal: Float = 1.0
-    var driftFloorReached: Bool = false
-    var driftCosineFloor: Float = 0.85
+    var hasDynamicObservations: Bool = false
+    var confirmedDynamicCount: Int = 0
+    var inferredDynamicCount: Int = 0
+    var maxDynamicObservations: Int = EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations
 
     var totalUnlocked: UInt64 = 0
     var totalNoMatch: UInt64 = 0
     var lastUnlockTotalDurationMs: Double? = nil
     var activeSpaceID: UInt64? = nil
     var spaceAbsoluteLevel: Int32 = 401
+
+    var totalDynamicCount: Int {
+        confirmedDynamicCount + inferredDynamicCount
+    }
 
     init(
         updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String(),
@@ -256,12 +307,10 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         enrolledFaces: [EnrolledFaceSlotSnapshot] = [],
         hasEscrowedSecret: Bool = false,
         readinessState: String = "noEnrolledTemplate",
-        hasEvolvedTemplate: Bool = false,
-        evolutionVersion: Int = 0,
-        globalCosineToOriginal: Float = 1.0,
-        minBucketCosineToOriginal: Float = 1.0,
-        driftFloorReached: Bool = false,
-        driftCosineFloor: Float = 0.85,
+        hasDynamicObservations: Bool = false,
+        confirmedDynamicCount: Int = 0,
+        inferredDynamicCount: Int = 0,
+        maxDynamicObservations: Int = EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations,
         totalUnlocked: UInt64 = 0,
         totalNoMatch: UInt64 = 0,
         lastUnlockTotalDurationMs: Double? = nil,
@@ -283,12 +332,10 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         self.enrolledFaces = enrolledFaces
         self.hasEscrowedSecret = hasEscrowedSecret
         self.readinessState = readinessState
-        self.hasEvolvedTemplate = hasEvolvedTemplate
-        self.evolutionVersion = evolutionVersion
-        self.globalCosineToOriginal = globalCosineToOriginal
-        self.minBucketCosineToOriginal = minBucketCosineToOriginal
-        self.driftFloorReached = driftFloorReached
-        self.driftCosineFloor = driftCosineFloor
+        self.hasDynamicObservations = hasDynamicObservations
+        self.confirmedDynamicCount = max(0, confirmedDynamicCount)
+        self.inferredDynamicCount = max(0, inferredDynamicCount)
+        self.maxDynamicObservations = max(1, maxDynamicObservations)
         self.totalUnlocked = totalUnlocked
         self.totalNoMatch = totalNoMatch
         self.lastUnlockTotalDurationMs = lastUnlockTotalDurationMs
@@ -300,8 +347,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         case updatedAtISO8601, appVersion, appBundlePath, agentPID, isAgentRunning, agentEnabled, phase
         case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState
         case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
-        case hasEvolvedTemplate, evolutionVersion, globalCosineToOriginal, minBucketCosineToOriginal
-        case driftFloorReached, driftCosineFloor
+        case hasDynamicObservations, confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
         case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
     }
 
@@ -322,12 +368,10 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
         hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
         readinessState = try c.decodeIfPresent(String.self, forKey: .readinessState) ?? "noEnrolledTemplate"
-        hasEvolvedTemplate = try c.decodeIfPresent(Bool.self, forKey: .hasEvolvedTemplate) ?? false
-        evolutionVersion = try c.decodeIfPresent(Int.self, forKey: .evolutionVersion) ?? 0
-        globalCosineToOriginal = try c.decodeIfPresent(Float.self, forKey: .globalCosineToOriginal) ?? 1.0
-        minBucketCosineToOriginal = try c.decodeIfPresent(Float.self, forKey: .minBucketCosineToOriginal) ?? 1.0
-        driftFloorReached = try c.decodeIfPresent(Bool.self, forKey: .driftFloorReached) ?? false
-        driftCosineFloor = try c.decodeIfPresent(Float.self, forKey: .driftCosineFloor) ?? 0.85
+        hasDynamicObservations = try c.decodeIfPresent(Bool.self, forKey: .hasDynamicObservations) ?? false
+        confirmedDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .confirmedDynamicCount) ?? 0)
+        inferredDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .inferredDynamicCount) ?? 0)
+        maxDynamicObservations = max(1, try c.decodeIfPresent(Int.self, forKey: .maxDynamicObservations) ?? EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations)
         totalUnlocked = try c.decodeIfPresent(UInt64.self, forKey: .totalUnlocked) ?? 0
         totalNoMatch = try c.decodeIfPresent(UInt64.self, forKey: .totalNoMatch) ?? 0
         lastUnlockTotalDurationMs = try c.decodeIfPresent(Double.self, forKey: .lastUnlockTotalDurationMs)
@@ -349,22 +393,22 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
 
 nonisolated struct VaultOfflineSummary: Equatable, Sendable {
     let enrolledUserCount: Int
-    let hasEvolvedFile: Bool
+    let hasDynamicFile: Bool
     /// Ordered enrolled template UUIDs discovered in Vault (oldest creation date first).
     let enrolledUserIDs: [UUID]
-    /// Subset of `enrolledUserIDs` that currently have a `_evolved.enc` artifact on disk.
-    let evolvedUserIDs: Set<UUID>
+    /// Subset of `enrolledUserIDs` that currently have a dynamic observation artifact on disk.
+    let dynamicUserIDs: Set<UUID>
 
     init(
         enrolledUserCount: Int,
-        hasEvolvedFile: Bool,
+        hasDynamicFile: Bool,
         enrolledUserIDs: [UUID] = [],
-        evolvedUserIDs: Set<UUID> = []
+        dynamicUserIDs: Set<UUID> = []
     ) {
         self.enrolledUserCount = enrolledUserCount
-        self.hasEvolvedFile = hasEvolvedFile
+        self.hasDynamicFile = hasDynamicFile
         self.enrolledUserIDs = enrolledUserIDs
-        self.evolvedUserIDs = evolvedUserIDs
+        self.dynamicUserIDs = dynamicUserIDs
     }
 }
 
@@ -381,8 +425,8 @@ nonisolated enum RecognizeMeIPC {
         case openReenroll = "openReenroll"
         case openAddAlternateFace = "openAddAlternateFace"
         case deleteTemplate = "deleteTemplate"
+        /// Triggers `resetDynamic` (wipes `confirmedDynamic` + `inferredDynamic` without touching `static`).
         case rollbackEvolution = "rollbackEvolution"
-        case clearTemplates = "clearTemplates"
         case clearEscrowSecret = "clearEscrowSecret"
         case resetLockout = "resetLockout"
         case setLoginItem = "setLoginItem"
@@ -488,49 +532,36 @@ nonisolated enum RecognizeMeSettingsStore {
     }
 
     /// Inspects encrypted vault file presence directly on disk when the agent is stopped.
+    /// Recognizes TemplateVault v2 files (`_static`, `_confirmed_dynamic`, `_inferred_dynamic`)
+    /// as well as unmigrated legacy v1/v1.1 files (`_original`, `_evolved`, bare `.enc`).
     static func probeOfflineVaultSummary() -> VaultOfflineSummary {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: RecognizeMeSharedPaths.vaultDirectoryURL,
             includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
         ) else {
-            return VaultOfflineSummary(enrolledUserCount: 0, hasEvolvedFile: false)
+            return VaultOfflineSummary(enrolledUserCount: 0, hasDynamicFile: false)
         }
 
         var earliestDateByUserID: [UUID: Date] = [:]
-        var evolvedUserIDs = Set<UUID>()
-        for url in files where url.lastPathComponent.hasPrefix("template_") && url.pathExtension == "enc" {
-            let stem = url.deletingPathExtension().lastPathComponent
-            let body = String(stem.dropFirst("template_".count))
-            let uuidCandidate: String
-            let isEvolved: Bool
-            if body.hasSuffix("_original") {
-                uuidCandidate = String(body.dropLast("_original".count))
-                isEvolved = false
-            } else if body.hasSuffix("_evolved") {
-                uuidCandidate = String(body.dropLast("_evolved".count))
-                isEvolved = true
+        var dynamicUserIDs = Set<UUID>()
+        for url in files {
+            guard let parsed = RecognizeMeVaultFileName.parse(url.lastPathComponent) else { continue }
+            let uid = parsed.userID
+            if parsed.isDynamic {
+                dynamicUserIDs.insert(uid)
             } else {
-                uuidCandidate = body
-                isEvolved = false
-            }
-            if let uid = UUID(uuidString: uuidCandidate) {
                 let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
                 let fileDate = values?.creationDate ?? values?.contentModificationDate ?? Date.distantFuture
-                if isEvolved {
-                    evolvedUserIDs.insert(uid)
-                    if earliestDateByUserID[uid] == nil {
-                        earliestDateByUserID[uid] = fileDate
-                    }
+                if let existing = earliestDateByUserID[uid] {
+                    earliestDateByUserID[uid] = min(existing, fileDate)
                 } else {
-                    if let existing = earliestDateByUserID[uid] {
-                        earliestDateByUserID[uid] = min(existing, fileDate)
-                    } else {
-                        earliestDateByUserID[uid] = fileDate
-                    }
+                    earliestDateByUserID[uid] = fileDate
                 }
             }
         }
+        let enrolledSet = Set(earliestDateByUserID.keys)
+        let activeDynamicUserIDs = dynamicUserIDs.intersection(enrolledSet)
         let orderedIDs = earliestDateByUserID.keys.sorted { lhs, rhs in
             let lDate = earliestDateByUserID[lhs] ?? Date.distantFuture
             let rDate = earliestDateByUserID[rhs] ?? Date.distantFuture
@@ -541,9 +572,9 @@ nonisolated enum RecognizeMeSettingsStore {
         }
         return VaultOfflineSummary(
             enrolledUserCount: orderedIDs.count,
-            hasEvolvedFile: !evolvedUserIDs.isEmpty,
+            hasDynamicFile: !activeDynamicUserIDs.isEmpty,
             enrolledUserIDs: orderedIDs,
-            evolvedUserIDs: evolvedUserIDs
+            dynamicUserIDs: activeDynamicUserIDs
         )
     }
 

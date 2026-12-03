@@ -140,27 +140,15 @@ struct TutorialView: View {
     // MARK: - Semantic Colors
 
     private var pageBackground: Color {
-        #if os(macOS)
         Color(nsColor: .textBackgroundColor)
-        #else
-        Color(uiColor: .systemBackground)
-        #endif
     }
 
     private var titleColor: Color {
-        #if os(macOS)
         Color(nsColor: .labelColor)
-        #else
-        Color(uiColor: .label)
-        #endif
     }
 
     private var messageColor: Color {
-        #if os(macOS)
         Color(nsColor: .gray)
-        #else
-        Color(uiColor: .gray)
-        #endif
     }
 }
 

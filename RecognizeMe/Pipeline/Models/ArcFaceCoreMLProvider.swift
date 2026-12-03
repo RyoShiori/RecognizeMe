@@ -8,8 +8,8 @@
 //  converted to MLProgram fp16 (`FacePrintArcFace.mlmodelc`).
 //
 //  FacePrint I/O contract:
-//    - Input:  `facecrop`: uint8 `[1, 1, 112, 112]` (single-channel grayscale square; tiled 1->3
-//              and normalized `(x/255 - 0.5)/0.5` inside the CoreML graph)
+//    - Input:  `facecrop`: Float32 `[1, 1, 112, 112]` in `[0, 255]` (single-channel grayscale square;
+//              tiled 1->3 and normalized `(x/255 - 0.5)/0.5` inside the CoreML graph)
 //    - Output: `faceprint`: fp16/fp32 `[1, 512]` L2-normalized embedding
 //              `confidence`: fp16/fp32 `[1, 1]` raw feature-magnitude quality score
 //
@@ -17,7 +17,6 @@
 //  ANE compilation caches and hardware dispatch behave identically to production runtime.
 //
 
-import Accelerate
 import CoreML
 import Foundation
 import QuartzCore
@@ -27,16 +26,9 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
     let providerIdentifier: String = "coreml.adaface_ir50_webface4m_fp16"
     let inputSideLength: Int = 112
 
-    private let model: MLModel
-    private let inputFeatureName: String
+    private let runner: GrayscaleCoreMLModelRunner
     private let embeddingFeatureName: String
     private let confidenceFeatureName: String
-    private let expectedInputDataType: MLMultiArrayDataType
-    private let predictLock = NSLock()
-    private let reusableInputArray: MLMultiArray
-    private let reusableFeatureProvider: MLDictionaryFeatureProvider
-    private let inputRowStride: Int
-    private let inputColStride: Int
 
     var isAvailable: Bool { true }
 
@@ -58,43 +50,26 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
             resolvedURL = compiled
         } else if let pkg = bundle.url(forResource: "FacePrintArcFace", withExtension: "mlpackage", subdirectory: "Models")
                     ?? bundle.url(forResource: "FacePrintArcFace", withExtension: "mlpackage") {
-            resolvedURL = try MLModel.compileModel(at: pkg)
+            resolvedURL = pkg
         } else {
             throw FacePrintProviderError.modelResourceMissing("FacePrintArcFace.mlmodelc / .mlpackage not found in bundle.")
         }
 
-        let config = MLModelConfiguration()
-        config.computeUnits = computeUnits
+        let loadedModel: MLModel
         do {
-            let finalURL: URL
-            if resolvedURL.pathExtension == "mlpackage" || resolvedURL.pathExtension == "mlmodel" {
-                finalURL = try MLModel.compileModel(at: resolvedURL)
-            } else {
-                finalURL = resolvedURL
-            }
-            self.model = try MLModel(contentsOf: finalURL, configuration: config)
+            loadedModel = try GrayscaleCoreMLModelRunner.loadModel(at: resolvedURL, computeUnits: computeUnits)
         } catch {
             throw FacePrintProviderError.modelLoadFailed("\(error.localizedDescription)")
         }
 
-        self.inputFeatureName = inputFeatureName
         self.embeddingFeatureName = embeddingFeatureName
         self.confidenceFeatureName = confidenceFeatureName
-
-        let inputDesc = self.model.modelDescription.inputDescriptionsByName[inputFeatureName]
-        let dataType = inputDesc?.multiArrayConstraint?.dataType ?? .float32
-        self.expectedInputDataType = dataType
-
-        let shape: [NSNumber] = [1, 1, NSNumber(value: inputSideLength), NSNumber(value: inputSideLength)]
         do {
-            let arr = try MLMultiArray(shape: shape, dataType: dataType)
-            self.reusableInputArray = arr
-            self.reusableFeatureProvider = try MLDictionaryFeatureProvider(dictionary: [
-                inputFeatureName: MLFeatureValue(multiArray: arr),
-            ])
-            let strides = arr.strides.map(\.intValue)
-            self.inputRowStride = strides.count >= 4 ? strides[2] : inputSideLength
-            self.inputColStride = strides.count >= 4 ? strides[3] : 1
+            self.runner = try GrayscaleCoreMLModelRunner(
+                model: loadedModel,
+                inputFeatureName: inputFeatureName,
+                inputSideLength: inputSideLength
+            )
         } catch {
             throw FacePrintProviderError.modelLoadFailed("Reusable MLMultiArray allocation failed: \(error.localizedDescription)")
         }
@@ -110,20 +85,11 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
 
         let startTime = CACurrentMediaTime()
 
-        let output: MLFeatureProvider = try predictLock.withLock {
-            Self.fillInputArray(
-                reusableInputArray,
-                dataType: expectedInputDataType,
-                pixels: crop.pixels,
-                sideLength: inputSideLength,
-                rowStride: inputRowStride,
-                colStride: inputColStride
-            )
-            do {
-                return try model.prediction(from: reusableFeatureProvider)
-            } catch {
-                throw FacePrintProviderError.predictionFailed("CoreML prediction failed: \(error.localizedDescription)")
-            }
+        let output: MLFeatureProvider
+        do {
+            output = try runner.predict(grayscalePixels: crop.pixels)
+        } catch {
+            throw FacePrintProviderError.predictionFailed("CoreML prediction failed: \(error.localizedDescription)")
         }
 
         guard let embArray = output.featureValue(for: embeddingFeatureName)?.multiArrayValue else {
@@ -143,7 +109,7 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
 
         let confidence: Float
         if let confArray = output.featureValue(for: confidenceFeatureName)?.multiArrayValue,
-           let firstConf = Self.readFloatArray(confArray).first,
+           let firstConf = CoreMLMultiArrayBuffer.readScalarFloat(confArray),
            firstConf.isFinite {
             confidence = firstConf
         } else {
@@ -156,24 +122,6 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
             confidence: confidence,
             inferenceMilliseconds: elapsedMs,
             providerID: providerIdentifier
-        )
-    }
-
-    private static func fillInputArray(
-        _ array: MLMultiArray,
-        dataType: MLMultiArrayDataType,
-        pixels: [UInt8],
-        sideLength: Int,
-        rowStride: Int,
-        colStride: Int
-    ) {
-        CoreMLMultiArrayBuffer.fillGrayscaleInputArray(
-            array,
-            dataType: dataType,
-            pixels: pixels,
-            sideLength: sideLength,
-            rowStride: rowStride,
-            colStride: colStride
         )
     }
 

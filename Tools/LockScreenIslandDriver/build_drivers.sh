@@ -29,6 +29,7 @@ SOURCES=(
   "$ROOT/RecognizeMe/LockScreen/BiometricCarouselTiming.swift"
   "$ROOT/RecognizeMe/LockScreen/LockScreenSoundFeedback.swift"
   "$ROOT/RecognizeMe/LockScreen/LockScreenCAGlyphViews.swift"
+  "$ROOT/RecognizeMe/LockScreen/LockScreenCAGlyphViews+Deterministic.swift"
   "$ROOT/RecognizeMe/LockScreen/LockScreenIslandViews.swift"
   "$ROOT/RecognizeMe/LockScreen/LockScreenIslandController.swift"
   "$ROOT/Tools/LockScreenIslandDriver/main.swift"
@@ -60,9 +61,11 @@ build_bundle() {
   local SWIFT_FLAGS=(
     -O
     -DDEBUG
-    -swift-version 5
+    -swift-version 6
     -default-isolation=MainActor
     -enable-upcoming-feature MemberImportVisibility
+    -enable-upcoming-feature InferIsolatedConformances
+    -enable-upcoming-feature NonisolatedNonsendingByDefault
     -target arm64-apple-macos15.0
     -framework AppKit
     -framework AVFoundation

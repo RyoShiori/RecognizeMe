@@ -45,6 +45,11 @@ BIN="$WORK_DIR/verify_sparkle_update"
 echo "==> Compiling verify_sparkle_update (with -warnings-as-errors)..."
 xcrun swiftc \
     -O \
+    -swift-version 6 \
+    -default-isolation=MainActor \
+    -enable-upcoming-feature MemberImportVisibility \
+    -enable-upcoming-feature InferIsolatedConformances \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -warnings-as-errors \
     -parse-as-library \
     -target arm64-apple-macos15.0 \

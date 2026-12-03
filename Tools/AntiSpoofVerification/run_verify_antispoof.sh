@@ -13,6 +13,11 @@ BIN="$WORK_DIR/verify_antispoof"
 echo "==> Compiling verify_antispoof (with -warnings-as-errors)..."
 xcrun swiftc \
     -O \
+    -swift-version 6 \
+    -default-isolation=MainActor \
+    -enable-upcoming-feature MemberImportVisibility \
+    -enable-upcoming-feature InferIsolatedConformances \
+    -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -warnings-as-errors \
     -parse-as-library \
     -target arm64-apple-macos15.0 \
@@ -39,6 +44,7 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Pipeline/Boundary/AdjudicationBoundary.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/EscrowSecretVault.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateVault.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateEvolutionAlgorithms.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/UnlockAdjudicator.swift" \
     "$ROOT/RecognizeMe/Pipeline/Matching/IdentityMatcher.swift" \
     "$ROOT/RecognizeMe/Pipeline/Matching/DualVerdictCoordinator.swift" \

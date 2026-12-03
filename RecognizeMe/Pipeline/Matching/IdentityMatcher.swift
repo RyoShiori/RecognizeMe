@@ -14,6 +14,7 @@
 
 import CoreGraphics
 import Foundation
+import Synchronization
 import Vision
 
 /// Independent conclusion emitted by the Matching module (NO calibrated floating-point probability!).
@@ -44,7 +45,15 @@ nonisolated struct MatcherFrameStepOutcome: Equatable, Sendable {
     let inferenceMilliseconds: Double
 }
 
-nonisolated final class IdentityMatcher: @unchecked Sendable {
+nonisolated final class IdentityMatcher: Sendable {
+    private struct MatchState: Sendable {
+        var activeOperationID: UUID?
+        var rawQualityHistory: [Float] = []
+        var latenciesMs: [Double] = []
+        var lastResponse: AdjudicationFrameResponse?
+        var didReportFirstFace: Bool = false
+    }
+
     let provider: any FacePrintModelProvider
     let aligner: FaceAligner
     private let adjudicator: any UnlockAdjudicating
@@ -52,12 +61,7 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
     private let poseClassifier: PoseBucketClassifier
     private let minRawQualityScore: Float
 
-    private let stateLock = NSLock()
-    private var activeOperationID: UUID?
-    private var rawQualityHistory: [Float] = []
-    private var latenciesMs: [Double] = []
-    private var lastResponse: AdjudicationFrameResponse?
-    private var didReportFirstFace: Bool = false
+    private let state = Mutex<MatchState>(MatchState())
 
     init(
         provider: any FacePrintModelProvider,
@@ -84,20 +88,20 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
     }
 
     func beginOperation(operationID: UUID) async throws {
-        stateLock.withLock {
-            rawQualityHistory.removeAll()
-            latenciesMs.removeAll()
-            lastResponse = nil
-            didReportFirstFace = false
-            activeOperationID = operationID
+        state.withLock { s in
+            s.rawQualityHistory.removeAll()
+            s.latenciesMs.removeAll()
+            s.lastResponse = nil
+            s.didReportFirstFace = false
+            s.activeOperationID = operationID
         }
         antiSpoofingEvaluator.reset()
         do {
             try await adjudicator.beginAuthenticationOperation(operationID: operationID)
         } catch {
-            stateLock.withLock {
-                if activeOperationID == operationID {
-                    activeOperationID = nil
+            state.withLock { s in
+                if s.activeOperationID == operationID {
+                    s.activeOperationID = nil
                 }
             }
             throw error
@@ -114,21 +118,34 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
         timestamp: TimeInterval,
         poseDirection: FacePoseDirection? = nil,
         precomputedObservation: VNFaceObservation? = nil,
-        precomputedCaptureQuality: Double? = nil
+        precomputedCaptureQuality: Double? = nil,
+        precomputedFaceCount: Int = 1
     ) async throws -> MatcherFrameStepOutcome? {
-        guard let operationID = stateLock.withLock({ activeOperationID }) else { return nil }
+        guard let operationID = state.withLock({ $0.activeOperationID }) else { return nil }
 
         let obs: VNFaceObservation
         let captureQuality: Double?
+        let detectedFaceCount: Int
         if let precomputed = precomputedObservation {
             obs = precomputed
             captureQuality = precomputedCaptureQuality ?? aligner.evaluateCaptureQuality(for: obs, in: image)
+            detectedFaceCount = max(1, precomputedFaceCount)
         } else {
-            guard let detected = aligner.detectPrimaryFaceWithLandmarksAndQuality(in: image) else {
+            guard let detected = aligner.detectPrimaryFaceWithLandmarksQualityAndCount(in: image) else {
                 return nil
             }
             obs = detected.observation
             captureQuality = precomputedCaptureQuality ?? detected.captureQuality
+            detectedFaceCount = detected.detectedFaceCount
+        }
+
+        // Single-person evolution invariant: if 2+ faces appear in the frame, immediately invalidate
+        // the active update window even if subsequent alignment/crop rejects the frame.
+        if detectedFaceCount != 1 {
+            await adjudicator.invalidateActiveUpdateWindow(
+                operationID: operationID,
+                reason: "multiple_faces_detected(count=\(detectedFaceCount))"
+            )
         }
 
         // Reuse Capture-side V4 pose classifier (`PoseBucketClassifier`) & Vision capture quality gate.
@@ -151,7 +168,7 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
         // Extract unaligned 384x384 Rec.601 grayscale PAD crop strictly per REPORT.md §4.3
         // (`expansion = 2.00`, `dyRatio = -0.15`, `minFaceWidthPx = 60`, zero padding, NO 5-point alignment).
         let padCrop: GrayscaleFaceCrop?
-        let padDiagnostics: AntiSpoofFrameDiagnostics?
+        let padDiagnosticsProvider: (@Sendable () -> AntiSpoofFrameDiagnostics)?
         if antiSpoofingEvaluator.requiresLivenessCrop {
             guard let padCropRect = AntiSpoofCropSpec.cropRect(
                 visionBoundingBox: obs.boundingBox,
@@ -161,39 +178,47 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
                 // Per REPORT.md §4.3: face width/height < 60 px -> skip frame cleanly (never pass degenerate crop).
                 return nil
             }
-            padCrop = AntiSpoofCropExtractor.extractGrayscaleCrop(
+            let extractedPadCrop = AntiSpoofCropExtractor.extractGrayscaleCrop(
                 from: image,
                 cropRectTopLeft: padCropRect,
                 targetSideLength: antiSpoofingEvaluator.livenessCropSideLength
             )
-            padDiagnostics = padCrop.map {
-                AntiSpoofCropExtractor.computeDiagnostics(
-                    imageWidth: image.width,
-                    imageHeight: image.height,
-                    visionBoundingBox: obs.boundingBox,
-                    crop: $0
-                )
+            padCrop = extractedPadCrop
+            if let extractedPadCrop {
+                let imgW = image.width
+                let imgH = image.height
+                let bbox = obs.boundingBox
+                padDiagnosticsProvider = {
+                    AntiSpoofCropExtractor.computeDiagnostics(
+                        imageWidth: imgW,
+                        imageHeight: imgH,
+                        visionBoundingBox: bbox,
+                        crop: extractedPadCrop
+                    )
+                }
+            } else {
+                padDiagnosticsProvider = nil
             }
         } else {
             padCrop = nil
-            padDiagnostics = nil
+            padDiagnosticsProvider = nil
         }
 
         let facePrint = try provider.extractFacePrint(from: alignedCrop)
 
-        let frameIndex: Int? = stateLock.withLock {
-            guard activeOperationID == operationID else { return nil }
-            latenciesMs.append(facePrint.inferenceMilliseconds)
-            rawQualityHistory.append(facePrint.confidence)
-            return rawQualityHistory.count - 1
+        let frameIndex: Int? = state.withLock { s in
+            guard s.activeOperationID == operationID else { return nil }
+            s.latenciesMs.append(facePrint.inferenceMilliseconds)
+            s.rawQualityHistory.append(facePrint.confidence)
+            return s.rawQualityHistory.count - 1
         }
         guard let frameIndex else { return nil }
 
-        let frameAntiSpoofPassed = antiSpoofingEvaluator.ingestFrame(
+        let antiSpoofStep = antiSpoofingEvaluator.ingestFrameDetailed(
             embedding: facePrint.embedding,
             landmarks: landmarks,
             grayscaleCrop384: padCrop,
-            diagnostics: padDiagnostics
+            diagnosticsProvider: padDiagnosticsProvider
         )
 
         let probeFrame = AdjudicationProbeFrame(
@@ -203,19 +228,21 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
             embedding: facePrint.embedding,
             rawQualityScore: facePrint.confidence,
             poseDirection: resolvedPose,
-            antiSpoofingFramePassed: frameAntiSpoofPassed,
+            antiSpoofingFramePassed: antiSpoofStep.sessionAccepted,
             detectionConfidence: detectionConf,
             captureQuality: captureQuality,
-            isExtremePose: isExtreme
+            isExtremePose: isExtreme,
+            detectedFaceCount: detectedFaceCount,
+            perFrameLivenessPassed: antiSpoofStep.frameLivePassed
         )
 
         let response = try await adjudicator.submitProbeFrame(probeFrame)
 
-        let isFirstFace: Bool? = stateLock.withLock {
-            guard activeOperationID == operationID else { return nil }
-            lastResponse = response
-            let first = !didReportFirstFace
-            didReportFirstFace = true
+        let isFirstFace: Bool? = state.withLock { s in
+            guard s.activeOperationID == operationID else { return nil }
+            s.lastResponse = response
+            let first = !s.didReportFirstFace
+            s.didReportFirstFace = true
             return first
         }
         guard let isFirstFace else { return nil }
@@ -235,11 +262,11 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
     /// Produces the Matching module's independent conclusion from discrete confidence tier,
     /// raw quality floor, and anti-spoofing / multi-frame consistency check.
     func finalizeMatcherDecision() -> MatcherDecision? {
-        let snapshot: (operationID: UUID, response: AdjudicationFrameResponse, qualities: [Float], latencies: [Double])? = stateLock.withLock {
-            guard let operationID = activeOperationID, let response = lastResponse else {
+        let snapshot: (operationID: UUID, response: AdjudicationFrameResponse, qualities: [Float], latencies: [Double])? = state.withLock { s in
+            guard let operationID = s.activeOperationID, let response = s.lastResponse else {
                 return nil
             }
-            return (operationID, response, rawQualityHistory, latenciesMs)
+            return (operationID, response, s.rawQualityHistory, s.latenciesMs)
         }
         guard let snapshot else {
             return nil
@@ -256,7 +283,7 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
         )
 
         // If the operation was cancelled concurrently while computing the verdict, abort cleanly.
-        guard stateLock.withLock({ activeOperationID == operationID }) else {
+        guard state.withLock({ $0.activeOperationID == operationID }) else {
             return nil
         }
 
@@ -293,13 +320,13 @@ nonisolated final class IdentityMatcher: @unchecked Sendable {
     }
 
     func cancelOperation() async {
-        let opID: UUID? = stateLock.withLock {
-            let existing = activeOperationID
-            activeOperationID = nil
-            rawQualityHistory.removeAll()
-            latenciesMs.removeAll()
-            lastResponse = nil
-            didReportFirstFace = false
+        let opID: UUID? = state.withLock { s in
+            let existing = s.activeOperationID
+            s.activeOperationID = nil
+            s.rawQualityHistory.removeAll()
+            s.latenciesMs.removeAll()
+            s.lastResponse = nil
+            s.didReportFirstFace = false
             return existing
         }
         antiSpoofingEvaluator.reset()

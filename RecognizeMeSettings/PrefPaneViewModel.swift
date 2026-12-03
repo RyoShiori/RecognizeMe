@@ -17,7 +17,6 @@ import Observation
 
 enum PrefPaneConfirmation: Equatable {
     case deleteFace(EnrolledFaceSlotSnapshot)
-    case clearTemplates
     case removePassword
     case uninstall
 }
@@ -25,6 +24,11 @@ enum PrefPaneConfirmation: Equatable {
 @MainActor
 @Observable
 final class PrefPaneViewModel {
+    private static let settingsSaveQueue = DispatchQueue(
+        label: "ryo.RecognizeMe.prefPaneSettingsSave",
+        qos: .userInitiated
+    )
+
     // MARK: - Persisted Settings (Panel Writes -> Agent Reads)
 
     var settings: RecognizeMeSettings = RecognizeMeSettingsStore.loadSettings()
@@ -34,6 +38,8 @@ final class PrefPaneViewModel {
     private(set) var status: RecognizeMeAgentStatusSnapshot? = RecognizeMeSettingsStore.loadStatusSnapshot()
     private(set) var offlineVault: VaultOfflineSummary = RecognizeMeSettingsStore.probeOfflineVaultSummary()
     private(set) var isAgentProcessAlive: Bool = RecognizeMeSettingsStore.isMainAppRunning()
+    private(set) var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
+    private(set) var dynamicFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var antiSpoofModelManifest: AntiSpoofModelManifest? = AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
         primaryBundle: Bundle(for: RecognizeMePrefPane.self)
     )
@@ -48,6 +54,12 @@ final class PrefPaneViewModel {
     @ObservationIgnored private var isActive: Bool = false
     @ObservationIgnored private var isRefreshing: Bool = false
     @ObservationIgnored private var needsFollowUpRefresh: Bool = false
+    @ObservationIgnored private var lastManifestAppPath: String? = nil
+
+    init() {
+        self.lastManifestAppPath = status?.appBundlePath
+        recomputeDerivedFaces()
+    }
 
     deinit {
         if let obs = statusObserver {
@@ -56,37 +68,132 @@ final class PrefPaneViewModel {
         pollTimer?.invalidate()
     }
 
-    // MARK: - Derived Read-Only State
+    // MARK: - Direct Bindings for Grouped Form Controls
 
-    /// Ordered enrolled face slots (`primary` first, optional `alternate` second).
-    /// Prefers live agent snapshots when running and falls back cleanly to on-disk Vault file probing when stopped.
-    var enrolledFaces: [EnrolledFaceSlotSnapshot] {
-        if isAgentProcessAlive, let status {
-            if !status.enrolledFaces.isEmpty {
-                return status.enrolledFaces
-            }
-            if status.enrolledUserCount == 0 {
-                return []
+    var agentEnabledSetting: Bool {
+        get { settings.agentEnabled }
+        set { setAgentEnabled(newValue) }
+    }
+
+    var delayUnlockAfterLockSetting: Bool {
+        get { settings.delayUnlockAfterLock }
+        set { setDelayUnlockAfterLock(newValue) }
+    }
+
+    var loginItemEnabledSetting: Bool {
+        get { isLoginItemEnabled }
+        set { setLoginItemEnabled(newValue) }
+    }
+
+    var templateEvolutionEnabledSetting: Bool {
+        get { settings.templateEvolutionEnabled }
+        set { setTemplateEvolutionEnabled(newValue) }
+    }
+
+    var maxFailedAttemptsSetting: Int {
+        get { min(10, max(1, settings.maxFailedAttempts)) }
+        set { setMaxFailedAttempts(newValue) }
+    }
+
+    var reauthTimeoutBucket: TimeInterval {
+        get {
+            let value = settings.reauthTimeoutSeconds
+            guard value.isFinite, value > 0 else { return 0 }
+            let presets = RecognizeMeSettings.reauthTimeoutPresetSeconds.filter { $0 > 0 }
+            return presets.min(by: { abs($0 - value) < abs($1 - value) }) ?? 2700
+        }
+        set { setReauthTimeout(newValue) }
+    }
+
+    var idleTimeoutBucket: TimeInterval {
+        get {
+            let value = settings.idleTimeoutSeconds
+            if value <= 90 { return 60 }
+            if value >= 210 { return 300 }
+            return 120
+        }
+        set { setIdleTimeout(newValue) }
+    }
+
+    var isUninstallConfirmPresented: Bool {
+        get { pendingConfirmation == .uninstall }
+        set {
+            if !newValue && pendingConfirmation == .uninstall {
+                pendingConfirmation = nil
             }
         }
+    }
 
+    var isDeleteFaceConfirmPresented: Bool {
+        get {
+            if case .deleteFace = pendingConfirmation { return true }
+            return false
+        }
+        set {
+            if !newValue, case .deleteFace = pendingConfirmation {
+                pendingConfirmation = nil
+            }
+        }
+    }
+
+    var isRemovePasswordConfirmPresented: Bool {
+        get { pendingConfirmation == .removePassword }
+        set {
+            if !newValue && pendingConfirmation == .removePassword {
+                pendingConfirmation = nil
+            }
+        }
+    }
+
+    // MARK: - Derived Read-Only State
+
+    /// Recomputes cached `enrolledFaces` and `dynamicFaces` whenever `status`, `offlineVault`, or
+    /// `isAgentProcessAlive` changes so SwiftUI body passes never re-sort or build dictionaries.
+    private func recomputeDerivedFaces() {
+        let computed: [EnrolledFaceSlotSnapshot]
+        if isAgentProcessAlive, let status {
+            if !status.enrolledFaces.isEmpty {
+                computed = status.enrolledFaces
+            } else if status.enrolledUserCount == 0 {
+                computed = []
+            } else {
+                computed = fallbackEnrolledFaces(status: status)
+            }
+        } else {
+            computed = fallbackEnrolledFaces(status: status)
+        }
+
+        if enrolledFaces != computed {
+            enrolledFaces = computed
+        }
+        let dyn = computed.filter(\.hasDynamicObservations)
+        if dynamicFaces != dyn {
+            dynamicFaces = dyn
+        }
+    }
+
+    private func fallbackEnrolledFaces(status: RecognizeMeAgentStatusSnapshot?) -> [EnrolledFaceSlotSnapshot] {
         let snapshotByID = Dictionary(uniqueKeysWithValues: (status?.enrolledFaces ?? []).map { ($0.userID, $0) })
         if !offlineVault.enrolledUserIDs.isEmpty {
             let resolved: [EnrolledFaceSlotSnapshot] = offlineVault.enrolledUserIDs.enumerated().map { idx, uid in
                 if let snap = snapshotByID[uid] {
                     return snap
                 }
-                let hasEv = offlineVault.evolvedUserIDs.contains(uid)
+                let hasDynamic = offlineVault.dynamicUserIDs.contains(uid)
+                let singleEnrolledUser = (offlineVault.enrolledUserIDs.count == 1)
+                let fallbackConfirmed = hasDynamic
+                    ? (singleEnrolledUser ? max(1, status?.confirmedDynamicCount ?? 1) : 1)
+                    : 0
+                let fallbackInferred = (hasDynamic && singleEnrolledUser)
+                    ? (status?.inferredDynamicCount ?? 0)
+                    : 0
                 return EnrolledFaceSlotSnapshot(
                     userID: uid,
                     role: idx == 0 ? .primary : .alternate,
                     createdAtISO8601: nil,
-                    hasEvolvedTemplate: hasEv,
-                    evolutionVersion: hasEv ? max(1, status?.evolutionVersion ?? 1) : 0,
-                    globalCosineToOriginal: hasEv ? (status?.globalCosineToOriginal ?? 1.0) : 1.0,
-                    minBucketCosineToOriginal: hasEv ? (status?.minBucketCosineToOriginal ?? 1.0) : 1.0,
-                    driftFloorReached: hasEv ? (status?.driftFloorReached ?? false) : false,
-                    driftCosineFloor: status?.driftCosineFloor ?? settings.templateEvolutionDriftFloor
+                    confirmedDynamicCount: fallbackConfirmed,
+                    inferredDynamicCount: fallbackInferred,
+                    maxDynamicObservations: status?.maxDynamicObservations ?? EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations
                 )
             }
             return resolved.sorted { lhs, rhs in
@@ -96,7 +203,6 @@ final class PrefPaneViewModel {
                 return lhs.userID.uuidString < rhs.userID.uuidString
             }
         }
-
         return status?.enrolledFaces ?? []
     }
 
@@ -114,39 +220,27 @@ final class PrefPaneViewModel {
         enrolledCount > 0 && enrolledCount < RecognizeMeSharedPaths.maxEnrolledFaces
     }
 
-    var evolvedFaces: [EnrolledFaceSlotSnapshot] {
-        enrolledFaces.filter(\.hasEvolvedTemplate)
-    }
-
-    var hasEvolvedTemplate: Bool {
-        if !evolvedFaces.isEmpty {
+    var hasDynamicObservations: Bool {
+        if !dynamicFaces.isEmpty {
             return true
         }
         if isAgentProcessAlive, let status {
-            return status.hasEvolvedTemplate
+            return status.hasDynamicObservations
         }
-        return offlineVault.hasEvolvedFile || (status?.hasEvolvedTemplate ?? false)
+        return offlineVault.hasDynamicFile || (status?.hasDynamicObservations ?? false)
     }
 
-    var evolutionVersion: Int {
-        if let maxV = evolvedFaces.map(\.evolutionVersion).max() {
-            return maxV
+    var totalDynamicObservationCount: Int {
+        if !dynamicFaces.isEmpty {
+            return dynamicFaces.reduce(0) { $0 + $1.totalDynamicCount }
         }
-        return status?.evolutionVersion ?? 0
+        return status?.totalDynamicCount ?? 0
     }
 
-    var globalCosineToOriginal: Float {
-        if let minCos = evolvedFaces.map(\.globalCosineToOriginal).min() {
-            return minCos
-        }
-        return status?.globalCosineToOriginal ?? 1.0
-    }
-
-    var driftFloorReached: Bool {
-        if evolvedFaces.contains(where: \.driftFloorReached) {
-            return true
-        }
-        return status?.driftFloorReached ?? false
+    var maxDynamicObservations: Int {
+        dynamicFaces.first?.maxDynamicObservations
+            ?? status?.maxDynamicObservations
+            ?? EnrolledFaceSlotSnapshot.defaultMaxDynamicObservations
     }
 
     var hasEscrowedSecret: Bool {
@@ -216,6 +310,7 @@ final class PrefPaneViewModel {
     // MARK: - Lifecycle & Observation
 
     func activate() {
+        guard !isActive else { return }
         isActive = true
         startObserving()
         refreshNow()
@@ -286,16 +381,31 @@ final class PrefPaneViewModel {
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let prefPaneBundle = Bundle(for: RecognizeMePrefPane.self)
+            let existingManifest = self.antiSpoofModelManifest
+            let existingManifestAppPath = self.lastManifestAppPath
+            let alive = RecognizeMeSettingsStore.isMainAppRunning()
             let loaded = await Task.detached(priority: .utility) {
                 let loadedStatus = RecognizeMeSettingsStore.loadStatusSnapshot()
-                return (
-                    settings: RecognizeMeSettingsStore.loadSettings(),
-                    status: loadedStatus,
-                    offlineVault: RecognizeMeSettingsStore.probeOfflineVaultSummary(),
-                    antiSpoofManifest: AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
+                let loadedSettings = RecognizeMeSettingsStore.loadSettings()
+                let hasAuthoritativeLiveFaces = alive
+                    && loadedStatus != nil
+                    && (!(loadedStatus?.enrolledFaces.isEmpty ?? true) || loadedStatus?.enrolledUserCount == 0)
+                let loadedOfflineVault: VaultOfflineSummary? = hasAuthoritativeLiveFaces
+                    ? nil
+                    : RecognizeMeSettingsStore.probeOfflineVaultSummary()
+                let needsManifestLoad = (existingManifest == nil) || (loadedStatus?.appBundlePath != existingManifestAppPath)
+                let loadedManifest: AntiSpoofModelManifest? = needsManifestLoad
+                    ? AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
                         primaryBundle: prefPaneBundle,
                         lastReportedAppPath: loadedStatus?.appBundlePath
                     )
+                    : existingManifest
+                return (
+                    settings: loadedSettings,
+                    status: loadedStatus,
+                    offlineVault: loadedOfflineVault,
+                    antiSpoofManifest: loadedManifest,
+                    manifestAppPath: loadedStatus?.appBundlePath
                 )
             }.value
 
@@ -305,9 +415,10 @@ final class PrefPaneViewModel {
                 return
             }
 
-            if self.settings != loaded.settings {
+            if !self.settings.isContentEquivalent(to: loaded.settings) {
                 self.settings = loaded.settings
             }
+            var facesInputChanged = false
             let statusChanged: Bool
             switch (self.status, loaded.status) {
             case (nil, nil):
@@ -319,16 +430,22 @@ final class PrefPaneViewModel {
             }
             if statusChanged {
                 self.status = loaded.status
+                facesInputChanged = true
             }
-            if self.offlineVault != loaded.offlineVault {
-                self.offlineVault = loaded.offlineVault
+            if let loadedOffline = loaded.offlineVault, self.offlineVault != loadedOffline {
+                self.offlineVault = loadedOffline
+                facesInputChanged = true
             }
+            self.lastManifestAppPath = loaded.manifestAppPath
             if self.antiSpoofModelManifest != loaded.antiSpoofManifest {
                 self.antiSpoofModelManifest = loaded.antiSpoofManifest
             }
-            let alive = RecognizeMeSettingsStore.isMainAppRunning()
             if self.isAgentProcessAlive != alive {
                 self.isAgentProcessAlive = alive
+                facesInputChanged = true
+            }
+            if facesInputChanged {
+                self.recomputeDerivedFaces()
             }
 
             self.isRefreshing = false
@@ -349,11 +466,17 @@ final class PrefPaneViewModel {
         }
     }
 
-    // MARK: - Settings Mutations (Written Atomically to `settings.json`)
+    // MARK: - Settings Mutations (Serialized Off-Main Atomic Writes to `settings.json`)
+
+    private func persistSettings(_ updated: RecognizeMeSettings) {
+        Self.settingsSaveQueue.async {
+            RecognizeMeSettingsStore.saveSettings(updated, notify: true)
+        }
+    }
 
     func setAgentEnabled(_ enabled: Bool) {
         settings.agentEnabled = enabled
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
         statusBannerMessage = nil
 
         if enabled && !RecognizeMeSettingsStore.isMainAppRunning() {
@@ -380,7 +503,7 @@ final class PrefPaneViewModel {
     func setDelayUnlockAfterLock(_ enabled: Bool) {
         guard settings.delayUnlockAfterLock != enabled else { return }
         settings.delayUnlockAfterLock = enabled
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
     }
 
     func setLoginItemEnabled(_ enabled: Bool) {
@@ -391,34 +514,27 @@ final class PrefPaneViewModel {
         let clamped = max(1, min(10, attempts))
         guard settings.maxFailedAttempts != clamped else { return }
         settings.maxFailedAttempts = clamped
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
     }
 
     func setTemplateEvolutionEnabled(_ enabled: Bool) {
         guard settings.templateEvolutionEnabled != enabled else { return }
         settings.templateEvolutionEnabled = enabled
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
-    }
-
-    func setDriftFloor(_ floor: Float) {
-        let clamped = max(0.75, min(0.95, floor))
-        guard settings.templateEvolutionDriftFloor != clamped else { return }
-        settings.templateEvolutionDriftFloor = clamped
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
     }
 
     func setIdleTimeout(_ seconds: TimeInterval) {
         let clamped = max(30, min(600, seconds))
         guard settings.idleTimeoutSeconds != clamped else { return }
         settings.idleTimeoutSeconds = clamped
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
     }
 
     func setReauthTimeout(_ seconds: TimeInterval) {
         let clean: TimeInterval = (seconds.isFinite && seconds > 0) ? max(60, min(86400, seconds)) : 0
         guard settings.reauthTimeoutSeconds != clean else { return }
         settings.reauthTimeoutSeconds = clean
-        RecognizeMeSettingsStore.saveSettings(settings, notify: true)
+        persistSettings(settings)
     }
 
     // MARK: - App Window & Vault Actions
@@ -468,14 +584,6 @@ final class PrefPaneViewModel {
         )
     }
 
-    func openReenroll() {
-        if let primary = enrolledFaces.first(where: { $0.role == .primary }) ?? enrolledFaces.first {
-            openReenrollFace(primary)
-        } else {
-            openAppWindowOrCommand(.openReenroll, launchArguments: ["--open-enrollment"])
-        }
-    }
-
     func deleteFace(_ face: EnrolledFaceSlotSnapshot) {
         pendingConfirmation = nil
         let isAlternate = (face.role == .alternate)
@@ -503,15 +611,6 @@ final class PrefPaneViewModel {
             extra: extra,
             runningBanner: L10n.string("pane.banner.templateRestored"),
             launchingBanner: L10n.string("pane.banner.templateRestoring")
-        )
-    }
-
-    func clearTemplates() {
-        pendingConfirmation = nil
-        sendOrLaunchAgentCommand(
-            .clearTemplates,
-            runningBanner: L10n.string("pane.banner.templatesRemoved"),
-            launchingBanner: L10n.string("pane.banner.templatesRemoving")
         )
     }
 
@@ -786,6 +885,12 @@ final class PrefPaneViewModel {
         let qPrompt = shellSingleQuoteEscape(adminPrompt)
         let qNotifTitle = shellSingleQuoteEscape(notificationTitle)
         let qNotifBody = shellSingleQuoteEscape(notificationBody)
+        let pkgReceiptArgs = RecognizeMeSharedPaths.pkgReceiptIdentifiers
+            .map { "'\(shellSingleQuoteEscape($0))'" }
+            .joined(separator: " ")
+        let keychainServiceArgs = RecognizeMeKeychainItemStore.allRecognizeMeServices
+            .map { "'\(shellSingleQuoteEscape($0))'" }
+            .joined(separator: " ")
 
         // Single shell payload executed once with administrator privileges (Steps 1-5 strictly in order).
         // All user-derived paths are embedded strictly inside single-quoted literals with zero shell interpolation.
@@ -857,7 +962,7 @@ final class PrefPaneViewModel {
         /bin/rm -rf "/Applications/RecognizeMe.app"
 
         # 3. Forget all installer package receipts
-        for PKG_ID in "ryo.RecognizeMe.pkg.app" "ryo.RecognizeMe.pkg.prefpane" "ryo.RecognizeMe.pkg"; do
+        for PKG_ID in \(pkgReceiptArgs); do
             /usr/sbin/pkgutil --forget "$PKG_ID" >/dev/null 2>&1 || true
         done
         \(heredocMarker)
@@ -903,7 +1008,7 @@ final class PrefPaneViewModel {
                 done
             fi
 
-            for SVC in "ryo.RecognizeMe.adjudicator.escrow" "ryo.RecognizeMe.adjudicator.lockout" "ryo.RecognizeMe.adjudicator.template-key" "ryo.RecognizeMe.capture.sample-key" "ryo.RecognizeMe.enrollment-crop-key"; do
+            for SVC in \(keychainServiceArgs); do
                 for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
                     /usr/bin/security delete-generic-password -s "$SVC" >/dev/null 2>&1 || break
                 done

@@ -831,11 +831,14 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             _ = ensurePanelsMounted(validatedMetrics: metrics, useExpandedFrame: needsExpandedFrame)
         }
 
-        // Refresh WindowServer standard window shadow whenever the pill silhouette shape changes.
+        // Refresh WindowServer standard window shadow only on meaningful silhouette deltas
+        // (>= 6 pt) or on the final settle frame, avoiding 60–120 Hz WindowServer shadow churn.
         if panelController.isVisible {
             let dw = abs(frame.bodyWidth - lastShadowGeometryWidth)
             let dh = abs(frame.bodyHeight - lastShadowGeometryHeight)
-            if dw > 0.1 || dh > 0.1 {
+            let significantDelta = (dw > 6.0 || dh > 6.0)
+            let finalSettleSnap = (!frame.isAnimating && (dw > 0.1 || dh > 0.1))
+            if significantDelta || finalSettleSnap {
                 lastShadowGeometryWidth = frame.bodyWidth
                 lastShadowGeometryHeight = frame.bodyHeight
                 panelController.invalidatePrimaryShadow()

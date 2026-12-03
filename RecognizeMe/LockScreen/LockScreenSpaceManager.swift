@@ -16,6 +16,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Synchronization
 
 /// Persisted record of a RecognizeMe-created CGS space so stale spaces can be reclaimed after `SIGKILL`.
 nonisolated struct OwnedSpaceLedgerEntry: Codable, Equatable, Sendable {
@@ -40,35 +41,37 @@ nonisolated struct SpaceLifecycleAuditReport: Codable, Equatable, Sendable {
 
 // MARK: - Process-Wide Emergency Reclaim Registry (atexit / signal / uncaught exception)
 
-private nonisolated final class EmergencySpaceRegistry: @unchecked Sendable {
+private nonisolated final class EmergencySpaceRegistry: Sendable {
+    private struct RegistryState: @unchecked Sendable {
+        var activeEntries: [UInt64: URL] = [:]
+        var hooksInstalled = false
+        var signalSources: [DispatchSourceSignal] = []
+    }
+
     static let shared = EmergencySpaceRegistry()
 
-    private let lock = NSLock()
-    private var activeEntries: [UInt64: URL] = [:]
-    private var hooksInstalled = false
-    private var signalSources: [DispatchSourceSignal] = []
+    private let state = Mutex<RegistryState>(RegistryState())
 
     func register(spaceID: UInt64, ledgerURL: URL) {
-        lock.lock()
-        activeEntries[spaceID] = ledgerURL
-        if !hooksInstalled {
-            hooksInstalled = true
-            installProcessHooks()
+        state.withLock { s in
+            s.activeEntries[spaceID] = ledgerURL
+            if !s.hooksInstalled {
+                s.hooksInstalled = true
+                Self.installProcessHooks(into: &s.signalSources)
+            }
         }
-        lock.unlock()
     }
 
     func unregister(spaceID: UInt64) {
-        lock.lock()
-        activeEntries.removeValue(forKey: spaceID)
-        lock.unlock()
+        state.withLock { _ = $0.activeEntries.removeValue(forKey: spaceID) }
     }
 
     func emergencyCleanupAll() {
-        lock.lock()
-        let snapshot = activeEntries
-        activeEntries.removeAll()
-        lock.unlock()
+        let snapshot: [UInt64: URL] = state.withLock { s in
+            let current = s.activeEntries
+            s.activeEntries.removeAll()
+            return current
+        }
 
         let bridge = SkyLightSpaceBridge.shared
         for (spaceID, ledgerURL) in snapshot {
@@ -77,7 +80,7 @@ private nonisolated final class EmergencySpaceRegistry: @unchecked Sendable {
         }
     }
 
-    private func installProcessHooks() {
+    private static func installProcessHooks(into signalSources: inout [DispatchSourceSignal]) {
         atexit {
             EmergencySpaceRegistry.shared.emergencyCleanupAll()
         }
@@ -108,7 +111,7 @@ private nonisolated final class EmergencySpaceRegistry: @unchecked Sendable {
 // MARK: - Atomic On-Disk Ledger Store (Process + Advisory Flock Synchronized)
 
 private nonisolated enum LockScreenSpaceLedgerStore {
-    private static let mutex = NSLock()
+    private static let mutex = Mutex<Void>(())
 
     static func defaultLedgerURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -133,63 +136,65 @@ private nonisolated enum LockScreenSpaceLedgerStore {
         }
     }
 
-    private static func withExclusiveLedgerLock<R>(at url: URL, _ body: ([OwnedSpaceLedgerEntry]) -> ([OwnedSpaceLedgerEntry]?, R)) -> R {
-        mutex.lock()
-        defer { mutex.unlock() }
+    private static func withExclusiveLedgerLock<R: Sendable>(
+        at url: URL,
+        _ body: ([OwnedSpaceLedgerEntry]) -> ([OwnedSpaceLedgerEntry]?, R)
+    ) -> R {
+        mutex.withLock { _ in
+            let dir = url.deletingLastPathComponent()
+            ensurePrivateDir(dir)
 
-        let dir = url.deletingLastPathComponent()
-        ensurePrivateDir(dir)
-
-        let lockPath = url.path + ".lock"
-        let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-        if lockFD >= 0 {
-            _ = flock(lockFD, LOCK_EX)
-        }
-        defer {
+            let lockPath = url.path + ".lock"
+            let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
             if lockFD >= 0 {
-                _ = flock(lockFD, LOCK_UN)
-                close(lockFD)
+                _ = flock(lockFD, LOCK_EX)
             }
-        }
-
-        let current: [OwnedSpaceLedgerEntry]
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([OwnedSpaceLedgerEntry].self, from: data) {
-            current = decoded
-        } else {
-            current = []
-        }
-
-        let (updated, result) = body(current)
-        if let updated, let encoded = try? JSONEncoder().encode(updated) {
-            let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)").path
-            let tmpFD = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            if tmpFD >= 0 {
-                let wroteAll = encoded.withUnsafeBytes { buf -> Bool in
-                    guard let base = buf.baseAddress else { return true }
-                    var offset = 0
-                    while offset < buf.count {
-                        let n = write(tmpFD, base.advanced(by: offset), buf.count - offset)
-                        if n < 0 {
-                            if errno == EINTR { continue }
-                            return false
-                        }
-                        offset += n
-                    }
-                    return true
+            defer {
+                if lockFD >= 0 {
+                    _ = flock(lockFD, LOCK_UN)
+                    close(lockFD)
                 }
-                _ = fchmod(tmpFD, 0o600)
-                close(tmpFD)
-                if wroteAll {
-                    if rename(tmpPath, url.path) != 0 {
+            }
+
+            let current: [OwnedSpaceLedgerEntry]
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode([OwnedSpaceLedgerEntry].self, from: data) {
+                current = decoded
+            } else {
+                current = []
+            }
+
+            let (updated, result) = body(current)
+            if let updated, let encoded = try? JSONEncoder().encode(updated) {
+                let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)").path
+                let tmpFD = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                if tmpFD >= 0 {
+                    let wroteAll = encoded.withUnsafeBytes { buf -> Bool in
+                        guard let base = buf.baseAddress else { return true }
+                        var offset = 0
+                        while offset < buf.count {
+                            let n = write(tmpFD, base.advanced(by: offset), buf.count - offset)
+                            if n < 0 {
+                                if errno == EINTR { continue }
+                                return false
+                            }
+                            offset += n
+                        }
+                        return true
+                    }
+                    _ = fchmod(tmpFD, 0o600)
+                    close(tmpFD)
+                    if wroteAll {
+                        if rename(tmpPath, url.path) != 0 {
+                            unlink(tmpPath)
+                        }
+                    } else {
                         unlink(tmpPath)
                     }
-                } else {
-                    unlink(tmpPath)
                 }
             }
+            return result
         }
-        return result
     }
 
     static func load(at url: URL) -> [OwnedSpaceLedgerEntry] {
@@ -450,10 +455,13 @@ final class LockScreenSpaceManager {
     /// preventing leaked CGS spaces when macOS recycles a crashed PID to an unrelated system/user process.
     nonisolated static func isRecognizeMeOwnerProcess(_ pid: Int32) -> Bool {
         guard pid > 0, kill(pid, 0) == 0 else { return false }
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var pathBuffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let length = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard length > 0 else { return false }
-        let execName = URL(fileURLWithPath: String(cString: pathBuffer)).lastPathComponent
+        let clampedLength = min(Int(length), pathBuffer.count)
+        let nulIndex = pathBuffer[..<clampedLength].firstIndex(of: 0) ?? clampedLength
+        let execPath = String(decoding: pathBuffer[..<nulIndex], as: UTF8.self)
+        let execName = URL(fileURLWithPath: execPath).lastPathComponent
         return execName == "RecognizeMe" || execName.hasPrefix("LockScreenIsland")
     }
 }

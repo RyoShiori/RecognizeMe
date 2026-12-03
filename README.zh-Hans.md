@@ -49,7 +49,7 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ### 首次配置
 
-打开配置窗口（首次安装完成后会自动弹出，也可从菜单栏 RecognizeMe 图标点击 **打开配置…**，或在 **系统设置** > **RecognizeMe** 点击 **添加人脸**），依次完成以下几步：
+打开配置窗口（首次安装完成后会自动弹出，也可直接打开 RecognizeMe 应用，或在 **系统设置** > **RecognizeMe** 点击 **添加人脸**），依次完成以下几步：
 
 1. 如希望开机后自动常驻，勾选 **登录时自动打开 RecognizeMe**。
 2. 授予 **摄像头** 与 **无障碍** 权限。
@@ -114,7 +114,7 @@ tccutil reset Camera ryo.RecognizeMe
 
 也可以不用终端，手动操作：
 
-1. 先退出 RecognizeMe。
+1. 先在“活动监视器”中退出 RecognizeMe。
 2. 打开 **系统设置** > **隐私与安全性** > **辅助功能**，先关闭 RecognizeMe 的开关，再点左下角减号（`-`）将其移除。
 3. 重新启动 RecognizeMe，按提示重新勾选权限。
 

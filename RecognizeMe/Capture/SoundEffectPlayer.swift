@@ -4,13 +4,10 @@
 //  RecognizeMe
 //
 //  Plays enrollment sound effects by cardinal fill order (`CapturedCardinal_First..Fourth`),
-//  completion (`EnrollmentCompleted`), and timeout/error (`EnrollmentError`).
-//
-//  All AVAudioPlayer creation, `prepareToPlay()`, and CoreAudio HAL playback run strictly on
-//  a dedicated background serial queue so CoreAudio startup never blocks `@MainActor`.
+//  completion (`EnrollmentCompleted`), and timeout/error (`EnrollmentError`), delegating
+//  background serial CoreAudio playback to `QueuedAudioEffectBackend`.
 //
 
-import AVFoundation
 import Foundation
 
 enum EnrollmentSoundEffect: Hashable, Sendable {
@@ -41,7 +38,7 @@ enum EnrollmentSoundEffect: Hashable, Sendable {
 
 @MainActor
 final class SoundEffectPlayer {
-    private let backend: AudioPlaybackBackend
+    private let backend = QueuedAudioEffectBackend(queueLabel: "ryo.RecognizeMe.soundEffects")
     private let isMutedForTests: Bool
 
     init(muted: Bool? = nil, preloadImmediately: Bool = false) {
@@ -54,7 +51,6 @@ final class SoundEffectPlayer {
             self.isMutedForTests = false
             #endif
         }
-        self.backend = AudioPlaybackBackend()
         if preloadImmediately && !self.isMutedForTests {
             preloadAll()
         }
@@ -72,8 +68,7 @@ final class SoundEffectPlayer {
 
     func play(_ effect: EnrollmentSoundEffect) {
         guard !isMutedForTests else { return }
-        let url = resolveURL(for: effect)
-        backend.play(key: effect.resourceName, fallbackURL: url)
+        backend.play(key: effect.resourceName, fallbackURL: resolveURL(for: effect))
     }
 
     func stopAll() {
@@ -102,93 +97,5 @@ final class SoundEffectPlayer {
 
     var loadedEffectCount: Int {
         backend.loadedEffectCount
-    }
-}
-
-/// Non-isolated CoreAudio playback worker so `AVAudioPlayer` setup and `AudioDeviceStart` never stall `@MainActor`.
-private nonisolated final class AudioPlaybackBackend: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "ryo.RecognizeMe.soundEffects", qos: .userInteractive)
-    private let stateLock = NSLock()
-    private var players: [String: AVAudioPlayer] = [:]
-    private var _loadedCount: Int = 0
-    private var stopGeneration: UInt64 = 0
-
-    var loadedEffectCount: Int {
-        stateLock.lock()
-        let count = _loadedCount
-        stateLock.unlock()
-        return count
-    }
-
-    func preload(urls: [String: URL]) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            for (key, url) in urls {
-                if self.players[key] != nil { continue }
-                if let player = try? AVAudioPlayer(contentsOf: url) {
-                    player.prepareToPlay()
-                    self.players[key] = player
-                }
-            }
-            self.stateLock.lock()
-            self._loadedCount = self.players.count
-            self.stateLock.unlock()
-        }
-    }
-
-    func play(key: String, fallbackURL: URL?) {
-        stateLock.lock()
-        let gen = stopGeneration
-        stateLock.unlock()
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let currentGen = self.stopGeneration
-            self.stateLock.unlock()
-            guard currentGen == gen else { return }
-
-            if self.players[key] == nil, let url = fallbackURL,
-               let player = try? AVAudioPlayer(contentsOf: url) {
-                self.players[key] = player
-                self.stateLock.lock()
-                self._loadedCount = self.players.count
-                self.stateLock.unlock()
-            }
-
-            guard let player = self.players[key] else { return }
-            player.currentTime = 0
-            player.play()
-        }
-    }
-
-    func stopAll() {
-        stateLock.lock()
-        stopGeneration &+= 1
-        stateLock.unlock()
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            for player in self.players.values where player.isPlaying {
-                player.stop()
-            }
-        }
-    }
-
-    func unloadAll() {
-        stateLock.lock()
-        stopGeneration &+= 1
-        stateLock.unlock()
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            for player in self.players.values where player.isPlaying {
-                player.stop()
-            }
-            self.players.removeAll()
-            self.stateLock.lock()
-            self._loadedCount = 0
-            self.stateLock.unlock()
-        }
     }
 }

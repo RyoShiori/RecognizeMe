@@ -11,20 +11,15 @@
 import Darwin
 import Foundation
 import Security
+import Synchronization
 
 // MARK: - Thread-Safe Cached ISO-8601 Date Formatting
 
 nonisolated enum RecognizeMeDateFormatting {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        return f
-    }()
+    private static let formatter = Mutex<ISO8601DateFormatter>(ISO8601DateFormatter())
 
     static func iso8601String(from date: Date = Date()) -> String {
-        lock.withLock {
-            formatter.string(from: date)
-        }
+        formatter.withLock { $0.string(from: date) }
     }
 }
 
@@ -136,6 +131,26 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
         return SecItemAdd(addQuery as CFDictionary, nil)
     }
 
+    /// Cached per-process Data Protection Keychain support (`false` once `-34018` is observed,
+    /// avoiding repeated double-probes on ad-hoc / unprofiled builds).
+    private static let cachedDataProtectionSupport = Mutex<Bool?>(nil)
+
+    private static var shouldTryDataProtectionKeychain: Bool {
+        cachedDataProtectionSupport.withLock { $0 != false }
+    }
+
+    private static func recordDataProtectionProbeStatus(_ status: OSStatus) {
+        if status == errSecMissingEntitlement {
+            cachedDataProtectionSupport.withLock { $0 = false }
+        } else if status == errSecSuccess || status == errSecItemNotFound {
+            cachedDataProtectionSupport.withLock {
+                if $0 == nil {
+                    $0 = true
+                }
+            }
+        }
+    }
+
     static let allRecognizeMeServices: [String] = [
         "ryo.RecognizeMe.adjudicator.escrow",
         "ryo.RecognizeMe.adjudicator.lockout",
@@ -147,8 +162,9 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
     /// Purges all items across every `RecognizeMe` Keychain service namespace from both the Data Protection
     /// Keychain and the legacy file-based Keychain (must execute inside `RecognizeMe.app` for ACL ownership).
     static func purgeAllRecognizeMeServices() {
+        let stores: [Bool] = shouldTryDataProtectionKeychain ? [true, false] : [false]
         for svc in allRecognizeMeServices {
-            for dataProtection in [true, false] {
+            for dataProtection in stores {
                 var query: [String: Any] = [
                     kSecClass as String: kSecClassGenericPassword,
                     kSecAttrService as String: svc,
@@ -159,6 +175,9 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
                 }
                 for _ in 0..<32 {
                     let status = SecItemDelete(query as CFDictionary)
+                    if dataProtection {
+                        recordDataProtectionProbeStatus(status)
+                    }
                     if status != errSecSuccess {
                         break
                     }
@@ -200,28 +219,36 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
 
     @discardableResult
     func upsert(_ data: Data, label: String) -> OSStatus {
-        let dpStatus = upsertSingleStore(data, label: label, dataProtection: true)
-        if dpStatus == errSecSuccess {
-            // Purge any stale copy from the legacy file-based Keychain once stored in Data Protection Keychain.
-            _ = SecItemDelete(makeBaseQuery(dataProtection: false) as CFDictionary)
-            return errSecSuccess
-        }
-        if dpStatus != errSecMissingEntitlement {
-            return dpStatus
+        if Self.shouldTryDataProtectionKeychain {
+            let dpStatus = upsertSingleStore(data, label: label, dataProtection: true)
+            Self.recordDataProtectionProbeStatus(dpStatus)
+            if dpStatus == errSecSuccess {
+                // Purge any stale copy from the legacy file-based Keychain once stored in Data Protection Keychain.
+                _ = SecItemDelete(makeBaseQuery(dataProtection: false) as CFDictionary)
+                return errSecSuccess
+            }
+            if dpStatus != errSecMissingEntitlement {
+                return dpStatus
+            }
         }
         return upsertSingleStore(data, label: label, dataProtection: false)
     }
 
     func load() -> (status: OSStatus, data: Data?) {
-        let dp = loadSingleStore(dataProtection: true)
-        if dp.status == errSecSuccess {
-            return dp
-        }
-        if dp.status != errSecMissingEntitlement && dp.status != errSecItemNotFound {
-            return dp
+        var dpWasNotFound = false
+        if Self.shouldTryDataProtectionKeychain {
+            let dp = loadSingleStore(dataProtection: true)
+            Self.recordDataProtectionProbeStatus(dp.status)
+            if dp.status == errSecSuccess {
+                return dp
+            }
+            if dp.status != errSecMissingEntitlement && dp.status != errSecItemNotFound {
+                return dp
+            }
+            dpWasNotFound = (dp.status == errSecItemNotFound)
         }
         let legacy = loadSingleStore(dataProtection: false)
-        if legacy.status == errSecSuccess, let migrated = legacy.data, dp.status == errSecItemNotFound {
+        if legacy.status == errSecSuccess, let migrated = legacy.data, dpWasNotFound {
             // Entitled build reading a pre-upgrade legacy item -> migrate transparently into Data Protection Keychain.
             if upsertSingleStore(migrated, label: service, dataProtection: true) == errSecSuccess {
                 _ = SecItemDelete(makeBaseQuery(dataProtection: false) as CFDictionary)
@@ -231,19 +258,26 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
     }
 
     func exists() -> Bool {
-        let dpStatus = existsSingleStore(dataProtection: true)
-        if dpStatus == errSecSuccess {
-            return true
-        }
-        if dpStatus != errSecMissingEntitlement && dpStatus != errSecItemNotFound {
-            return false
+        if Self.shouldTryDataProtectionKeychain {
+            let dpStatus = existsSingleStore(dataProtection: true)
+            Self.recordDataProtectionProbeStatus(dpStatus)
+            if dpStatus == errSecSuccess {
+                return true
+            }
+            if dpStatus != errSecMissingEntitlement && dpStatus != errSecItemNotFound {
+                return false
+            }
         }
         return existsSingleStore(dataProtection: false) == errSecSuccess
     }
 
     @discardableResult
     func delete() -> OSStatus {
-        let dpStatus = SecItemDelete(makeBaseQuery(dataProtection: true) as CFDictionary)
+        var dpStatus: OSStatus = errSecMissingEntitlement
+        if Self.shouldTryDataProtectionKeychain {
+            dpStatus = SecItemDelete(makeBaseQuery(dataProtection: true) as CFDictionary)
+            Self.recordDataProtectionProbeStatus(dpStatus)
+        }
         let legacyStatus = SecItemDelete(makeBaseQuery(dataProtection: false) as CFDictionary)
         if dpStatus == errSecSuccess || legacyStatus == errSecSuccess {
             return errSecSuccess
@@ -354,17 +388,6 @@ nonisolated enum RecognizeMeSecureFileIO {
         }
         try? fm.removeItem(at: fileURL)
     }
-
-    /// Securely wipes every file inside `directoryURL` and removes the directory itself.
-    static func securelyDeleteDirectory(at directoryURL: URL) {
-        let fm = FileManager.default
-        if let files = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: [.fileSizeKey]) {
-            for fileURL in files {
-                securelyDeleteFile(at: fileURL)
-            }
-        }
-        try? fm.removeItem(at: directoryURL)
-    }
 }
 
 // MARK: - Bounded JSONL File Appender (Off-Main Friendly)
@@ -385,6 +408,24 @@ nonisolated enum RecognizeMeJSONLLogger {
         }
     }
 
+    /// Encodes `entries` and appends them asynchronously as newline-delimited JSON lines on the utility queue.
+    static func appendBatchAsync<T: Encodable & Sendable>(
+        _ entries: [T],
+        to fileURL: URL,
+        maxFileBytes: Int = 512 * 1024,
+        sortedKeys: Bool = false
+    ) {
+        guard !entries.isEmpty else { return }
+        ioQueue.async {
+            appendBatchSync(entries, to: fileURL, maxFileBytes: maxFileBytes, sortedKeys: sortedKeys)
+        }
+    }
+
+    /// Blocks until all previously enqueued asynchronous JSONL writes have completed.
+    static func flush() {
+        ioQueue.sync {}
+    }
+
     /// Synchronous JSONL append (used by audit logs whose callers read back immediately in tests).
     static func appendSync<T: Encodable>(
         _ entry: T,
@@ -392,12 +433,28 @@ nonisolated enum RecognizeMeJSONLLogger {
         maxFileBytes: Int = 512 * 1024,
         sortedKeys: Bool = false
     ) {
+        appendBatchSync([entry], to: fileURL, maxFileBytes: maxFileBytes, sortedKeys: sortedKeys)
+    }
+
+    /// Synchronous batched JSONL append writing multiple records in a single file open/write.
+    static func appendBatchSync<T: Encodable>(
+        _ entries: [T],
+        to fileURL: URL,
+        maxFileBytes: Int = 512 * 1024,
+        sortedKeys: Bool = false
+    ) {
+        guard !entries.isEmpty else { return }
         let encoder = JSONEncoder()
         if sortedKeys {
             encoder.outputFormatting = [.sortedKeys]
         }
-        guard var lineData = try? encoder.encode(entry) else { return }
-        lineData.append(0x0A) // '\n'
+        var batchData = Data()
+        for entry in entries {
+            guard let lineData = try? encoder.encode(entry) else { continue }
+            batchData.append(lineData)
+            batchData.append(0x0A) // '\n'
+        }
+        guard !batchData.isEmpty else { return }
 
         let fm = FileManager.default
         try? RecognizeMeSecureFileIO.ensurePrivateDirectory(at: fileURL.deletingLastPathComponent())
@@ -410,11 +467,11 @@ nonisolated enum RecognizeMeJSONLLogger {
             }
             if let handle = try? FileHandle(forWritingTo: fileURL) {
                 _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: lineData)
+                try? handle.write(contentsOf: batchData)
                 try? handle.close()
             }
         } else {
-            try? RecognizeMeSecureFileIO.writePrivateAtomic(lineData, to: fileURL)
+            try? RecognizeMeSecureFileIO.writePrivateAtomic(batchData, to: fileURL)
         }
     }
 

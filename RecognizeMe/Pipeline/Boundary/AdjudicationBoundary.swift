@@ -10,9 +10,11 @@
 //           (`certain`, `known`, `unsure1`, `unsureN`, `unknown`)
 //         - Raw quality / feature confidence score (`rawQualityScore: Float`)
 //         - Raw probe `FacePrint` (512-d L2-norm embedding + raw confidence)
+//         - Capture-side frame quality, single-person face count, per-frame PAD pass flag
 //         - Operation UUIDs, matched user UUID, discrete lockout/verdict enums
-//    3. Enrolled biometric templates and password/unlock secret escrow never cross this boundary;
-//       they reside exclusively inside `RecognizeMe/Pipeline/Adjudication/`.
+//    3. Enrolled biometric templates (`static`, `confirmedDynamic`, `inferredDynamic`) and
+//       password/unlock secret escrow never cross this boundary; they reside exclusively inside
+//       `RecognizeMe/Pipeline/Adjudication/`.
 //
 
 import Foundation
@@ -49,7 +51,8 @@ nonisolated enum UserIdentityConfidence: String, CaseIterable, Codable, Equatabl
 
 /// Raw per-frame probe feature sent from the Matching module to the Adjudication module.
 /// Contains ONLY raw model outputs (`embedding`, `rawQualityScore`) and capture-side frame-gate
-/// attributes (`detectionConfidence`, `captureQuality`, `poseDirection`) — zero calibrated probability.
+/// attributes (`detectionConfidence`, `captureQuality`, `poseDirection`, `detectedFaceCount`,
+/// `perFrameLivenessPassed`) — zero calibrated probability.
 nonisolated struct AdjudicationProbeFrame: Sendable {
     let operationID: UUID
     let frameIndex: Int
@@ -57,7 +60,15 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
     let embedding: [Float]
     let rawQualityScore: Float
     let poseDirection: FacePoseDirection?
+    /// Session-level anti-spoof ingestion pass flag (used by Adjudicator fail-closed spoof gate).
     let antiSpoofingFramePassed: Bool
+    /// Per-frame neural PAD liveness verdict (`logCosine >= scoreThreshold`), used to gate
+    /// individual candidate frames for dynamic observation buffering and donation.
+    /// When `nil` (legacy callers / unit tests), falls back to `antiSpoofingFramePassed`.
+    let perFrameLivenessPassed: Bool?
+    /// Total number of faces detected by Vision in this camera frame (`1` required for evolution;
+    /// `!= 1`, e.g. `>= 2`, invalidates the entire active confirmation update window).
+    let detectedFaceCount: Int
     /// Capture-side Vision face detection confidence (`0...1`, gate `>= 0.50`).
     let detectionConfidence: Double?
     /// Capture-side Vision face capture quality (`0...1`, gate `>= 0.30`).
@@ -75,7 +86,9 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
         antiSpoofingFramePassed: Bool,
         detectionConfidence: Double? = nil,
         captureQuality: Double? = nil,
-        isExtremePose: Bool = false
+        isExtremePose: Bool = false,
+        detectedFaceCount: Int = 1,
+        perFrameLivenessPassed: Bool? = nil
     ) {
         self.operationID = operationID
         self.frameIndex = frameIndex
@@ -84,6 +97,8 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
         self.rawQualityScore = rawQualityScore
         self.poseDirection = poseDirection
         self.antiSpoofingFramePassed = antiSpoofingFramePassed
+        self.perFrameLivenessPassed = perFrameLivenessPassed
+        self.detectedFaceCount = detectedFaceCount
         self.detectionConfidence = detectionConfidence
         self.captureQuality = captureQuality
         self.isExtremePose = isExtremePose
@@ -91,7 +106,7 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
 }
 
 /// Enrollment sample feature submitted by `EnrollmentSession` to `UnlockAdjudicator` for
-/// template aggregation inside the vault (template never returns across the boundary).
+/// read-only `static` template aggregation inside the vault (template never returns across the boundary).
 nonisolated struct EnrollmentFeatureSample: Sendable {
     let direction: FacePoseDirection
     let embedding: [Float]
@@ -229,35 +244,50 @@ nonisolated struct AdjudicatorCounters: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Template Continuous Evolution Contract
+// MARK: - Dynamic Observation Evolution Contract (RecognizeMe Self-Defined Parameters)
 
-/// Policy parameters governing post-unlock template evolution.
+/// Policy parameters governing RecognizeMe's three-category dynamic observation evolution.
+///
+/// NOTE: Every numeric default below is a RecognizeMe self-defined operating parameter calibrated
+/// for this Mac pipeline — NOT a value copied from or attributed to Apple.
 nonisolated struct TemplateEvolutionPolicy: Codable, Equatable, Sendable {
-    /// Post-unlock window during which template evolution updates may commit (`15 s`).
-    var updateSessionWindowSeconds: TimeInterval = 15.0
-    /// Periodic UI/state synchronization interval (`5 s`).
-    var perceptionSyncIntervalSeconds: TimeInterval = 5.0
-    /// Capture-side minimum detection confidence (`0.50`).
-    var minDetectionConfidence: Double = FaceCaptureConfiguration().minDetectionConfidence
-    /// Capture-side minimum capture quality (`0.30`).
-    var minCaptureQuality: Double = FaceCaptureConfiguration().minCaptureQuality
-    /// Minimum ArcFace raw feature quality score for frames eligible to evolve the template.
-    var minRawQualityScore: Float = 0.30
-    /// Single update weight never exceeds `0.5` of one new enrollment sample (`1 / (N + 1)`).
-    var singleUpdateEnrollmentWeightFraction: Float = 0.50
-    /// Hard upper cap on a single update merge weight (`0.08 < 0.5 / 6 = 0.0833`).
-    var maxSingleUpdateWeight: Float = 0.08
-    /// Effective bucket sample count floor (`requiredCropsPerBucket = 5`) so sparse buckets cannot be dominated.
-    var minEffectiveBucketSampleCount: Int = FaceCaptureConfiguration().requiredCropsPerBucket
-    /// Anti-drift cosine similarity floor between evolved template and immutable original (`0.85`).
-    var driftCosineFloor: Float = 0.85
+    static let defaultMaxDynamicObservationsPerUser: Int = 40
+    /// Minimum cosine separation required between Primary and Alternate gray-zone peak similarities
+    /// when both enrolled faces produced gray-zone candidates in the same confirmation window.
+    static let dualUserConfirmationAmbiguityMargin: Float = 0.04
 
-    /// Computes capped merge weight `w <= min(maxSingleUpdateWeight, fraction / (max(N, 5) + 1))`.
-    func mergeWeight(forBucketSampleCount existingCount: Int) -> Float {
-        let effectiveN = max(existingCount, minEffectiveBucketSampleCount)
-        let boundedByHalfSample = singleUpdateEnrollmentWeightFraction / Float(effectiveN + 1)
-        return max(0.001, min(maxSingleUpdateWeight, boundedByHalfSample))
-    }
+    /// Master switch for template evolution (`false` = neither confirmation nor donation writes,
+    /// and no per-attempt RAM update window is opened).
+    var evolutionEnabled: Bool = true
+    /// Lower cosine bound of the near-miss gray zone `[grayZoneLowerBoundCosine, certainMinCosine)`.
+    /// RecognizeMe self-defined default (`0.35`), verified against the local AdaFace calibration corpus
+    /// impostor tail (`0 / 5,320` held-out impostors >= 0.35; `1 / 16,240` full-corpus pairs in `[0.35, 0.518)`).
+    var grayZoneLowerBoundCosine: Float = 0.35
+    /// Time window (seconds) after a failed face attempt within which manual password / Touch ID unlock
+    /// confirms and commits buffered near-miss frames into `confirmedDynamic` (RecognizeMe default: `30 s`).
+    var confirmationWindowSeconds: TimeInterval = 30.0
+    /// Maximum observations down-selected from the RAM buffer on a single confirmation commit (`N = 3`).
+    var maxConfirmationDownSelectCount: Int = 3
+    /// Shared per-user dynamic observation capacity across `confirmedDynamic` + `inferredDynamic` (`40`).
+    var maxDynamicObservationsPerUser: Int = defaultMaxDynamicObservationsPerUser
+    /// Initial TTL for `confirmedDynamic` observations (`30 days`).
+    var confirmedDynamicTTLSeconds: TimeInterval = 30.0 * 86_400.0
+    /// Initial TTL for `inferredDynamic` observations (`14 days`).
+    var inferredDynamicTTLSeconds: TimeInterval = 14.0 * 86_400.0
+    /// Hard total lifetime ceiling from `createdAt` even after repeated hit renewals (`90 days`).
+    var maxObservationLifetimeSeconds: TimeInterval = 90.0 * 86_400.0
+    /// Maximum `inferredDynamic` donations allowed per unlock session (`<= 1`).
+    var maxDonationsPerUnlockSession: Int = 1
+    /// Post-unlock async commit grace window for the success donation path (`15 s`).
+    var donationCommitWindowSeconds: TimeInterval = 15.0
+    /// Capture-side minimum Vision face detection confidence (`0.50`).
+    var minDetectionConfidence: Double = FaceCaptureConfiguration().minDetectionConfidence
+    /// Capture-side minimum Vision face capture quality (`0.30`).
+    var minCaptureQuality: Double = FaceCaptureConfiguration().minCaptureQuality
+    /// Minimum FacePrint raw feature confidence score for evolution candidates (`0.30`).
+    var minRawQualityScore: Float = 0.30
+    /// Hard in-RAM candidate buffer cap per lock session to keep transient memory tightly bounded.
+    var maxBufferedConfirmationFrames: Int = 64
 }
 
 /// Enrollment target describing whether an enrollment session creates a new Primary/Alternate face
@@ -290,83 +320,79 @@ nonisolated struct TemplateEvolutionStatus: Codable, Equatable, Sendable, Identi
     let userID: UUID
     let faceRole: EnrolledFaceRole
     let createdAt: Date?
-    let hasOriginalTemplate: Bool
-    let hasEvolvedTemplate: Bool
-    let evolutionVersion: Int
-    let totalUpdatesApplied: Int
+    let hasStaticTemplate: Bool
+    let confirmedDynamicCount: Int
+    let inferredDynamicCount: Int
+    let maxDynamicObservations: Int
     let lastUpdatedAt: Date?
     let lastUpdatedBucket: FacePoseDirection?
-    /// Cosine similarity between active global centroid and immutable original global centroid (`1.0` if original).
-    let globalCosineToOriginal: Float
-    /// Minimum per-bucket cosine similarity against immutable original template (`1.0` if original).
-    let minBucketCosineToOriginal: Float
-    /// `true` once any candidate update touched `< driftCosineFloor` (evolution halted; re-enroll advised).
-    let driftFloorReached: Bool
-    let driftCosineFloor: Float
+
+    var totalDynamicCount: Int {
+        confirmedDynamicCount + inferredDynamicCount
+    }
+
+    var hasDynamicObservations: Bool {
+        totalDynamicCount > 0
+    }
 
     init(
         userID: UUID,
         faceRole: EnrolledFaceRole = .primary,
         createdAt: Date? = nil,
-        hasOriginalTemplate: Bool,
-        hasEvolvedTemplate: Bool,
-        evolutionVersion: Int,
-        totalUpdatesApplied: Int,
-        lastUpdatedAt: Date?,
-        lastUpdatedBucket: FacePoseDirection?,
-        globalCosineToOriginal: Float,
-        minBucketCosineToOriginal: Float,
-        driftFloorReached: Bool,
-        driftCosineFloor: Float
+        hasStaticTemplate: Bool,
+        confirmedDynamicCount: Int,
+        inferredDynamicCount: Int,
+        maxDynamicObservations: Int = TemplateEvolutionPolicy.defaultMaxDynamicObservationsPerUser,
+        lastUpdatedAt: Date? = nil,
+        lastUpdatedBucket: FacePoseDirection? = nil
     ) {
         self.userID = userID
         self.faceRole = faceRole
         self.createdAt = createdAt
-        self.hasOriginalTemplate = hasOriginalTemplate
-        self.hasEvolvedTemplate = hasEvolvedTemplate
-        self.evolutionVersion = evolutionVersion
-        self.totalUpdatesApplied = totalUpdatesApplied
+        self.hasStaticTemplate = hasStaticTemplate
+        self.confirmedDynamicCount = confirmedDynamicCount
+        self.inferredDynamicCount = inferredDynamicCount
+        self.maxDynamicObservations = maxDynamicObservations
         self.lastUpdatedAt = lastUpdatedAt
         self.lastUpdatedBucket = lastUpdatedBucket
-        self.globalCosineToOriginal = globalCosineToOriginal
-        self.minBucketCosineToOriginal = minBucketCosineToOriginal
-        self.driftFloorReached = driftFloorReached
-        self.driftCosineFloor = driftCosineFloor
     }
 }
 
-/// Structured result of an asynchronous post-unlock template evolution attempt.
+/// Structured result of an asynchronous post-unlock success donation attempt (`inferredDynamic`).
 nonisolated enum TemplateEvolutionCommitOutcome: Equatable, Sendable {
-    case updated(
+    case donated(
         status: TemplateEvolutionStatus,
-        updatedBuckets: [FacePoseDirection],
-        appliedWeight: Float,
-        beforeGlobalCosine: Float,
-        afterGlobalCosine: Float
-    )
-    case haltedDriftFloor(
-        status: TemplateEvolutionStatus,
-        attemptedBucket: FacePoseDirection,
-        candidateCosineToOriginal: Float
+        bucket: FacePoseDirection,
+        observationID: UUID
     )
     case skipped(reason: String)
 }
 
+/// Structured result of committing buffered near-miss observations after manual unlock confirmation.
+nonisolated enum ConfirmationCommitOutcome: Equatable, Sendable {
+    case committed(
+        userID: UUID,
+        status: TemplateEvolutionStatus,
+        committedCount: Int,
+        buckets: [FacePoseDirection]
+    )
+    case discarded(reason: String)
+    case noPendingWindow
+}
+
 /// Strictly non-image, non-embedding audit log entry persisted to `template-evolution-audit.jsonl`.
+/// Records counts, categories, and lifecycle event names only — NEVER embeddings or raw pixels.
 nonisolated struct TemplateEvolutionAuditRecord: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
     let timestampISO8601: String
-    let userID: UUID
+    let userID: UUID?
     let operationID: UUID?
-    let outcome: String
+    let event: String
+    let category: String?
+    let count: Int
+    let confirmedCount: Int?
+    let inferredCount: Int?
     let bucket: FacePoseDirection?
-    let evolutionVersion: Int
-    let appliedWeight: Float?
-    let bucketCosineBeforeToOriginal: Float?
-    let bucketCosineAfterToOriginal: Float?
-    let globalCosineBeforeToOriginal: Float?
-    let globalCosineAfterToOriginal: Float?
-    let driftFloor: Float
     let detail: String
 }
 
@@ -383,7 +409,7 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     func storeEscrowedSecret(_ secretData: Data, label: String) async throws
     func clearEscrowedSecret() async
 
-    /// Aggregates per-bucket embeddings into an encrypted template inside the Adjudication vault.
+    /// Aggregates per-bucket embeddings into the read-only encrypted `static` template inside the vault.
     /// Raw template embeddings NEVER return across this boundary.
     func registerEnrolledTemplate(
         userID: UUID,
@@ -393,20 +419,27 @@ nonisolated protocol UnlockAdjudicating: Sendable {
         faceRole: EnrolledFaceRole
     ) async throws -> UUID
 
-    /// Deletes an enrolled user's encrypted template and Keychain key from the vault.
+    /// Deletes an enrolled user's static + dynamic encrypted templates and Keychain keys from the vault.
     func removeEnrolledTemplate(userID: UUID) async
 
-    /// Begins a new authentication operation inside Adjudication.
+    /// Marks the start of a new lock-screen session (resets per-session donation throttle and
+    /// discards any stale confirmation buffer from a previous lock session).
+    func beginLockSession(sessionID: UUID) async
+
+    /// Begins a new authentication operation inside Adjudication (and opens an in-RAM update window
+    /// when template evolution is enabled).
     func beginAuthenticationOperation(operationID: UUID) async throws
 
     /// Submits one probe frame (`embedding` + `rawQualityScore`) and receives ONLY a discrete
     /// `UserIdentityConfidence` tier + `rawQualityScore` (ZERO calibrated float probability!).
     func submitProbeFrame(_ frame: AdjudicationProbeFrame) async throws -> AdjudicationFrameResponse
 
+    /// Explicitly invalidates the active operation's RAM update window (e.g., when Vision detects 2+ faces
+    /// even if alignment/crop skips submitting the frame).
+    func invalidateActiveUpdateWindow(operationID: UUID, reason: String) async
+
     /// Finalizes the Adjudicator's independent verdict for `operationID`, incorporating anti-spoof
     /// verification status and recording `OperationOutcome` for dual-verdict agreement lookup.
-    /// Only explicit `spoofSuspected` triggers hard anti-spoof lockout; transient multi-frame motion
-    /// inconsistency (`antiSpoofingVerified == false, spoofSuspected == false`) fails closed with `.lowAssurance`.
     func finalizeOperation(
         operationID: UUID,
         antiSpoofingVerified: Bool,
@@ -416,7 +449,7 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     /// Looks up the recorded independent `OperationOutcome`.
     func lookUpOutcome(operationID: UUID) async -> Result<OperationOutcome, OutcomeUnavailable>
 
-    /// Cancels an in-flight operation and clears its ephemeral frame buffer.
+    /// Cancels an in-flight operation and zeroes/clears its ephemeral frame buffer.
     func cancelOperation(operationID: UUID) async
 
     /// Records a dual-verdict disagreement counter when matcher and adjudicator diverge.
@@ -425,8 +458,16 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     /// Resets lockout state after explicit passcode / Touch ID re-authentication.
     func resetLockoutAfterPasscodeAuth() async
 
-    /// Asynchronously merges high-quality unlock frames into the versioned evolved template inside
-    /// `updateSessionWindow` (15 s) ONLY when all 4 gates pass. Never blocks unlock flow.
+    /// Commits at most `N = 3` down-selected candidates from the active confirmation RAM buffer into
+    /// `confirmedDynamic` when the user unlocks manually (password / Touch ID) within the confirmation window.
+    /// Face-unlock password injection MUST NEVER call this method.
+    func confirmPendingUpdateWindow() async -> ConfirmationCommitOutcome
+
+    /// Zeroes and discards any pending confirmation RAM buffer without persisting any observation.
+    func discardPendingConfirmationWindow(reason: String) async
+
+    /// Asynchronously donates the winning high-quality frame into `inferredDynamic` after a `.certain`
+    /// face unlock succeeds when winning reference ∈ `{static, confirmedDynamic}` (<= 1 per session).
     func commitTemplateEvolutionUpdate(
         operationID: UUID,
         receipt: UnlockAuthorizationReceipt,
@@ -438,12 +479,27 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     /// Returns non-secret evolution status for all enrolled templates (for Status UI).
     func templateEvolutionStatuses() async -> [TemplateEvolutionStatus]
 
-    /// One-click rollback deleting the evolved version and restoring the immutable original template bit-for-bit.
-    func rollbackTemplateToOriginal(userID: UUID) async throws -> TemplateEvolutionStatus
+    /// One-click dynamic reset: wipes `confirmedDynamic` and `inferredDynamic` for `userID`,
+    /// strictly NEVER touching `static`.
+    func resetDynamicObservations(userID: UUID) async throws -> TemplateEvolutionStatus
+
+    /// Purges all expired dynamic observations (`now >= expiresAt`) across enrolled users.
+    @discardableResult
+    func purgeExpiredDynamicObservations() async -> Int
+
+    /// Persists any deferred dynamic hit-renewal updates (deferred off the unlock hot path).
+    func flushPendingDynamicRenewals() async
 }
 
 nonisolated extension UnlockAdjudicating {
     func recordVerdictDisagreement() async {}
+    func beginLockSession(sessionID: UUID) async {}
+    func invalidateActiveUpdateWindow(operationID: UUID, reason: String) async {}
+    func confirmPendingUpdateWindow() async -> ConfirmationCommitOutcome { .noPendingWindow }
+    func discardPendingConfirmationWindow(reason: String) async {}
+    @discardableResult
+    func purgeExpiredDynamicObservations() async -> Int { 0 }
+    func flushPendingDynamicRenewals() async {}
 
     func finalizeOperation(
         operationID: UUID,

@@ -12,6 +12,7 @@ import Accelerate
 import CoreGraphics
 import CoreML
 import Foundation
+import Synchronization
 
 /// Single-channel 8-bit grayscale square image (`[1, 1, side, side]`) aligned for FacePrint inference.
 nonisolated struct GrayscaleFaceCrop: Sendable {
@@ -98,6 +99,29 @@ nonisolated enum FacePrintVectorMath {
         vDSP_svesq(b, 1, &normB, n)
         let denom = max(sqrtf(normA) * sqrtf(normB), l2NormEpsilon)
         return max(-1.0, min(1.0, dot / denom))
+    }
+
+    /// Fast dot-product similarity for two equal-length unit-normalized vectors (`||a|| == ||b|| == 1`).
+    static func dotSimilarityUnit(_ a: [Float], _ b: [Float]) -> Float {
+        precondition(a.count == b.count && !a.isEmpty)
+        var dot: Float = 0
+        vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(a.count))
+        return max(-1.0, min(1.0, dot))
+    }
+
+    /// Computes `normalize(weightA * a + weightB * b)` using Accelerate `vDSP_vsmsma`.
+    static func weightedBlendAndNormalize(
+        _ a: [Float],
+        weightA: Float,
+        _ b: [Float],
+        weightB: Float
+    ) -> [Float] {
+        precondition(a.count == b.count && !a.isEmpty)
+        var wa = weightA
+        var wb = weightB
+        var blended = [Float](repeating: 0, count: a.count)
+        vDSP_vsmsma(a, 1, &wa, b, 1, &wb, &blended, 1, vDSP_Length(a.count))
+        return l2Normalize(blended).normalized
     }
 
     /// Aggregates multiple embeddings by element-wise mean followed by L2 normalization.
@@ -217,6 +241,39 @@ nonisolated enum CoreMLMultiArrayBuffer {
         }
     }
 
+    /// Zero-allocation fast path reading the first scalar element of a `[1]` / `[1, 1]` `MLMultiArray`.
+    static func readScalarFloat(_ array: MLMultiArray) -> Float? {
+        guard array.count > 0 else { return nil }
+        switch array.dataType {
+        case .float32:
+            return array.withUnsafeBytes { rawBuf -> Float? in
+                guard rawBuf.count >= MemoryLayout<Float>.size else { return nil }
+                return rawBuf.load(as: Float.self)
+            }
+        case .float16:
+            return array.withUnsafeBytes { rawBuf -> Float? in
+                guard rawBuf.count >= MemoryLayout<UInt16>.size else { return nil }
+                var half = rawBuf.load(as: UInt16.self)
+                var out: Float = 0
+                let err: vImage_Error = withUnsafeMutablePointer(to: &half) { srcPtr in
+                    withUnsafeMutablePointer(to: &out) { dstPtr in
+                        var srcBuf = vImage_Buffer(data: srcPtr, height: 1, width: 1, rowBytes: MemoryLayout<UInt16>.stride)
+                        var dstBuf = vImage_Buffer(data: dstPtr, height: 1, width: 1, rowBytes: MemoryLayout<Float>.stride)
+                        return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
+                    }
+                }
+                return err == kvImageNoError ? out : array[0].floatValue
+            }
+        case .double:
+            return array.withUnsafeBytes { rawBuf -> Float? in
+                guard rawBuf.count >= MemoryLayout<Double>.size else { return nil }
+                return Float(rawBuf.load(as: Double.self))
+            }
+        default:
+            return array[0].floatValue
+        }
+    }
+
     static func readFloatArray(_ array: MLMultiArray) -> [Float] {
         let count = array.count
         var result = [Float](repeating: 0, count: count)
@@ -256,8 +313,12 @@ nonisolated enum CoreMLMultiArrayBuffer {
         case .float32:
             array.withUnsafeBytes { rawBuf in
                 let src = rawBuf.bindMemory(to: Float.self)
-                if isContiguous && src.count >= count {
-                    for i in 0..<count { result[i] = src[i] }
+                if isContiguous && src.count >= count, let srcBase = src.baseAddress {
+                    result.withUnsafeMutableBufferPointer { dst in
+                        if let dstBase = dst.baseAddress {
+                            memcpy(dstBase, srcBase, count * MemoryLayout<Float>.stride)
+                        }
+                    }
                 } else {
                     for i in 0..<count {
                         let off = elementOffset(i)
@@ -332,5 +393,76 @@ nonisolated enum CoreMLMultiArrayBuffer {
             for i in 0..<count { result[i] = array[elementOffset(i)].floatValue }
         }
         return result
+    }
+}
+
+/// Shared thread-safe CoreML model loader & reusable `[1, 1, side, side]` grayscale input runner
+/// shared by `ArcFaceCoreMLProvider` and `AntiSpoofCoreMLProvider`.
+nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
+    private struct InferenceBuffers: @unchecked Sendable {
+        let inputArray: MLMultiArray
+        let featureProvider: MLDictionaryFeatureProvider
+    }
+
+    private struct FeatureProviderBox: @unchecked Sendable {
+        let value: MLFeatureProvider
+    }
+
+    let model: MLModel
+    let inputFeatureName: String
+    let inputSideLength: Int
+    let expectedInputDataType: MLMultiArrayDataType
+    private let buffers: Mutex<InferenceBuffers>
+    private let inputRowStride: Int
+    private let inputColStride: Int
+
+    static func loadModel(at url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
+        let config = MLModelConfiguration()
+        config.computeUnits = computeUnits
+        let finalURL: URL
+        if url.pathExtension == "mlpackage" || url.pathExtension == "mlmodel" {
+            finalURL = try MLModel.compileModel(at: url)
+        } else {
+            finalURL = url
+        }
+        return try MLModel(contentsOf: finalURL, configuration: config)
+    }
+
+    init(
+        model: MLModel,
+        inputFeatureName: String,
+        inputSideLength: Int
+    ) throws {
+        self.model = model
+        self.inputFeatureName = inputFeatureName
+        self.inputSideLength = inputSideLength
+
+        let inputDesc = model.modelDescription.inputDescriptionsByName[inputFeatureName]
+        let dataType = inputDesc?.multiArrayConstraint?.dataType ?? .float32
+        self.expectedInputDataType = dataType
+
+        let shape: [NSNumber] = [1, 1, NSNumber(value: inputSideLength), NSNumber(value: inputSideLength)]
+        let arr = try MLMultiArray(shape: shape, dataType: dataType)
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            inputFeatureName: MLFeatureValue(multiArray: arr),
+        ])
+        self.buffers = Mutex(InferenceBuffers(inputArray: arr, featureProvider: provider))
+        let strides = arr.strides.map(\.intValue)
+        self.inputRowStride = strides.count >= 4 ? strides[2] : inputSideLength
+        self.inputColStride = strides.count >= 4 ? strides[3] : 1
+    }
+
+    func predict(grayscalePixels: [UInt8]) throws -> MLFeatureProvider {
+        try buffers.withLock { buf -> FeatureProviderBox in
+            CoreMLMultiArrayBuffer.fillGrayscaleInputArray(
+                buf.inputArray,
+                dataType: expectedInputDataType,
+                pixels: grayscalePixels,
+                sideLength: inputSideLength,
+                rowStride: inputRowStride,
+                colStride: inputColStride
+            )
+            return FeatureProviderBox(value: try model.prediction(from: buf.featureProvider))
+        }.value
     }
 }

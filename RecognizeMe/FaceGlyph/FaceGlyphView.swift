@@ -96,11 +96,7 @@ struct FaceGlyphView: View {
     // MARK: - Tinting
 
     private var defaultTintColor: Color {
-        #if os(macOS)
         isEnabled ? Color(nsColor: .labelColor) : Color(nsColor: .tertiaryLabelColor)
-        #else
-        isEnabled ? Color(uiColor: .label) : Color(uiColor: .tertiaryLabel)
-        #endif
     }
 
     // MARK: - Metrics & Rendering
@@ -137,52 +133,16 @@ struct FaceGlyphView: View {
         let s = metrics.canvasScale
         let center = metrics.faceCenter
 
-        // 1. Inner face circular outline.
-        let innerCenter = CGPoint(
-            x: center.x + FaceGlyphGeometry.innerRingOffset.x * s,
-            y: center.y - FaceGlyphGeometry.innerRingOffset.y * s
-        )
-        let innerRing = UniformCubicBSpline.closedRingPath(
-            center: innerCenter,
-            diameter: FaceGlyphGeometry.innerRingCenterlineDiameter * s,
-            stateScale: state.splineStateScale
-        )
-        context.stroke(
-            innerRing,
-            with: .color(tint),
-            style: StrokeStyle(
-                lineWidth: FaceGlyphGeometry.innerRingStrokeWidth * s,
-                lineCap: .round,
-                lineJoin: .round
-            )
-        )
-
-        // 2. Facial features.
-        let leftEye = FaceGlyphGeometry.leftEyePath(
+        // 1-2. Inner face circular outline + facial features (shared renderer).
+        FaceGlyphGeometry.drawInnerFaceGlyph(
+            in: &context,
             faceCenter: center,
             scale: s,
-            featureOffset: state.eyesMouthOffset
+            tint: tint,
+            splineStateScale: state.splineStateScale,
+            eyesMouthOffset: state.eyesMouthOffset,
+            noseOffset: state.noseOffset
         )
-        let rightEye = FaceGlyphGeometry.rightEyePath(
-            faceCenter: center,
-            scale: s,
-            featureOffset: state.eyesMouthOffset
-        )
-        let mouth = FaceGlyphGeometry.mouthPath(
-            faceCenter: center,
-            scale: s,
-            featureOffset: state.eyesMouthOffset
-        )
-        let nose = FaceGlyphGeometry.nosePath(
-            faceCenter: center,
-            scale: s,
-            featureOffset: state.noseOffset
-        )
-
-        context.fill(leftEye, with: .color(tint))
-        context.fill(rightEye, with: .color(tint))
-        context.fill(mouth, with: .color(tint))
-        context.fill(nose, with: .color(tint))
 
         // 3. Four outer cardinal guide arcs, rotated +45° and trimmed to [0.15, 0.85] (resting) or [0.10, 0.90] (highlighted).
         if state.showsOuterGuides {

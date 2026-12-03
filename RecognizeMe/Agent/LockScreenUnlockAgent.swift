@@ -49,8 +49,6 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     var reauthTimeoutSeconds: TimeInterval = 0.0
     /// Horizontal shake settling wait (~1.11 s) matching `LAUIShakeAnimationBuilder.analyticalSettlingDuration()`.
     var failureShakeDurationSeconds: TimeInterval = LAUIShakeParameters.springBeginTime + LAUIShakeAnimationBuilder.analyticalSettlingDuration()
-    /// `5.50 s` Face <-> Fingerprint carousel dwell duration before yielding once failure limit is reached.
-    var carouselCycleDurationSeconds: TimeInterval = BiometricCarouselTiming.totalCycleDuration
     /// Post-injection watchdog waiting for macOS unlock confirmation (never retries).
     var postInjectionUnlockWatchdogSeconds: TimeInterval = 4.0
     /// Brief delay after lock notification before starting camera/focus checks so loginwindow finishes mounting its password box.
@@ -134,8 +132,6 @@ final class LockScreenUnlockAgent {
     private(set) var activeSpaceID: UInt64? = nil
     private(set) var lastSpaceAudit: SpaceLifecycleAuditReport? = nil
     private(set) var lastUnlockTotalDurationMs: Double? = nil
-    private(set) var lastStatusNote: String = "Agent idle"
-    private(set) var recentEvents: [AgentTelemetryEvent] = []
 
     var primaryTemplateEvolutionStatus: TemplateEvolutionStatus? {
         templateEvolutionStatuses.first(where: { $0.faceRole == .primary }) ?? templateEvolutionStatuses.first
@@ -146,17 +142,9 @@ final class LockScreenUnlockAgent {
             ?? (templateEvolutionStatuses.count >= 2 ? templateEvolutionStatuses[1] : nil)
     }
 
-    var canEnrollAlternateFace: Bool {
-        enrolledUserCount > 0 && enrolledUserCount < RecognizeMeSharedPaths.maxEnrolledFaces
-    }
-
-    var hasAnyEvolvedTemplate: Bool {
-        templateEvolutionStatuses.contains(where: \.hasEvolvedTemplate)
-    }
-
-    var hasAnyDriftFloorWarning: Bool {
-        templateEvolutionStatuses.contains(where: \.driftFloorReached)
-    }
+    /// Invoked whenever `sessionMonitor` observes a locked -> unlocked desktop transition
+    /// (shared with `SparkleUpdateController` to avoid duplicate DNC unlock observers).
+    @ObservationIgnored var onScreenUnlocked: (@MainActor () -> Void)?
 
     // MARK: - Owned Subsystems (Four Core Responsibilities)
 
@@ -191,6 +179,9 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var didInjectInCurrentLock: Bool = false
     @ObservationIgnored private var pendingEvolutionMatchInfo: IdentityMatchInfo? = nil
     @ObservationIgnored private var perceptionSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var dailyDynamicCleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var modelPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var modelEvictionTask: Task<Void, Never>?
     @ObservationIgnored private var displayPausedForSleep: Bool = false
     @ObservationIgnored private var pausedForScreenSaver: Bool = false
     @ObservationIgnored private var isScanningActive: Bool = false
@@ -198,7 +189,11 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var isHandlingAttemptOutcome: Bool = false
     @ObservationIgnored private var isFrameInFlight: Bool = false
     @ObservationIgnored private var previousLockPresented: Bool = false
-    @ObservationIgnored private var isRefreshingReadiness: Bool = false
+    @ObservationIgnored private var readinessRefreshTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var pendingReadinessFollowUp: Bool = false
+    @ObservationIgnored private var pendingForcePublish: Bool = false
+    @ObservationIgnored private var settingsReloadTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var pendingSettingsReload: Bool = false
     @ObservationIgnored private var lastPublishedSnapshot: RecognizeMeAgentStatusSnapshot? = nil
 
     init(
@@ -242,6 +237,7 @@ final class LockScreenUnlockAgent {
         )
         self.islandController = LockScreenIslandController(configuration: islandConfig)
         self.sessionMonitor = LockScreenSessionMonitor()
+        self.isScreenLocked = self.sessionMonitor.snapshot.shouldPresentLockIsland
         self.sessionMonitor.onChange = { [weak self] snapshot in
             self?.handleLockSessionSnapshotChanged(snapshot)
         }
@@ -275,31 +271,21 @@ final class LockScreenUnlockAgent {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.pipelineRuntime.adjudicator.updateRuntimePolicy(
-                maxConsecutiveFailures: self.configuration.maxFailedAttempts,
-                driftCosineFloor: self.currentSettings.templateEvolutionDriftFloor,
-                reauthTimeoutSeconds: self.configuration.reauthTimeoutSeconds
-            )
-            await self.refreshReadinessState()
-            guard self.isRunning else { return }
-
-            // Background warm-up of CoreML FacePrint ANE weights & Vision face-presence detector when an
-            // enrolled template exists, eliminating cold model-load latency on the first lock screen.
-            if self.enrolledUserCount > 0 {
-                let runtime = self.pipelineRuntime
-                let presenceDetector = self.facePresenceDetector
-                Task.detached(priority: .utility) {
-                    if let provider = try? runtime.resolveProvider() {
-                        let dummy = GrayscaleFaceCrop(
-                            sideLength: provider.inputSideLength,
-                            pixels: [UInt8](repeating: 128, count: provider.inputSideLength * provider.inputSideLength),
-                            usedFivePointAlignment: false
-                        )
-                        _ = try? provider.extractFacePrint(from: dummy)
-                    }
-                    presenceDetector.warmUpIfNeeded()
+            await self.pipelineRuntime.adjudicator.setAuditEventSink { [weak self] event, detail in
+                Task { @MainActor [weak self] in
+                    self?.recordEvent(event: event, detail: detail)
                 }
             }
+            await self.pipelineRuntime.adjudicator.updateRuntimePolicy(
+                maxConsecutiveFailures: self.configuration.maxFailedAttempts,
+                templateEvolutionEnabled: self.currentSettings.templateEvolutionEnabled,
+                reauthTimeoutSeconds: self.configuration.reauthTimeoutSeconds
+            )
+            // Startup TTL cleaner pass (plus daily periodic sweep below).
+            _ = await self.pipelineRuntime.adjudicator.purgeExpiredDynamicObservations()
+            self.startDailyDynamicCleanupSchedule()
+            await self.refreshReadinessState()
+            guard self.isRunning else { return }
 
             if self.currentSettings.agentEnabled && self.sessionMonitor.snapshot.shouldPresentLockIsland && !self.previousLockPresented {
                 self.previousLockPresented = true
@@ -314,15 +300,43 @@ final class LockScreenUnlockAgent {
         }
     }
 
+    private func startDailyDynamicCleanupSchedule() {
+        dailyDynamicCleanupTask?.cancel()
+        dailyDynamicCleanupTask = Task { @MainActor [weak self] in
+            let oneDaySeconds: TimeInterval = 86_400.0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(oneDaySeconds))
+                guard !Task.isCancelled, let self, self.isRunning else { return }
+                let purged = await self.pipelineRuntime.adjudicator.purgeExpiredDynamicObservations()
+                if purged > 0 {
+                    await self.refreshReadinessState(forcePublish: true)
+                }
+            }
+        }
+    }
+
     func stop() {
         guard isRunning else { return }
         isRunning = false
         perceptionSyncTask?.cancel()
         perceptionSyncTask = nil
+        dailyDynamicCleanupTask?.cancel()
+        dailyDynamicCleanupTask = nil
+        modelPrewarmTask?.cancel()
+        modelPrewarmTask = nil
+        modelEvictionTask?.cancel()
+        modelEvictionTask = nil
         isDisplayAsleep = false
         displayPausedForSleep = false
         lastSleepWakeMediaTime = nil
         cancelActiveLockCycle(dismissIsland: false)
+        let adjudicator = pipelineRuntime.adjudicator
+        Task {
+            await adjudicator.discardPendingConfirmationWindow(reason: "agent_stopped")
+            await adjudicator.flushPendingDynamicRenewals()
+            await adjudicator.setAuditEventSink(nil)
+        }
+        pipelineRuntime.evictModels()
         sessionMonitor.stop()
         removeWorkspaceObservers()
         islandController.stop()
@@ -333,11 +347,26 @@ final class LockScreenUnlockAgent {
     }
 
     /// Reloads `settings.json` (written by `RecognizeMe.prefPane`) off `@MainActor` and applies changes immediately.
+    /// Coalesces concurrent change notifications so rapid prefPane edits are applied strictly in order without races.
     func reloadAndApplySettings() async {
-        let latest = await Task.detached(priority: .utility) {
-            RecognizeMeSettingsStore.loadSettings()
-        }.value
-        await applySettings(latest)
+        if let running = settingsReloadTask {
+            pendingSettingsReload = true
+            await running.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.settingsReloadTask = nil }
+            repeat {
+                self.pendingSettingsReload = false
+                let latest = await Task.detached(priority: .utility) {
+                    RecognizeMeSettingsStore.loadSettings()
+                }.value
+                await self.applySettings(latest)
+            } while self.pendingSettingsReload
+        }
+        settingsReloadTask = task
+        await task.value
     }
 
     func applySettings(_ newSettings: RecognizeMeSettings) async {
@@ -351,7 +380,7 @@ final class LockScreenUnlockAgent {
 
         await pipelineRuntime.adjudicator.updateRuntimePolicy(
             maxConsecutiveFailures: clean.maxFailedAttempts,
-            driftCosineFloor: clean.templateEvolutionDriftFloor,
+            templateEvolutionEnabled: clean.templateEvolutionEnabled,
             reauthTimeoutSeconds: clean.reauthTimeoutSeconds
         )
 
@@ -359,12 +388,10 @@ final class LockScreenUnlockAgent {
             cancelActiveLockCycle(dismissIsland: false)
             islandController.hideSilently()
             phase = .standbyUnlocked
-            lastStatusNote = "Disabled in System Settings"
             if wasEnabled {
                 recordEvent(event: "agent_disabled_by_settings", detail: "lock_monitoring_paused")
             }
         } else if !wasEnabled {
-            lastStatusNote = "Re-enabled in System Settings"
             recordEvent(event: "agent_enabled_by_settings", detail: "lock_monitoring_resumed")
         }
 
@@ -419,36 +446,64 @@ final class LockScreenUnlockAgent {
         stop()
     }
 
+    /// Records the finalized bundle version in-memory after one-shot install/upgrade finalization persists it.
+    func recordFinalizedAppVersion(_ version: String) {
+        currentSettings.lastSeenAppVersion = version
+    }
+
     /// Refreshes Adjudicator readiness, enrolled templates count, Keychain escrow presence, and permissions.
     /// Executes Keychain & ServiceManagement IPC strictly off `@MainActor` via a single actor hop so the UI never blocks.
+    /// Concurrent callers coalesce onto the in-flight pass and schedule at most one follow-up pass, preserving `forcePublish: true`.
     func refreshReadinessState(forcePublish: Bool = false) async {
-        guard !isRefreshingReadiness else { return }
-        isRefreshingReadiness = true
-        defer { isRefreshingReadiness = false }
+        if forcePublish {
+            pendingForcePublish = true
+        }
+        if let running = readinessRefreshTask {
+            pendingReadinessFollowUp = true
+            await running.value
+            return
+        }
 
-        await permissions.refreshAsync()
-        let summary = await pipelineRuntime.adjudicator.readinessSummary()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.readinessRefreshTask = nil
+                self.pendingReadinessFollowUp = false
+                self.pendingForcePublish = false
+            }
 
-        if readinessState != summary.readinessState {
-            readinessState = summary.readinessState
+            repeat {
+                self.pendingReadinessFollowUp = false
+                let shouldForcePublish = self.pendingForcePublish
+                self.pendingForcePublish = false
+
+                await self.permissions.refreshAsync()
+                let summary = await self.pipelineRuntime.adjudicator.readinessSummary()
+
+                if self.readinessState != summary.readinessState {
+                    self.readinessState = summary.readinessState
+                }
+                if self.enrolledUserCount != summary.enrolledUserCount {
+                    self.enrolledUserCount = summary.enrolledUserCount
+                }
+                if self.hasEscrowedSecret != summary.hasEscrowedSecret {
+                    self.hasEscrowedSecret = summary.hasEscrowedSecret
+                }
+                if self.adjudicatorCounters != summary.counters {
+                    self.adjudicatorCounters = summary.counters
+                }
+                if self.templateEvolutionStatuses != summary.evolutionStatuses {
+                    self.templateEvolutionStatuses = summary.evolutionStatuses
+                }
+                let currentSpaceID = self.islandController.spaceManager.activeSpaceID
+                if self.activeSpaceID != currentSpaceID {
+                    self.activeSpaceID = currentSpaceID
+                }
+                self.publishStatusSnapshot(force: shouldForcePublish)
+            } while self.pendingReadinessFollowUp
         }
-        if enrolledUserCount != summary.enrolledUserCount {
-            enrolledUserCount = summary.enrolledUserCount
-        }
-        if hasEscrowedSecret != summary.hasEscrowedSecret {
-            hasEscrowedSecret = summary.hasEscrowedSecret
-        }
-        if adjudicatorCounters != summary.counters {
-            adjudicatorCounters = summary.counters
-        }
-        if templateEvolutionStatuses != summary.evolutionStatuses {
-            templateEvolutionStatuses = summary.evolutionStatuses
-        }
-        let currentSpaceID = islandController.spaceManager.activeSpaceID
-        if activeSpaceID != currentSpaceID {
-            activeSpaceID = currentSpaceID
-        }
-        publishStatusSnapshot(force: forcePublish)
+        readinessRefreshTask = task
+        await task.value
     }
 
     /// Writes a strictly secret-free runtime status snapshot to `agent-status.json` for `RecognizeMe.prefPane`.
@@ -459,20 +514,14 @@ final class LockScreenUnlockAgent {
                 userID: evo.userID,
                 role: evo.faceRole,
                 createdAtISO8601: evo.createdAt.map { RecognizeMeDateFormatting.iso8601String(from: $0) },
-                hasEvolvedTemplate: evo.hasEvolvedTemplate,
-                evolutionVersion: evo.evolutionVersion,
-                globalCosineToOriginal: evo.globalCosineToOriginal,
-                minBucketCosineToOriginal: evo.minBucketCosineToOriginal,
-                driftFloorReached: evo.driftFloorReached,
-                driftCosineFloor: evo.driftCosineFloor
+                confirmedDynamicCount: evo.confirmedDynamicCount,
+                inferredDynamicCount: evo.inferredDynamicCount,
+                maxDynamicObservations: evo.maxDynamicObservations
             )
         }
-        let evolvedFaces = faceSnapshots.filter(\.hasEvolvedTemplate)
-        let summaryEvolutionVersion = evolvedFaces.map(\.evolutionVersion).max() ?? 0
-        let summaryGlobalCosine = evolvedFaces.map(\.globalCosineToOriginal).min() ?? 1.0
-        let summaryMinBucketCosine = evolvedFaces.map(\.minBucketCosineToOriginal).min() ?? 1.0
-        let summaryDriftFloorReached = faceSnapshots.contains(where: \.driftFloorReached)
-        let summaryDriftCosineFloor = faceSnapshots.first?.driftCosineFloor ?? currentSettings.templateEvolutionDriftFloor
+        let summaryConfirmedCount = faceSnapshots.reduce(0) { $0 + $1.confirmedDynamicCount }
+        let summaryInferredCount = faceSnapshots.reduce(0) { $0 + $1.inferredDynamicCount }
+        let summaryMaxDynamic = faceSnapshots.first?.maxDynamicObservations ?? TemplateEvolutionPolicy.defaultMaxDynamicObservationsPerUser
 
         let readinessString: String
         switch readinessState {
@@ -499,12 +548,10 @@ final class LockScreenUnlockAgent {
             enrolledFaces: faceSnapshots,
             hasEscrowedSecret: hasEscrowedSecret,
             readinessState: readinessString,
-            hasEvolvedTemplate: !evolvedFaces.isEmpty,
-            evolutionVersion: summaryEvolutionVersion,
-            globalCosineToOriginal: summaryGlobalCosine,
-            minBucketCosineToOriginal: summaryMinBucketCosine,
-            driftFloorReached: summaryDriftFloorReached,
-            driftCosineFloor: summaryDriftCosineFloor,
+            hasDynamicObservations: faceSnapshots.contains(where: \.hasDynamicObservations),
+            confirmedDynamicCount: summaryConfirmedCount,
+            inferredDynamicCount: summaryInferredCount,
+            maxDynamicObservations: summaryMaxDynamic,
             totalUnlocked: adjudicatorCounters.totalUnlocked,
             totalNoMatch: adjudicatorCounters.totalNoMatch,
             lastUnlockTotalDurationMs: lastUnlockTotalDurationMs,
@@ -567,43 +614,33 @@ final class LockScreenUnlockAgent {
         await refreshReadinessState()
     }
 
-    /// One-click rollback restoring a specific evolved template to its immutable original baseline bit-for-bit.
+    /// One-click `resetDynamic`: wipes `confirmedDynamic` and `inferredDynamic` observations for a user,
+    /// strictly NEVER touching the read-only `static` enrollment template.
     func rollbackEvolvedTemplateToOriginal(userID: UUID) async {
-        let rolledBack = (try? await pipelineRuntime.adjudicator.rollbackTemplateToOriginal(userID: userID)) != nil
-        recordEvent(event: "template_rolled_back", detail: "userID=\(userID.uuidString.prefix(8)) ok=\(rolledBack)")
+        _ = try? await pipelineRuntime.adjudicator.resetDynamicObservations(userID: userID)
         await refreshReadinessState(forcePublish: true)
     }
 
-    /// One-click rollback restoring every evolved template to its immutable original baseline bit-for-bit.
+    /// One-click `resetDynamic`: wipes `confirmedDynamic` and `inferredDynamic` observations for all users,
+    /// strictly NEVER touching read-only `static` enrollment templates.
     func rollbackAllEvolvedTemplatesToOriginal() async {
         let userIDs = await pipelineRuntime.adjudicator.enrolledUserIDs()
-        var rolledBackCount = 0
         for uid in userIDs {
-            if (try? await pipelineRuntime.adjudicator.rollbackTemplateToOriginal(userID: uid)) != nil {
-                rolledBackCount += 1
-            }
+            _ = try? await pipelineRuntime.adjudicator.resetDynamicObservations(userID: uid)
         }
-        recordEvent(event: "template_rolled_back", detail: "restoredCount=\(rolledBackCount)")
         await refreshReadinessState(forcePublish: true)
-    }
-
-    /// Runs a read-only live `CGSCopySpaces` audit and refreshes the Space ID display.
-    func auditLiveSpaces() -> [CGSSpaceInfo] {
-        let spaces = islandController.spaceManager.enumerateLiveSpaces()
-        activeSpaceID = islandController.spaceManager.activeSpaceID
-        let ownCount = spaces.filter { $0.absoluteLevel == configuration.spaceAbsoluteLevel }.count
-        recordEvent(
-            event: "space_audit",
-            detail: "totalSpaces=\(spaces.count) level\(configuration.spaceAbsoluteLevel)Count=\(ownCount) activeSpace=\(activeSpaceID.map(String.init) ?? "nil")"
-        )
-        return spaces
     }
 
     // MARK: - Lock-Screen / Screensaver Transition Handling
 
     private func handleLockSessionSnapshotChanged(_ snapshot: LockScreenSessionSnapshot) {
+        let wasScreenLocked = isScreenLocked
         let shouldPresent = snapshot.shouldPresentLockIsland
         isScreenLocked = shouldPresent
+
+        if wasScreenLocked && !shouldPresent && !snapshot.isSessionLocked {
+            onScreenUnlocked?()
+        }
 
         if shouldPresent && !previousLockPresented {
             if isDisplayAsleep {
@@ -731,8 +768,29 @@ final class LockScreenUnlockAgent {
 
         recordEvent(event: "lock_cycle_begin", detail: "\(trigger) gateMode=\(effectiveGateEntryMode.rawValue)", includeLockElapsed: true)
 
+        // Cancel any pending unlocked CoreML eviction and prewarm ANE models + Vision detector
+        // in parallel with lock settle + camera ISP warm-up (~750 ms).
+        modelEvictionTask?.cancel()
+        modelEvictionTask = nil
+        if enrolledUserCount > 0 {
+            modelPrewarmTask?.cancel()
+            let runtime = pipelineRuntime
+            let presenceDetector = facePresenceDetector
+            modelPrewarmTask = Task.detached(priority: .userInitiated) {
+                await runtime.preloadModels()
+                presenceDetector.warmUpIfNeeded()
+            }
+        }
+
+        let isFreshLockSession = (trigger != "display_wake_while_locked" && trigger != "system_wake_while_locked")
+
         activeAttemptTask = Task { @MainActor [weak self] in
             guard let self else { return }
+
+            if isFreshLockSession {
+                await self.pipelineRuntime.adjudicator.beginLockSession(sessionID: cycleID)
+                guard self.isCycleActive(cycleID) else { return }
+            }
 
             // 1. Strict fail-closed preflight (zero prompts, zero camera activation on failure).
             let cameraAuth = AgentSystemPermissions.currentCameraAuthorization()
@@ -865,7 +923,6 @@ final class LockScreenUnlockAgent {
         isHandlingAttemptOutcome = false
         isFrameInFlight = false
         phase = .observingUnlockGate
-        lastStatusNote = "Locked — waiting for absence or key/click"
 
         recordEvent(
             event: "unlock_gate_observing",
@@ -876,13 +933,13 @@ final class LockScreenUnlockAgent {
         startIntentInputMonitor(cycleID: cycleID, lockMediaTime: lockMediaTime)
         scheduleUnattendedIdleWatchdog(cycleID: cycleID)
 
-        // Start camera feed freshly for post-lock absence/presence observation.
+        // Start camera feed freshly in zero-copy CVPixelBuffer mode for post-lock absence/presence observation.
+        cameraFeed.setRasterizeCGImage(false)
         if !cameraFeed.isRunning {
+            let detector = facePresenceDetector
             cameraFeed.start(
                 onFrame: { [weak self] frame in
-                    Task { @MainActor [weak self] in
-                        self?.handleCameraFrame(frame, cycleID: cycleID)
-                    }
+                    self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
                 },
                 onError: { [weak self] camError in
                     Task { @MainActor [weak self] in
@@ -917,10 +974,12 @@ final class LockScreenUnlockAgent {
             armIntentInputDetectorNow(lockMediaTime: lockMediaTime)
         }
 
-        let pollInterval = LockScreenUnlockGateDefaults.inputPollIntervalSeconds
+        let activePollInterval = LockScreenUnlockGateDefaults.inputPollIntervalSeconds
+        let relaxedPollInterval: TimeInterval = 0.12
         intentInputMonitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(pollInterval))
+                let interval = (self?.unlockGate.isAbsenceSatisfied == true) ? relaxedPollInterval : activePollInterval
+                try? await Task.sleep(for: .seconds(interval))
                 guard let self,
                       self.isCycleActive(cycleID),
                       self.isObservingUnlockGate,
@@ -1003,7 +1062,6 @@ final class LockScreenUnlockAgent {
             phase = .authenticating
             islandController.transition(to: .authenticating)
         }
-        lastStatusNote = "Scanning face continuously (attempt \(attemptNumber)/\(configuration.maxFailedAttempts))"
 
         // Construct fresh AuthenticationSession off `@MainActor` so cold CoreML model loading never stalls lock UI.
         let runtime = pipelineRuntime
@@ -1050,12 +1108,12 @@ final class LockScreenUnlockAgent {
         scheduleUnattendedIdleWatchdog(cycleID: cycleID)
 
         // Keep lock-screen camera feed continuously open across retries (zero stop/start flicker).
+        cameraFeed.setRasterizeCGImage(true)
         if !cameraFeed.isRunning {
+            let detector = facePresenceDetector
             cameraFeed.start(
                 onFrame: { [weak self] frame in
-                    Task { @MainActor [weak self] in
-                        self?.handleCameraFrame(frame, cycleID: cycleID)
-                    }
+                    self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
                 },
                 onError: { [weak self] camError in
                     Task { @MainActor [weak self] in
@@ -1112,6 +1170,86 @@ final class LockScreenUnlockAgent {
         }
     }
 
+    private nonisolated func handleCameraFeedFrameOnVideoQueue(
+        _ frame: LockScreenCameraFrame,
+        cycleID: UUID,
+        detector: any LockScreenFacePresenceDetecting
+    ) {
+        // Zero-copy observation fast path: run Vision face-rect directly on `videoQueue` from `CVPixelBuffer`,
+        // skipping 3.68 MB CGImage rasterization and eliminating two redundant actor hops.
+        if frame.image == nil, let pixelBuffer = frame.pixelBuffer {
+            let facePresent = detector.detectFacePresent(in: pixelBuffer, orientation: .upMirrored)
+            let mediaTimestamp = frame.mediaTimestamp
+            Task { @MainActor [weak self] in
+                self?.handleUnlockGateObservationResult(
+                    facePresent: facePresent,
+                    mediaTimestamp: mediaTimestamp,
+                    cycleID: cycleID
+                )
+            }
+            return
+        }
+        Task { @MainActor [weak self] in
+            self?.handleCameraFrame(frame, cycleID: cycleID)
+        }
+    }
+
+    private func handleUnlockGateObservationResult(
+        facePresent: Bool,
+        mediaTimestamp: CFTimeInterval,
+        cycleID: UUID
+    ) {
+        guard isCycleActive(cycleID),
+              isObservingUnlockGate,
+              unlockGate.isObserving,
+              !isHandlingAttemptOutcome else {
+            return
+        }
+
+        // Strictly reject any frame captured prior to the current lock moment.
+        guard let lockStart = lockSessionStartMediaTime,
+              mediaTimestamp >= lockStart else {
+            isFrameInFlight = false
+            cameraFeed.setConsumerBusy(false)
+            return
+        }
+
+        let transition = unlockGate.ingestObservationFrame(
+            facePresent: facePresent,
+            timestamp: mediaTimestamp
+        )
+        switch transition {
+        case .absenceWindowSatisfied(let observedAbsenceSec):
+            recordEvent(
+                event: "unlock_gate_absence_satisfied",
+                detail: String(
+                    format: "observedAbsenceSec=%.2f threshold=%.2fs",
+                    observedAbsenceSec,
+                    unlockGate.absenceThresholdSeconds
+                ),
+                includeLockElapsed: true
+            )
+            // Nobody is present -> arm unattended idle watchdog so camera shuts off cleanly
+            // if the user never returns and display sleep is disabled.
+            scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+            isFrameInFlight = false
+            cameraFeed.setConsumerBusy(false)
+
+        case .opened(let trigger):
+            // Discard the initial arrival-transition frame (typically motion-blurred as the user
+            // leans/walks back into view) so neural PAD evaluates settled subsequent frames.
+            openUnlockGateAndStartAuthentication(
+                cycleID: cycleID,
+                trigger: trigger,
+                initialFrame: nil
+            )
+
+        case .unchanged, .ignoredPreLockFrame, .ignoredAlreadyAllowed:
+            isFrameInFlight = false
+            cameraFeed.setConsumerBusy(false)
+        }
+    }
+
     private func handleCameraFrame(_ frame: LockScreenCameraFrame, cycleID: UUID) {
         guard isCycleActive(cycleID),
               !isHandlingAttemptOutcome,
@@ -1122,61 +1260,30 @@ final class LockScreenUnlockAgent {
         // Strictly reject any frame captured prior to the current lock moment.
         guard let lockStart = lockSessionStartMediaTime,
               frame.mediaTimestamp >= lockStart else {
+            cameraFeed.setConsumerBusy(false)
             return
         }
 
-        // Phase A: Post-lock observation period (gate closed -> evaluate face presence / continuous absence only).
+        // Phase A fallback (when a CGImage frame arrives while observing): evaluate face presence off MainActor.
         if isObservingUnlockGate && unlockGate.isObserving {
+            guard let image = frame.image else {
+                cameraFeed.setConsumerBusy(false)
+                return
+            }
             isFrameInFlight = true
             cameraFeed.setConsumerBusy(true)
             let expectedObsGen = observationGeneration
             let detector = facePresenceDetector
 
             Task.detached(priority: .userInitiated) { [weak self] in
-                let facePresent = detector.detectFacePresent(in: frame.image)
+                let facePresent = detector.detectFacePresent(in: image)
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.isCycleActive(cycleID),
-                          self.isObservingUnlockGate,
-                          self.observationGeneration == expectedObsGen,
-                          !self.isHandlingAttemptOutcome else {
-                        return
-                    }
-
-                    let transition = self.unlockGate.ingestObservationFrame(
+                    guard let self, self.observationGeneration == expectedObsGen else { return }
+                    self.handleUnlockGateObservationResult(
                         facePresent: facePresent,
-                        timestamp: frame.mediaTimestamp
+                        mediaTimestamp: frame.mediaTimestamp,
+                        cycleID: cycleID
                     )
-                    switch transition {
-                    case .absenceWindowSatisfied(let observedAbsenceSec):
-                        self.recordEvent(
-                            event: "unlock_gate_absence_satisfied",
-                            detail: String(
-                                format: "observedAbsenceSec=%.2f threshold=%.2fs",
-                                observedAbsenceSec,
-                                self.unlockGate.absenceThresholdSeconds
-                            ),
-                            includeLockElapsed: true
-                        )
-                        // Nobody is present -> arm unattended idle watchdog so camera shuts off cleanly
-                        // if the user never returns and display sleep is disabled.
-                        self.scheduleUnattendedIdleWatchdog(cycleID: cycleID)
-                        self.isFrameInFlight = false
-                        self.cameraFeed.setConsumerBusy(false)
-
-                    case .opened(let trigger):
-                        // Discard the initial arrival-transition frame (typically motion-blurred as the user
-                        // leans/walks back into view) so neural PAD evaluates settled subsequent frames.
-                        self.openUnlockGateAndStartAuthentication(
-                            cycleID: cycleID,
-                            trigger: trigger,
-                            initialFrame: nil
-                        )
-
-                    case .unchanged, .ignoredPreLockFrame, .ignoredAlreadyAllowed:
-                        self.isFrameInFlight = false
-                        self.cameraFeed.setConsumerBusy(false)
-                    }
                 }
             }
             return
@@ -1185,14 +1292,16 @@ final class LockScreenUnlockAgent {
         // Phase B: Gate open -> feed frames directly into the unmodified Dual-Verdict recognition session.
         guard isScanningActive,
               unlockGate.isAllowed,
-              let session = authSession else {
+              let session = authSession,
+              let image = frame.image else {
+            cameraFeed.setConsumerBusy(false)
             return
         }
 
         isFrameInFlight = true
         cameraFeed.setConsumerBusy(true)
         Task.detached(priority: .userInitiated) { [weak self] in
-            let verdict = await session.submitFrame(frame.image, timestamp: frame.timestamp)
+            let verdict = await session.submitFrame(image, timestamp: frame.timestamp)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 guard self.isCycleActive(cycleID),
@@ -1411,7 +1520,6 @@ final class LockScreenUnlockAgent {
         //    Only enter Spinner in parallel if Keychain/injection waits > 250 ms; on normal fast unlocks,
         //    transition directly from `1 Reticles` -> `3 Matched` (success color + checkmark + `unlock.caf`) -> `6 Finishing` -> retract.
         phase = .injectingPassword
-        lastStatusNote = "Verified — unlocking…"
         let deferredSpinnerTask: Task<Void, Never>? = (islandController.state == .authenticating)
             ? Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
@@ -1437,7 +1545,6 @@ final class LockScreenUnlockAgent {
             didInjectInCurrentLock = true
             pendingEvolutionMatchInfo = matchInfo
             phase = .unlockedRetracting
-            lastStatusNote = "Password submitted — awaiting macOS desktop unlock…"
             // Keep the lock closed on the Notch until macOS actually unlocks and enters the desktop
             // (`handleScreenUnlocked()`). Only spin if `loginwindow` takes >200 ms to verify credentials.
             if islandController.state == .authenticating {
@@ -1488,9 +1595,6 @@ final class LockScreenUnlockAgent {
         let reachedLimit = forceYieldAfterCarousel || (failedAttemptsInCurrentLock >= configuration.maxFailedAttempts)
 
         phase = .failureShakingAndCarousel
-        lastStatusNote = reachedLimit
-            ? "Face not matched (\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)) — fingerprint only"
-            : "Face not matched (\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)) — continuing scan"
 
         if reachedLimit {
             // Terminal failure limit / lockout reached -> stop camera immediately.
@@ -1558,12 +1662,14 @@ final class LockScreenUnlockAgent {
         lastSleepWakeMediaTime = nil
 
         cancelActiveLockCycle(dismissIsland: false)
+        modelPrewarmTask?.cancel()
+        modelPrewarmTask = nil
+        scheduleIdleModelEviction()
         islandController.completeUnlockIntoDesktop(showFaceSuccess: wasFaceUnlock)
         phase = .standbyUnlocked
 
         if wasFaceUnlock, let elapsedMs {
             lastUnlockTotalDurationMs = elapsedMs
-            lastStatusNote = String(format: "Last face unlock completed in %.0f ms", elapsedMs)
             recordEvent(
                 event: "unlock_loop_succeeded",
                 detail: String(format: "totalDurationMs=%.1f", elapsedMs),
@@ -1580,32 +1686,35 @@ final class LockScreenUnlockAgent {
                 await self?.refreshReadinessState()
             }
         } else {
-            lastStatusNote = "Unlocked manually (password / Touch ID)"
             recordEvent(
                 event: "unlocked_manually",
                 detail: "passcode_or_touchid_takeover",
                 elapsedOverrideMs: elapsedMs
             )
-            // Manual passcode/Touch ID unlock resets Adjudicator lockout counters.
+            // Authenticated manual unlock (password / Touch ID):
+            //   1. Commit <= 3 down-selected near-miss frames from the 30 s confirmation RAM buffer
+            //      into `confirmedDynamic` (if evolution enabled and buffer is non-empty & unexpired).
+            //   2. Reset Adjudicator lockout counters & refresh manual-auth watermark.
             Task { @MainActor [weak self] in
-                await self?.pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
-                await self?.refreshReadinessState()
+                guard let self else { return }
+                _ = await self.pipelineRuntime.adjudicator.confirmPendingUpdateWindow()
+                await self.pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
+                await self.refreshReadinessState(forcePublish: true)
             }
         }
     }
 
-    /// Commits post-unlock template evolution asynchronously inside the 15 s update window
-    /// and schedules a 5 s UI readiness sync.
+    /// Commits post-unlock `.certain` success donation (`inferredDynamic`, `<= 1` per unlock session)
+    /// asynchronously so it never blocks desktop unlock or Notch island retraction.
     private func scheduleAsyncTemplateEvolution(matchInfo: IdentityMatchInfo) {
         guard currentSettings.templateEvolutionEnabled else {
-            recordEvent(event: "template_evolution_skipped", detail: "disabled_in_system_settings")
             return
         }
         let adjudicator = pipelineRuntime.adjudicator
         let syncDelaySec = 5.0
 
         Task.detached(priority: .utility) { [weak self] in
-            let outcome = await adjudicator.commitTemplateEvolutionUpdate(
+            _ = await adjudicator.commitTemplateEvolutionUpdate(
                 operationID: matchInfo.operationID,
                 receipt: matchInfo.receipt,
                 dualVerdictAgreed: true,
@@ -1614,37 +1723,7 @@ final class LockScreenUnlockAgent {
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                switch outcome {
-                case .updated(let status, let buckets, let w, let beforeCos, let afterCos):
-                    self.recordEvent(
-                        event: "template_evolved",
-                        detail: String(
-                            format: "v%d buckets=%@ w=%.4f globalCos=%.4f->%.4f",
-                            status.evolutionVersion,
-                            buckets.map(\.shortLabel).joined(separator: ","),
-                            w,
-                            beforeCos,
-                            afterCos
-                        )
-                    )
-                case .haltedDriftFloor(let status, let bucket, let candCos):
-                    self.recordEvent(
-                        event: "template_evolution_drift_floor",
-                        detail: String(
-                            format: "bucket=%@ candidateCos=%.4f floor=%.2f v%d -> halted",
-                            bucket.shortLabel,
-                            candCos,
-                            status.driftCosineFloor,
-                            status.evolutionVersion
-                        )
-                    )
-                case .skipped(let reason):
-                    self.recordEvent(
-                        event: "template_evolution_skipped",
-                        detail: reason
-                    )
-                }
-                Task { await self.refreshReadinessState() }
+                Task { await self.refreshReadinessState(forcePublish: true) }
             }
         }
 
@@ -1654,6 +1733,15 @@ final class LockScreenUnlockAgent {
             try? await Task.sleep(for: .seconds(syncDelaySec))
             guard !Task.isCancelled, let self, self.isRunning else { return }
             await self.refreshReadinessState()
+        }
+    }
+
+    private func scheduleIdleModelEviction(delaySeconds: TimeInterval = 45.0) {
+        modelEvictionTask?.cancel()
+        modelEvictionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, let self, self.isRunning, !self.isScreenLocked else { return }
+            self.pipelineRuntime.evictModels()
         }
     }
 
@@ -1691,7 +1779,6 @@ final class LockScreenUnlockAgent {
         }
 
         phase = targetPhase
-        lastStatusNote = "Yielded to password (\(event))"
         if islandController.isVisibleOnLockScreen {
             islandController.yieldToPasscode()
         }
@@ -1789,6 +1876,9 @@ final class LockScreenUnlockAgent {
         let alreadyPaused = displayPausedForSleep
         displayPausedForSleep = true
         cancelActiveLockCycle(dismissIsland: false)
+        if islandController.isVisibleOnLockScreen && islandController.state != .yielded {
+            islandController.transition(to: .idle)
+        }
         if !alreadyPaused {
             recordEvent(
                 event: isDisplaySleep ? "display_slept_camera_stopped" : "system_slept_camera_stopped",
@@ -1821,7 +1911,7 @@ final class LockScreenUnlockAgent {
             lastSleepWakeMediaTime = nil
             beginLockScreenUnlockCycle(
                 trigger: isDisplayWake ? "display_wake_while_locked" : "system_wake_while_locked",
-                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowing(),
+                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowingAssumingLocked(),
                 alreadyLockedOnWake: true,
                 gateEntryMode: .wakePassthrough
             )
@@ -1832,7 +1922,7 @@ final class LockScreenUnlockAgent {
             lastSleepWakeMediaTime = nil
             beginLockScreenUnlockCycle(
                 trigger: isDisplayWake ? "display_wake_into_lock" : "system_wake_into_lock",
-                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowing(),
+                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowingAssumingLocked(),
                 alreadyLockedOnWake: true,
                 gateEntryMode: .wakePassthrough
             )
@@ -1906,11 +1996,6 @@ final class LockScreenUnlockAgent {
             detail: detail,
             elapsedSinceLockMs: elapsed
         )
-
-        recentEvents.insert(entry, at: 0)
-        if recentEvents.count > 40 {
-            recentEvents.removeLast(recentEvents.count - 40)
-        }
 
         let elapsedText = elapsed.map { String(format: " elapsedMs=%.1f", $0) } ?? ""
         Self.logger.info("[\(entry.phase.rawValue, privacy: .public)] \(event, privacy: .public): \(detail, privacy: .public)\(elapsedText, privacy: .public)")

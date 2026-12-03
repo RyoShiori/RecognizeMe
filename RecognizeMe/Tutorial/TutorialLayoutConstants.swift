@@ -16,27 +16,17 @@ enum TutorialPage: String, CaseIterable, Hashable, Sendable {
 
 enum TutorialLayoutWidth: Sendable {
     case standard
-    case formSheet
 
     var horizontalPadding: CGFloat {
-        switch self {
-        case .standard: return TutorialLayoutConstants.standardHorizontalPadding
-        case .formSheet: return TutorialLayoutConstants.formSheetHorizontalPadding
-        }
+        TutorialLayoutConstants.standardHorizontalPadding
     }
 
     var textMaxWidth: CGFloat? {
-        switch self {
-        case .standard: return nil
-        case .formSheet: return TutorialLayoutConstants.formSheetTextMaxWidth
-        }
+        nil
     }
 
     var buttonMaxWidth: CGFloat? {
-        switch self {
-        case .standard: return nil
-        case .formSheet: return TutorialLayoutConstants.formSheetButtonMaxWidth
-        }
+        nil
     }
 }
 
@@ -61,9 +51,6 @@ enum TutorialLayoutConstants {
 
     static let titleMessageSpacing: CGFloat = 0.0
     static let standardHorizontalPadding: CGFloat = 48.0
-    static let formSheetHorizontalPadding: CGFloat = 88.0
-    static let formSheetTextMaxWidth: CGFloat = 360.0
-    static let formSheetButtonMaxWidth: CGFloat = 400.0
 
     // MARK: - Buttons
 

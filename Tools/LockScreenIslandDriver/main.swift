@@ -368,7 +368,7 @@ enum LockScreenVerificationSuite {
         }
 
         // 1. Official `.ca` asset loading check
-        let caNames = ["FaceID", "touch_ID_animation", "faceid-completion", "lock@3x-d73"]
+        let caNames = ["FaceID", "touch_ID_animation", "faceid-completion"]
         for name in caNames {
             let url = LockScreenAssetLocator.url(forCA: name)
             let loaded = url.flatMap { CAPackageBridge.loadCAMLBundle(at: $0) }

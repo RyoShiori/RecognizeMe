@@ -16,6 +16,7 @@ import Darwin
 import Foundation
 import os
 @preconcurrency import Security
+import Synchronization
 
 nonisolated struct RecognizeMeIPCEnvelope: Codable, Sendable {
     let command: String
@@ -165,17 +166,21 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
 
 // MARK: - Authenticated Command Server (Owned by `RecognizeMe.app`)
 
-nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
+nonisolated final class RecognizeMeCommandServer: Sendable {
     typealias CommandHandler = @Sendable (RecognizeMeIPCEnvelope) async -> Bool
+
+    private struct ServerState: @unchecked Sendable {
+        var acceptSource: DispatchSourceRead?
+        var handler: CommandHandler?
+    }
 
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "CommandIPC")
     private static let maxPayloadBytes = 4096
 
     private let socketURL: URL
     private let acceptQueue = DispatchQueue(label: "ryo.RecognizeMe.ipc.accept", qos: .userInitiated)
-    private let lock = NSLock()
-    private var acceptSource: DispatchSourceRead?
-    private var handler: CommandHandler?
+    private let clientQueue = DispatchQueue(label: "ryo.RecognizeMe.ipc.client", qos: .userInitiated)
+    private let state = Mutex<ServerState>(ServerState())
 
     init(socketURL: URL = RecognizeMeCommandSocket.socketURL()) {
         self.socketURL = socketURL
@@ -191,21 +196,14 @@ nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
 
         let dir = socketURL.deletingLastPathComponent()
         do {
-            try FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            try RecognizeMeSecureFileIO.ensurePrivateDirectory(at: dir)
         } catch {
-            Self.logger.error("Failed to create IPC socket directory: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed to prepare IPC socket directory: \(error.localizedDescription, privacy: .public)")
             return false
         }
         guard RecognizeMeCommandSocket.isTrustedSocketDirectory(dir) else {
             Self.logger.error("Refusing to bind IPC socket inside untrusted directory: \(dir.path, privacy: .public)")
             return false
-        }
-        if dir.path.hasPrefix("/tmp/") {
-            _ = chmod(dir.path, 0o700)
         }
 
         guard let (addr, addrLen) = RecognizeMeCommandSocket.makeUnixAddress(path: socketURL.path) else {
@@ -281,22 +279,21 @@ nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
             }
         }
 
-        lock.withLock {
-            self.handler = handler
-            self.acceptSource = source
+        state.withLock { s in
+            s.handler = handler
+            s.acceptSource = source
         }
         source.resume()
         return true
     }
 
     func stop() {
-        let sourceToCancel: DispatchSourceRead? = lock.withLock {
-            let s = acceptSource
-            acceptSource = nil
-            handler = nil
-            return s
+        state.withLock { s in
+            let sourceToCancel = s.acceptSource
+            s.acceptSource = nil
+            s.handler = nil
+            sourceToCancel?.cancel()
         }
-        sourceToCancel?.cancel()
     }
 
     private func drainIncomingConnections(serverFD: Int32) {
@@ -326,14 +323,19 @@ nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
             }
             RecognizeMeCommandSocket.configureTimeouts(fd: clientFD, seconds: 2.0)
 
-            let activeHandler = lock.withLock { handler }
-            DispatchQueue.global(qos: .userInitiated).async {
-                Self.handleClient(clientFD: clientFD, handler: activeHandler)
+            let activeHandler = state.withLock { $0.handler }
+            let replyQueue = clientQueue
+            clientQueue.async {
+                Self.handleClient(clientFD: clientFD, replyQueue: replyQueue, handler: activeHandler)
             }
         }
     }
 
-    private static func handleClient(clientFD: Int32, handler: CommandHandler?) {
+    private static func handleClient(
+        clientFD: Int32,
+        replyQueue: DispatchQueue,
+        handler: CommandHandler?
+    ) {
         guard RecognizeMeIPCPeerVerifier.isAuthorizedPeer(clientFD: clientFD) else {
             Self.writeReply("denied\n", to: clientFD)
             close(clientFD)
@@ -350,8 +352,10 @@ nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
 
         Task.detached(priority: .userInitiated) {
             let ok = await handler(envelope)
-            Self.writeReply(ok ? "ok\n" : "err\n", to: clientFD)
-            close(clientFD)
+            replyQueue.async {
+                Self.writeReply(ok ? "ok\n" : "err\n", to: clientFD)
+                close(clientFD)
+            }
         }
     }
 
@@ -361,22 +365,35 @@ nonisolated final class RecognizeMeCommandServer: @unchecked Sendable {
         while data.count < maxBytes {
             let remaining = min(buf.count, maxBytes - data.count)
             let n = read(fd, &buf, remaining)
-            if n <= 0 {
-                break
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 {
+                return nil
             }
             data.append(contentsOf: buf[0..<n])
             if let nlIndex = data.firstIndex(of: 0x0A) {
                 return Data(data[..<nlIndex])
             }
         }
-        return data.isEmpty ? nil : data
+        return nil
     }
 
     private static func writeReply(_ text: String, to fd: Int32) {
         let bytes = Array(text.utf8)
         bytes.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
-            _ = write(fd, base, buf.count)
+            var written = 0
+            while written < buf.count {
+                let n = write(fd, base.advanced(by: written), buf.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if n == 0 { return }
+                written += n
+            }
         }
     }
 }
@@ -421,7 +438,11 @@ nonisolated enum RecognizeMeCommandClient {
             var totalSent = 0
             while totalSent < rawBuf.count {
                 let n = write(fd, base.advanced(by: totalSent), rawBuf.count - totalSent)
-                if n <= 0 { return false }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
                 totalSent += n
             }
             return true
@@ -429,7 +450,12 @@ nonisolated enum RecognizeMeCommandClient {
         guard wroteAll else { return false }
 
         var replyBuf = [UInt8](repeating: 0, count: 16)
-        let n = read(fd, &replyBuf, replyBuf.count)
+        var n: Int = -1
+        while true {
+            n = read(fd, &replyBuf, replyBuf.count)
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
         guard n > 0 else { return false }
         let reply = String(decoding: replyBuf[0..<n], as: UTF8.self)
         return reply.hasPrefix("ok")

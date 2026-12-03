@@ -68,13 +68,30 @@ nonisolated struct SparkleUpdateAuditRecord: Codable, Equatable, Sendable {
 
 nonisolated struct SparkleUpdateAuditLog: Sendable {
     let fileURL: URL
+    /// Production defaults to asynchronous background writes (`false`) so `@MainActor` Sparkle
+    /// callbacks never block on disk I/O; verification suites pass `true` for immediate read-back.
+    let synchronous: Bool
 
-    init(fileURL: URL = RecognizeMeSharedPaths.updateAuditLogFileURL) {
+    init(
+        fileURL: URL = RecognizeMeSharedPaths.updateAuditLogFileURL,
+        synchronous: Bool = false
+    ) {
         self.fileURL = fileURL
+        self.synchronous = synchronous
     }
 
     func append(_ record: SparkleUpdateAuditRecord) {
-        RecognizeMeJSONLLogger.appendSync(record, to: fileURL, sortedKeys: true)
+        if synchronous {
+            RecognizeMeJSONLLogger.appendSync(record, to: fileURL, sortedKeys: true)
+        } else {
+            RecognizeMeJSONLLogger.appendAsync(record, to: fileURL, sortedKeys: true)
+        }
+    }
+
+    func flush() {
+        if !synchronous {
+            RecognizeMeJSONLLogger.flush()
+        }
     }
 }
 
@@ -263,7 +280,6 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     private var activeUpdateInstallationType: String?
     private var pendingDeferredCheckOnUnlock: Bool = false
     private var pendingDeferredReminderOnUnlock: Bool = false
-    private var screenUnlockObserver: NSObjectProtocol?
 
     init(
         auditLogURL: URL = RecognizeMeSharedPaths.updateAuditLogFileURL,
@@ -284,18 +300,11 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         )
     }
 
-    deinit {
-        if let obs = screenUnlockObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
-        }
-    }
-
     // MARK: - Lifecycle & Public Actions
 
     func start(performInitialBackgroundCheck: Bool = true) {
         guard !isStarted, let controller = updaterController else { return }
         isStarted = true
-        installScreenUnlockObserver()
 
         controller.startUpdater()
 
@@ -336,30 +345,14 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     }
 
     func stop() {
-        if let obs = screenUnlockObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
-            screenUnlockObserver = nil
-        }
         pendingDeferredCheckOnUnlock = false
         pendingDeferredReminderOnUnlock = false
+        auditLog.flush()
     }
 
-    // MARK: - Screen Unlock Deferral Observer
+    // MARK: - Screen Unlock Deferral Callback (Routed From LockScreenSessionMonitor)
 
-    private func installScreenUnlockObserver() {
-        guard screenUnlockObserver == nil else { return }
-        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsUnlocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleScreenUnlocked()
-            }
-        }
-    }
-
-    private func handleScreenUnlocked() {
+    func handleScreenUnlocked() {
         guard isStarted, let controller = updaterController, !isScreenLockedProvider() else { return }
         if pendingDeferredReminderOnUnlock {
             pendingDeferredReminderOnUnlock = false

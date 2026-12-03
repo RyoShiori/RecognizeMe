@@ -15,6 +15,7 @@
 
 import CoreGraphics
 import Foundation
+import Synchronization
 
 /// Enrollment completion metadata.
 nonisolated struct EnrollmentInfo: Equatable, Sendable {
@@ -43,7 +44,15 @@ nonisolated enum EnrollmentSessionResult: Equatable, Sendable {
 }
 
 /// Session-level enrollment orchestrator bridging Capture -> Model Provider -> Adjudication Vault.
-nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchecked Sendable {
+nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, Sendable {
+    private struct SessionState: Sendable {
+        var activeUserID: UUID?
+        var activeFaceRole: EnrolledFaceRole = .primary
+        var isStarted = false
+        var isCancelled = false
+        var collectedSamples: [EnrollmentFeatureSample] = []
+    }
+
     private let provider: any FacePrintModelProvider
     private let adjudicator: any UnlockAdjudicating
     private let aligner: FaceAligner
@@ -51,12 +60,7 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
     /// Minimum center-vs-crop self-similarity sanity gate during enrollment (rejects mixed-person batches).
     private let minIntraBatchConsistency: Float
 
-    private let lock = NSLock()
-    private var activeUserID: UUID?
-    private var activeFaceRole: EnrolledFaceRole = .primary
-    private var isStarted = false
-    private var isCancelled = false
-    private var collectedSamples: [EnrollmentFeatureSample] = []
+    private let state = Mutex<SessionState>(SessionState())
 
     init(
         provider: any FacePrintModelProvider,
@@ -83,12 +87,12 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
             return .atCapacityFailure
         }
 
-        lock.withLock {
-            activeUserID = userID
-            activeFaceRole = faceRole
-            isStarted = true
-            isCancelled = false
-            collectedSamples.removeAll()
+        state.withLock { s in
+            s.activeUserID = userID
+            s.activeFaceRole = faceRole
+            s.isStarted = true
+            s.isCancelled = false
+            s.collectedSamples.removeAll()
         }
         return nil
     }
@@ -96,12 +100,13 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
     /// Extracts a 512-dim L2-normalized FacePrint from `sample` and buffers it for `bucket`.
     @discardableResult
     func collect(bucket: FacePoseDirection, sample: FaceCropSample) -> Bool {
-        let active = lock.withLock { isStarted && !isCancelled }
+        let active = state.withLock { $0.isStarted && !$0.isCancelled }
         guard active else { return false }
 
         guard let aligned = aligner.alignAndExtractGrayscale(
             from: sample.image,
-            targetSideLength: provider.inputSideLength
+            targetSideLength: provider.inputSideLength,
+            precomputedFivePoints: sample.fivePoints
         ) else {
             return false
         }
@@ -118,9 +123,9 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
             detectionConfidence: sample.metadata.detectionConfidence
         )
 
-        lock.withLock {
-            if isStarted && !isCancelled {
-                collectedSamples.append(feature)
+        state.withLock { s in
+            if s.isStarted && !s.isCancelled {
+                s.collectedSamples.append(feature)
             }
         }
         return true
@@ -129,10 +134,10 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
     /// Aggregates collected per-bucket embeddings inside `UnlockAdjudicator` and persists the
     /// encrypted template strictly inside the Adjudication Vault.
     func finish(usedFewerAngles: Bool = false) async -> EnrollmentSessionResult {
-        let (userID, faceRole, started, cancelled, samples) = lock.withLock { () -> (UUID?, EnrolledFaceRole, Bool, Bool, [EnrollmentFeatureSample]) in
-            let snapshot = (activeUserID, activeFaceRole, isStarted, isCancelled, collectedSamples)
-            isStarted = false
-            collectedSamples.removeAll()
+        let (userID, faceRole, started, cancelled, samples) = state.withLock { s -> (UUID?, EnrolledFaceRole, Bool, Bool, [EnrollmentFeatureSample]) in
+            let snapshot = (s.activeUserID, s.activeFaceRole, s.isStarted, s.isCancelled, s.collectedSamples)
+            s.isStarted = false
+            s.collectedSamples.removeAll()
             return snapshot
         }
 
@@ -198,11 +203,11 @@ nonisolated final class EnrollmentSession: FaceEnrollmentSampleConsumer, @unchec
     }
 
     func cancel() {
-        lock.withLock {
-            isCancelled = true
-            isStarted = false
-            activeUserID = nil
-            collectedSamples.removeAll()
+        state.withLock { s in
+            s.isCancelled = true
+            s.isStarted = false
+            s.activeUserID = nil
+            s.collectedSamples.removeAll()
         }
     }
 

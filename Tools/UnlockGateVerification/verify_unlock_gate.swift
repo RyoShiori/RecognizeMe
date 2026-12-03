@@ -86,7 +86,7 @@ private actor MockUnlockAdjudicator: UnlockAdjudicating {
         .skipped(reason: "mock")
     }
     func templateEvolutionStatuses() async -> [TemplateEvolutionStatus] { [] }
-    func rollbackTemplateToOriginal(userID: UUID) async throws -> TemplateEvolutionStatus {
+    func resetDynamicObservations(userID: UUID) async throws -> TemplateEvolutionStatus {
         throw EscrowVaultError.secretNotConfigured
     }
 }
@@ -1153,7 +1153,7 @@ private struct UnlockGateVerificationRunner {
             // ---------------------------------------------------------------------
             // T17-T19: Duo-Style 45-Minute Reauth Timeout Enforcement, Clock Rollback & Persistence
             // ---------------------------------------------------------------------
-            final class FakeClock: @unchecked Sendable {
+            nonisolated final class FakeClock: @unchecked Sendable {
                 private let lock = NSLock()
                 private var current: Date
                 init(_ start: Date) { self.current = start }
@@ -1162,7 +1162,7 @@ private struct UnlockGateVerificationRunner {
                 func set(_ date: Date) { lock.withLock { current = date } }
             }
 
-            final class InMemoryLockoutStore: LockoutStateStoring, @unchecked Sendable {
+            nonisolated final class InMemoryLockoutStore: LockoutStateStoring, @unchecked Sendable {
                 private let lock = NSLock()
                 private var stored: PersistedLockoutState?
                 let isPersistenceEnabled: Bool = true
@@ -1227,7 +1227,7 @@ private struct UnlockGateVerificationRunner {
             await reauthAdj.resetLockoutAfterPasscodeAuth()
             await reauthAdj.updateRuntimePolicy(
                 maxConsecutiveFailures: 2,
-                driftCosineFloor: 0.85,
+                templateEvolutionEnabled: true,
                 reauthTimeoutSeconds: 2700.0
             )
             let remAt0 = await reauthAdj.reauthWindowRemainingSeconds()
@@ -1289,13 +1289,13 @@ private struct UnlockGateVerificationRunner {
 
             // Dynamic policy adjustment at +20 min: 45m -> 15m locks out; 15m -> 45m or Off immediately unlocks readiness.
             clock.set(t18Base.addingTimeInterval(1200))
-            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, driftCosineFloor: 0.85, reauthTimeoutSeconds: 900.0)
+            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, templateEvolutionEnabled: true, reauthTimeoutSeconds: 900.0)
             let stateTightened15m = await reauthAdj.syncState()
-            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, driftCosineFloor: 0.85, reauthTimeoutSeconds: 0.0)
+            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, templateEvolutionEnabled: true, reauthTimeoutSeconds: 0.0)
             let stateDisabledAgain = await reauthAdj.syncState()
 
             // Re-enable 45m, expire, verify `recordManualAuthWatermark()` clears `.reauthTimeout`...
-            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, driftCosineFloor: 0.85, reauthTimeoutSeconds: 2700.0)
+            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, templateEvolutionEnabled: true, reauthTimeoutSeconds: 2700.0)
             clock.set(t18Base.addingTimeInterval(3000))
             let expiredBeforeWatermark = await reauthAdj.syncState()
             await reauthAdj.recordManualAuthWatermark()
@@ -1313,7 +1313,7 @@ private struct UnlockGateVerificationRunner {
                 }
                 _ = await reauthAdj.finalizeOperation(operationID: opS, antiSpoofingVerified: false, spoofSuspected: true)
             }
-            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, driftCosineFloor: 0.85, reauthTimeoutSeconds: 0.0)
+            await reauthAdj.updateRuntimePolicy(maxConsecutiveFailures: 2, templateEvolutionEnabled: true, reauthTimeoutSeconds: 0.0)
             await reauthAdj.recordManualAuthWatermark()
             let stateSpoofStillLatched = await reauthAdj.syncState()
 
