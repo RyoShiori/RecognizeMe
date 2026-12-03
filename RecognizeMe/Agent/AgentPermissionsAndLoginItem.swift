@@ -9,6 +9,7 @@
 //    - Resident Login Item registration via `SMAppService.mainApp`
 //
 
+import AppKit
 import ApplicationServices
 import AVFoundation
 import Foundation
@@ -39,6 +40,9 @@ final class AgentSystemPermissions {
     private(set) var cameraState: AgentCameraAuthorizationState = .notDetermined
     private(set) var isAccessibilityTrusted: Bool = false
     private(set) var loginItemState: AgentLoginItemState = .notRegistered
+    private(set) var isRequestingCameraAccess: Bool = false
+
+    @ObservationIgnored private var activeCameraRequestTask: Task<Bool, Never>?
 
     init() {
         refresh()
@@ -95,9 +99,36 @@ final class AgentSystemPermissions {
     // MARK: - Interactive User-Triggered Permission & Login Item Actions (Desktop Only)
 
     func requestCameraAccess() async -> Bool {
-        let granted = await AVCaptureDevice.requestAccess(for: .video)
-        refresh()
-        return granted
+        if let active = activeCameraRequestTask {
+            return await active.value
+        }
+
+        let current = Self.currentCameraAuthorization()
+        cameraState = current
+        switch current {
+        case .authorized:
+            return true
+        case .denied, .restricted:
+            return false
+        case .notDetermined:
+            break
+        }
+
+        isRequestingCameraAccess = true
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            // Bring LSUIElement agent forward so macOS presents the Camera TCC prompt
+            // visibly in front of System Settings or Installer rather than behind them.
+            NSApp?.activate(ignoringOtherApps: true)
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            self?.refresh()
+            return granted
+        }
+        activeCameraRequestTask = task
+        defer {
+            activeCameraRequestTask = nil
+            isRequestingCameraAccess = false
+        }
+        return await task.value
     }
 
     /// Prompts macOS to register this app in System Settings > Privacy & Security > Accessibility.

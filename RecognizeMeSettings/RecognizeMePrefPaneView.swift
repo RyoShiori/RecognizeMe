@@ -424,7 +424,7 @@ private struct SecurityPermissionsSectionView: View {
                     } else {
                         if !model.cameraAuthorized {
                             Button(L10n.string("pane.security.cameraButton")) {
-                                model.openCameraPrivacySettings()
+                                model.requestOrOpenCameraPermission()
                             }
                         }
                         if !model.accessibilityTrusted {

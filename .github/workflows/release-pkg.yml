@@ -1,8 +1,15 @@
 name: Build and Upload Release PKG
 
-# Automatically builds, signs, verifies, EdDSA-signs, and uploads the unified macOS installer
-# (`RecognizeMe-<version>.pkg`, `.sha256`, and signed Sparkle `appcast.xml`) whenever a GitHub
-# Release is published (or manually dispatched for an existing Release tag).
+# Automatically verifies, builds, signs, packages, notarizes, EdDSA-signs, and publishes the
+# unified macOS installer (`RecognizeMe-<version>.pkg`, `.sha256`, and signed Sparkle
+# `appcast.xml`) whenever a GitHub Release is published (or manually dispatched for a tag).
+#
+# Pipeline Stages (strictly sequential via `needs:` with per-stage secret & runner isolation):
+#   1. Prepare Release         (ubuntu-latest) : Resolve tag, version, build number & signing mode
+#   2. Build & Verify          (xcode-27)      : Localization, model, security/gate tests + Release build
+#   3. Sign & Package          (macos-latest)  : Developer ID / ad-hoc signing + unified PKG assembly
+#   4. Notarize & Verify       (macos-latest)  : Apple Notary, stapling, Gatekeeper, structural verify, SHA-256
+#   5. Publish Sparkle Release (macos-latest)  : Sparkle EdDSA signing, appcast.xml & GitHub Release upload
 #
 # Signing & Notarization Policy:
 #   - When Developer ID + Notarization secrets are configured: performs full Developer ID
@@ -44,28 +51,36 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing GitHub Release tag (optional; defaults to latest GitHub Release, e.g. v1.1.0)"
+        description: "Existing GitHub Release tag (optional; defaults to latest GitHub Release, e.g. v1.2.0)"
         required: false
         type: string
 
 env:
-  # Temporarily "false" for the current ad-hoc release; set to "true" on the next release
-  # once Developer ID & Apple Notarization secrets are configured to forbid ad-hoc fallback.
+  # Temporarily "false" for ad-hoc fallback when no Apple secrets are present; set to "true"
+  # to permanently forbid ad-hoc fallback and require Developer ID + Apple Notarization.
   REQUIRE_SIGNED_RELEASE: "false"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-pkg-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
   cancel-in-progress: false
 
 jobs:
-  build-and-upload-pkg:
-    name: Build, Sign, Notarize & Publish Sparkle Release
-    # `RecognizeMe.xcodeproj/project.xcproj` uses Xcode 27 JSON project format and macOS 26/27 SDK APIs.
-    runs-on: xcode-27
-    timeout-minutes: 45
+  # ============================================================================
+  # Stage 1: Resolve Release Metadata & Signing Policy (fail-fast on Linux)
+  # ============================================================================
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      marketing_version: ${{ steps.release.outputs.marketing_version }}
+      build_number: ${{ steps.release.outputs.build_number }}
+      pkg_name: ${{ steps.release.outputs.pkg_name }}
+      signing_mode: ${{ steps.signing_config.outputs.signing_mode }}
 
     steps:
       - name: Resolve release tag and validate version
@@ -203,17 +218,34 @@ jobs:
             echo "::warning::No Developer ID / Notarization secrets configured and REQUIRE_SIGNED_RELEASE=false. Building ad-hoc signed, unnotarized PKG (--allow-adhoc) with Sparkle EdDSA-signed appcast.xml."
           fi
 
+  # ============================================================================
+  # Stage 2: Verification Gates & Release Build (Xcode 27; zero signing secrets)
+  # ============================================================================
+  build:
+    name: Build & Verify
+    needs: prepare
+    # `RecognizeMe.xcodeproj/project.xcproj` uses Xcode 27 JSON project format and macOS 26/27 SDK APIs.
+    runs-on: xcode-27
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ needs.prepare.outputs.tag }}
+      marketing_version: ${{ needs.prepare.outputs.marketing_version }}
+      build_number: ${{ needs.prepare.outputs.build_number }}
+      pkg_name: ${{ needs.prepare.outputs.pkg_name }}
+      signing_mode: ${{ needs.prepare.outputs.signing_mode }}
+
+    steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          ref: ${{ steps.release.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.tag }}
           submodules: recursive
           lfs: true
 
       - name: Pull Git LFS assets in submodules
         run: |
           set -euo pipefail
-          # actions/checkout@v4 pulls LFS for the root repo only; explicitly fetch LFS
+          # actions/checkout pulls LFS for the root repo only; explicitly fetch LFS
           # weights inside submodules (e.g. Models/AntiSpoofLiveness on Hugging Face).
           git submodule foreach --recursive 'git lfs pull'
 
@@ -228,7 +260,22 @@ jobs:
             exit 1
           fi
 
-      - name: Run localization, model integrity, and security verification gates
+      - name: Verify localization strings
+        run: |
+          set -euo pipefail
+          python3 Tools/verify_localization.py
+
+      - name: Verify AntiSpoofLiveness model integrity
+        run: |
+          set -euo pipefail
+          bash Packaging/verify_antispoof_model.sh
+
+      - name: Run core security verification (S1-S4)
+        run: |
+          set -euo pipefail
+          bash Tools/CoreSecurityVerification/run_verify_core_security.sh
+
+      - name: Run unlock gate verification (T1-T19)
         run: |
           set -euo pipefail
 
@@ -265,40 +312,140 @@ jobs:
           security list-keychains -d user -s "$VERIFY_KC" ${ORIG_KCS[@]+"${ORIG_KCS[@]}"}
           security default-keychain -s "$VERIFY_KC"
 
-          python3 Tools/verify_localization.py
-          bash Packaging/verify_antispoof_model.sh
-          bash Tools/CoreSecurityVerification/run_verify_core_security.sh
           bash Tools/UnlockGateVerification/run_verify_unlock_gate.sh
+
+      - name: Run template evolution verification (T0-T10)
+        run: |
+          set -euo pipefail
           bash Tools/TemplateEvolutionVerification/run_verify_evolution.sh
+
+      - name: Run anti-spoof verification
+        run: |
+          set -euo pipefail
           bash Tools/AntiSpoofVerification/run_verify_antispoof.sh
 
-      - name: Import Developer ID certificates and configure Notary profile
-        if: steps.signing_config.outputs.signing_mode == 'developer-id'
-        id: signing
+      - name: Build Release app & prefPane and verify metadata
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          MARKETING_VERSION: ${{ needs.prepare.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          PKG_NAME: ${{ needs.prepare.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          bash Packaging/build_pkg.sh \
+            --stage build \
+            --version "$MARKETING_VERSION" \
+            --build "$BUILD_NUMBER" \
+            --pkg-name "$PKG_NAME" \
+            --no-xcode-signing
+
+      - name: Archive unsigned bundles for signing stage
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+        run: |
+          set -euo pipefail
+          ARCHIVE_DIR="$RUNNER_TEMP/unsigned-bundles"
+          rm -rf "$ARCHIVE_DIR"
+          mkdir -p "$ARCHIVE_DIR"
+          # Use tar (COPYFILE_DISABLE=1) to preserve Sparkle.framework symlinks & exec bits
+          # losslessly across GitHub Actions artifact transfer without AppleDouble xattrs.
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_DIR/recognizeme-unsigned-bundles.tar.gz" \
+            -C "$RECOGNIZEME_PKG_BUILD_DIR" \
+            stage_app \
+            stage_prefpane
+          (
+            cd "$ARCHIVE_DIR"
+            shasum -a 256 recognizeme-unsigned-bundles.tar.gz > recognizeme-unsigned-bundles.tar.gz.sha256
+            cat recognizeme-unsigned-bundles.tar.gz.sha256
+          )
+
+      - name: Upload unsigned bundles artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-bundles
+          path: ${{ runner.temp }}/unsigned-bundles
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Cleanup build workspace
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/unsigned-bundles"
+
+  # ============================================================================
+  # Stage 3: Code Signing & Unified PKG Assembly (Developer ID certs isolated)
+  # ============================================================================
+  sign:
+    name: Sign & Package
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ needs.build.outputs.tag }}
+      marketing_version: ${{ needs.build.outputs.marketing_version }}
+      build_number: ${{ needs.build.outputs.build_number }}
+      pkg_name: ${{ needs.build.outputs.pkg_name }}
+      signing_mode: ${{ needs.build.outputs.signing_mode }}
+      app_identity: ${{ steps.import_certs.outputs.app_identity }}
+      installer_identity: ${{ steps.import_certs.outputs.installer_identity }}
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          submodules: false
+          lfs: false
+
+      - name: Download unsigned bundles artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-bundles
+          path: ${{ runner.temp }}/unsigned-bundles
+
+      - name: Verify and extract unsigned bundles
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+        run: |
+          set -euo pipefail
+          (
+            cd "$RUNNER_TEMP/unsigned-bundles"
+            shasum -a 256 -c recognizeme-unsigned-bundles.tar.gz.sha256
+          )
+          rm -rf "$RECOGNIZEME_PKG_BUILD_DIR"
+          mkdir -p -m 700 "$RECOGNIZEME_PKG_BUILD_DIR"
+          tar -xzf "$RUNNER_TEMP/unsigned-bundles/recognizeme-unsigned-bundles.tar.gz" -C "$RECOGNIZEME_PKG_BUILD_DIR"
+          test -d "$RECOGNIZEME_PKG_BUILD_DIR/stage_app/RecognizeMe.app"
+          test -d "$RECOGNIZEME_PKG_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane"
+          xattr -cr "$RECOGNIZEME_PKG_BUILD_DIR/stage_app/RecognizeMe.app" "$RECOGNIZEME_PKG_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane"
+
+      - name: Import Developer ID certificates
+        if: needs.build.outputs.signing_mode == 'developer-id'
+        id: import_certs
         env:
           DEVELOPER_ID_APP_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
           DEVELOPER_ID_APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_P12_PASSWORD }}
           DEVELOPER_ID_PROFILE_BASE64: ${{ secrets.DEVELOPER_ID_PROFILE_BASE64 }}
           DEVELOPER_ID_INSTALLER_P12_BASE64: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_BASE64 }}
           DEVELOPER_ID_INSTALLER_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
-          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
-          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
-          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_APPLE_PASSWORD: ${{ secrets.NOTARY_APPLE_PASSWORD }}
-          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
 
           SIGNING_TMP="$RUNNER_TEMP/signing-tmp"
           KEYCHAIN_PATH="$RUNNER_TEMP/recognizeme-signing.keychain-db"
-          NOTARY_PROFILE="recognizeme-ci-notary"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KEYCHAIN_PASSWORD"
 
           rm -rf "$SIGNING_TMP"
           mkdir -p "$SIGNING_TMP"
           chmod 700 "$SIGNING_TMP"
+
+          APP_P12="$SIGNING_TMP/dev-id-app.p12"
+          INSTALLER_P12="$SIGNING_TMP/dev-id-installer.p12"
+          G2_CA_CER=""
+          trap 'rm -f "$APP_P12" "$INSTALLER_P12" "${G2_CA_CER:-}"' EXIT
 
           # Create and unlock an isolated ephemeral keychain for this job.
           security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
@@ -337,8 +484,6 @@ jobs:
           fi
 
           # Decode and import Developer ID Application & Installer .p12 certificates.
-          APP_P12="$SIGNING_TMP/dev-id-app.p12"
-          INSTALLER_P12="$SIGNING_TMP/dev-id-installer.p12"
           printf '%s' "$DEVELOPER_ID_APP_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$APP_P12"
           printf '%s' "$DEVELOPER_ID_INSTALLER_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$INSTALLER_P12"
           chmod 600 "$APP_P12" "$INSTALLER_P12"
@@ -383,9 +528,181 @@ jobs:
           echo "  App       : $DEVELOPER_ID_APP"
           echo "  Installer : $DEVELOPER_ID_INSTALLER"
 
+          if [ -n "${DEVELOPER_ID_PROFILE_BASE64:-}" ]; then
+            DEV_PROFILE_PATH="$SIGNING_TMP/RecognizeMe-DeveloperID.provisionprofile"
+            printf '%s' "$DEVELOPER_ID_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$DEV_PROFILE_PATH"
+            chmod 600 "$DEV_PROFILE_PATH"
+            echo "DEVELOPER_ID_PROVISIONING_PROFILE=$DEV_PROFILE_PATH" >> "$GITHUB_ENV"
+          fi
+
+          {
+            echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "DEVELOPER_ID_APP=$DEVELOPER_ID_APP"
+            echo "DEVELOPER_ID_INSTALLER=$DEVELOPER_ID_INSTALLER"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "app_identity=$DEVELOPER_ID_APP"
+            echo "installer_identity=$DEVELOPER_ID_INSTALLER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Sign Sparkle, RecognizeMe.app, and RecognizeMe.prefPane
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
+          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNING_MODE" = "developer-id" ] && [ -z "${DEVELOPER_ID_APP:-}" ]; then
+            echo "::error::DEVELOPER_ID_APP is missing in developer-id signing mode."
+            exit 1
+          fi
+          SIGN_ARGS=(
+            --stage sign
+            --version "$MARKETING_VERSION"
+            --build "$BUILD_NUMBER"
+            --pkg-name "$PKG_NAME"
+          )
+          if [ "$SIGNING_MODE" = "adhoc" ]; then
+            SIGN_ARGS+=(--allow-adhoc)
+          fi
+          bash Packaging/build_pkg.sh "${SIGN_ARGS[@]}"
+
+      - name: Package and sign unified installer PKG
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          RECOGNIZEME_PKG_OUT_DIR: ${{ runner.temp }}/release-artifacts
+          MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
+          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNING_MODE" = "developer-id" ] && [ -z "${DEVELOPER_ID_INSTALLER:-}" ]; then
+            echo "::error::DEVELOPER_ID_INSTALLER is missing in developer-id signing mode."
+            exit 1
+          fi
+          bash Packaging/build_pkg.sh \
+            --stage package \
+            --version "$MARKETING_VERSION" \
+            --build "$BUILD_NUMBER" \
+            --pkg-name "$PKG_NAME"
+
+      - name: Upload packaged PKG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-pkg
+          path: ${{ runner.temp }}/release-artifacts/${{ needs.build.outputs.pkg_name }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Cleanup ephemeral signing keychain and workspace
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/orig-keychain-list.txt" ]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [ -n "$kc" ] && [ -f "$kc" ] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/orig-keychain-list.txt"
+            if [ "${#RESTORE_KCS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/orig-default-keychain.txt" ]; then
+            ORIG_DEF="$(cat "$RUNNER_TEMP/orig-default-keychain.txt")"
+            if [ -n "$ORIG_DEF" ] && [ -f "$ORIG_DEF" ]; then
+              security default-keychain -d user -s "$ORIG_DEF" >/dev/null 2>&1 || true
+            fi
+          fi
+          security delete-keychain "$RUNNER_TEMP/recognizeme-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/unsigned-bundles" \
+            "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
+
+  # ============================================================================
+  # Stage 4: Apple Notarization, Stapling, Structural Verification & SHA-256
+  # ============================================================================
+  notarize:
+    name: Notarize & Verify
+    needs: sign
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ needs.sign.outputs.tag }}
+      marketing_version: ${{ needs.sign.outputs.marketing_version }}
+      build_number: ${{ needs.sign.outputs.build_number }}
+      pkg_name: ${{ needs.sign.outputs.pkg_name }}
+      signing_mode: ${{ needs.sign.outputs.signing_mode }}
+      app_identity: ${{ needs.sign.outputs.app_identity }}
+      installer_identity: ${{ needs.sign.outputs.installer_identity }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+      pkg_size: ${{ steps.checksum.outputs.pkg_size }}
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sign.outputs.tag }}
+          submodules: false
+          lfs: false
+
+      - name: Download packaged PKG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: packaged-pkg
+          path: ${{ runner.temp }}/release-artifacts
+
+      - name: Configure Apple Notary keychain profile
+        if: needs.sign.outputs.signing_mode == 'developer-id'
+        env:
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APPLE_PASSWORD: ${{ secrets.NOTARY_APPLE_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          NOTARY_TMP="$RUNNER_TEMP/notary-tmp"
+          KEYCHAIN_PATH="$RUNNER_TEMP/recognizeme-notary.keychain-db"
+          NOTARY_PROFILE="recognizeme-ci-notary"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          rm -rf "$NOTARY_TMP"
+          mkdir -p "$NOTARY_TMP"
+          chmod 700 "$NOTARY_TMP"
+          trap 'rm -rf "$NOTARY_TMP"' EXIT
+
+          # Create and unlock an isolated ephemeral keychain for Apple Notary credentials.
+          security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [ -n "$kc" ] && [ "$kc" != "$KEYCHAIN_PATH" ] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          printf '%s\n' ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"} > "$RUNNER_TEMP/orig-keychain-list.txt"
+
+          ORIG_DEFAULT_KC="$(security default-keychain -d user 2>/dev/null | sed 's/^[[:space:]]*//; s/^"//; s/"$//' || true)"
+          if [ -n "$ORIG_DEFAULT_KC" ] && [ "$ORIG_DEFAULT_KC" != "$KEYCHAIN_PATH" ]; then
+            printf '%s\n' "$ORIG_DEFAULT_KC" > "$RUNNER_TEMP/orig-default-keychain.txt"
+          fi
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+          security default-keychain -s "$KEYCHAIN_PATH"
+
           # Store & immediately validate Apple Notary credentials in the ephemeral keychain.
           if [ -n "$NOTARY_API_KEY_P8_BASE64" ] && [ -n "$NOTARY_API_KEY_ID" ]; then
-            NOTARY_P8="$SIGNING_TMP/AuthKey_${NOTARY_API_KEY_ID}.p8"
+            NOTARY_P8="$NOTARY_TMP/AuthKey_${NOTARY_API_KEY_ID}.p8"
             printf '%s' "$NOTARY_API_KEY_P8_BASE64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_P8"
             chmod 600 "$NOTARY_P8"
 
@@ -409,53 +726,41 @@ jobs:
               --validate
           fi
 
-          if [ -n "${DEVELOPER_ID_PROFILE_BASE64:-}" ]; then
-            DEV_PROFILE_PATH="$SIGNING_TMP/RecognizeMe-DeveloperID.provisionprofile"
-            printf '%s' "$DEVELOPER_ID_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$DEV_PROFILE_PATH"
-            chmod 600 "$DEV_PROFILE_PATH"
-            echo "DEVELOPER_ID_PROVISIONING_PROFILE=$DEV_PROFILE_PATH" >> "$GITHUB_ENV"
-          fi
-
           {
-            echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH"
             echo "NOTARY_KEYCHAIN=$KEYCHAIN_PATH"
             echo "NOTARY_PROFILE=$NOTARY_PROFILE"
-            echo "DEVELOPER_ID_APP=$DEVELOPER_ID_APP"
-            echo "DEVELOPER_ID_INSTALLER=$DEVELOPER_ID_INSTALLER"
           } >> "$GITHUB_ENV"
 
-          {
-            echo "app_identity=$DEVELOPER_ID_APP"
-            echo "installer_identity=$DEVELOPER_ID_INSTALLER"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build, sign, notarize & verify PKG
+      - name: Notarize, staple, and assess PKG with Gatekeeper
+        if: needs.sign.outputs.signing_mode == 'developer-id'
         env:
-          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
-          RECOGNIZEME_PKG_OUT_DIR: ${{ runner.temp }}/release-artifacts
-          MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
-          BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
-          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
-          SIGNING_MODE: ${{ steps.signing_config.outputs.signing_mode }}
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
+          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
         run: |
           set -euo pipefail
-          BUILD_ARGS=(
-            --version "$MARKETING_VERSION"
-            --build "$BUILD_NUMBER"
-            --pkg-name "$PKG_NAME"
-            --no-xcode-signing
-            --keep-build-dir
-          )
-          if [ "$SIGNING_MODE" = "adhoc" ]; then
-            BUILD_ARGS+=(--allow-adhoc)
-          fi
-          bash Packaging/build_pkg.sh "${BUILD_ARGS[@]}"
+          bash Packaging/build_pkg.sh \
+            --stage notarize \
+            --pkg "$OUT_DIR/$PKG_NAME"
+
+      - name: Verify PKG payload, scripts, signatures, and installer UI
+        env:
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
+          MARKETING_VERSION: ${{ needs.sign.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.sign.outputs.build_number }}
+          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
+        run: |
+          set -euo pipefail
+          bash Packaging/build_pkg.sh \
+            --stage verify \
+            --version "$MARKETING_VERSION" \
+            --build "$BUILD_NUMBER" \
+            --pkg "$OUT_DIR/$PKG_NAME"
 
       - name: Generate SHA-256 checksum
         id: checksum
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
-          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
         run: |
           set -euo pipefail
           cd "$OUT_DIR"
@@ -468,20 +773,93 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "${PKG_NAME}.sha256"
 
-      - name: Sign PKG and generate signed Sparkle appcast.xml
+      - name: Upload verified release PKG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-pkg
+          path: ${{ runner.temp }}/release-artifacts
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Cleanup ephemeral notary keychain and workspace
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/orig-keychain-list.txt" ]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [ -n "$kc" ] && [ -f "$kc" ] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/orig-keychain-list.txt"
+            if [ "${#RESTORE_KCS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/orig-default-keychain.txt" ]; then
+            ORIG_DEF="$(cat "$RUNNER_TEMP/orig-default-keychain.txt")"
+            if [ -n "$ORIG_DEF" ] && [ -f "$ORIG_DEF" ]; then
+              security default-keychain -d user -s "$ORIG_DEF" >/dev/null 2>&1 || true
+            fi
+          fi
+          security delete-keychain "$RUNNER_TEMP/recognizeme-notary.keychain-db" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/notary-tmp" "$RUNNER_TEMP/release-artifacts" \
+            "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
+
+  # ============================================================================
+  # Stage 5: Sparkle EdDSA Signing, Appcast Generation & GitHub Release Upload
+  # ============================================================================
+  publish:
+    name: Publish Sparkle Release
+    needs: notarize
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.notarize.outputs.tag }}
+          submodules: false
+          lfs: false
+
+      - name: Download verified release PKG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-pkg
+          path: ${{ runner.temp }}/release-artifacts
+
+      - name: Verify PKG SHA-256 integrity
+        env:
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
+          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
+          EXPECTED_SHA256: ${{ needs.notarize.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$OUT_DIR"
+          shasum -a 256 -c "${PKG_NAME}.sha256"
+          ACTUAL_SHA256="$(awk '{print $1}' "${PKG_NAME}.sha256")"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::PKG SHA-256 mismatch across jobs! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
+            exit 1
+          fi
+
+      - name: Sign PKG with Sparkle EdDSA and generate signed appcast.xml
         id: appcast
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
-          TAG: ${{ steps.release.outputs.tag }}
-          MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
-          BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
-          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+          TAG: ${{ needs.notarize.outputs.tag }}
+          MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
+          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
           OUT_DIR: ${{ runner.temp }}/release-artifacts
         run: |
           set -euo pipefail
 
           SIGNING_TMP="$RUNNER_TEMP/signing-tmp"
+          rm -rf "$SIGNING_TMP"
           mkdir -p "$SIGNING_TMP"
           chmod 700 "$SIGNING_TMP"
 
@@ -539,9 +917,9 @@ jobs:
       - name: Upload PKG, checksum, and Sparkle appcast.xml to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.release.outputs.tag }}
+          TAG: ${{ needs.notarize.outputs.tag }}
           OUT_DIR: ${{ runner.temp }}/release-artifacts
-          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
+          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
         run: |
           set -euo pipefail
           gh release upload "$TAG" \
@@ -553,15 +931,15 @@ jobs:
 
       - name: Write workflow summary
         env:
-          TAG: ${{ steps.release.outputs.tag }}
-          MARKETING_VERSION: ${{ steps.release.outputs.marketing_version }}
-          BUILD_NUMBER: ${{ steps.release.outputs.build_number }}
-          PKG_NAME: ${{ steps.release.outputs.pkg_name }}
-          PKG_SIZE: ${{ steps.checksum.outputs.pkg_size }}
-          SHA256: ${{ steps.checksum.outputs.sha256 }}
-          SIGNING_MODE: ${{ steps.signing_config.outputs.signing_mode }}
-          APP_IDENTITY: ${{ steps.signing.outputs.app_identity }}
-          INSTALLER_IDENTITY: ${{ steps.signing.outputs.installer_identity }}
+          TAG: ${{ needs.notarize.outputs.tag }}
+          MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
+          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
+          PKG_SIZE: ${{ needs.notarize.outputs.pkg_size }}
+          SHA256: ${{ needs.notarize.outputs.sha256 }}
+          SIGNING_MODE: ${{ needs.notarize.outputs.signing_mode }}
+          APP_IDENTITY: ${{ needs.notarize.outputs.app_identity }}
+          INSTALLER_IDENTITY: ${{ needs.notarize.outputs.installer_identity }}
           ED_SIGNATURE: ${{ steps.appcast.outputs.ed_signature }}
           APPCAST_URL: ${{ steps.appcast.outputs.appcast_url }}
         run: |
@@ -594,24 +972,7 @@ jobs:
           | **Sparkle Appcast** | \`$APPCAST_URL\` (EdDSA-signed feed) |
           EOF
 
-      - name: Cleanup ephemeral keychain and build artifacts
+      - name: Cleanup temporary signing files and artifacts
         if: always()
         run: |
-          if [ -f "$RUNNER_TEMP/orig-keychain-list.txt" ]; then
-            RESTORE_KCS=()
-            while IFS= read -r kc; do
-              [ -n "$kc" ] && [ -f "$kc" ] && RESTORE_KCS+=("$kc")
-            done < "$RUNNER_TEMP/orig-keychain-list.txt"
-            if [ "${#RESTORE_KCS[@]}" -gt 0 ]; then
-              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
-            fi
-          fi
-          if [ -f "$RUNNER_TEMP/orig-default-keychain.txt" ]; then
-            ORIG_DEF="$(cat "$RUNNER_TEMP/orig-default-keychain.txt")"
-            if [ -n "$ORIG_DEF" ] && [ -f "$ORIG_DEF" ]; then
-              security default-keychain -d user -s "$ORIG_DEF" >/dev/null 2>&1 || true
-            fi
-          fi
-          security delete-keychain "$RUNNER_TEMP/recognizeme-signing.keychain-db" >/dev/null 2>&1 || true
-          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/pkg-build" \
-            "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
+          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/release-artifacts"

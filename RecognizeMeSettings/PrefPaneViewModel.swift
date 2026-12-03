@@ -50,6 +50,7 @@ final class PrefPaneViewModel {
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var pollTimer: Timer?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var cameraPermissionTask: Task<Void, Never>?
     @ObservationIgnored private var followUpTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var isActive: Bool = false
     @ObservationIgnored private var isRefreshing: Bool = false
@@ -357,6 +358,8 @@ final class PrefPaneViewModel {
 
         refreshTask?.cancel()
         refreshTask = nil
+        cameraPermissionTask?.cancel()
+        cameraPermissionTask = nil
         isRefreshing = false
         needsFollowUpRefresh = false
 
@@ -707,6 +710,48 @@ final class PrefPaneViewModel {
     }
 
     // MARK: - System Settings Privacy Deep Links
+
+    /// Delegates camera permission handling to `RecognizeMe.app` so `notDetermined` triggers the
+    /// native macOS Camera TCC prompt (System Settings > Camera has no `+` or drag-and-drop),
+    /// while genuinely `denied` opens System Settings > Privacy & Security > Camera.
+    func requestOrOpenCameraPermission() {
+        statusBannerMessage = nil
+        cameraPermissionTask?.cancel()
+        cameraPermissionTask = nil
+        if RecognizeMeSettingsStore.isMainAppRunning() {
+            cameraPermissionTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let delivered = await RecognizeMeIPC.sendCommandAndWait(
+                    .requestCameraAccess,
+                    extra: [
+                        "source": "prefPane",
+                        "openSettingsIfDenied": "1",
+                    ],
+                    timeoutSeconds: 2.0
+                )
+                guard !Task.isCancelled else { return }
+                self.cameraPermissionTask = nil
+                guard self.isActive else { return }
+                if !delivered {
+                    self.openCameraPrivacySettings()
+                }
+                self.refreshNow()
+            }
+        } else {
+            RecognizeMeSettingsStore.launchMainApp(
+                arguments: ["--request-camera-access", "--open-settings-if-denied"],
+                lastReportedPath: status?.appBundlePath
+            ) { [weak self] ok in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    if !ok {
+                        self.openCameraPrivacySettings()
+                    }
+                    self.refreshNow()
+                }
+            }
+        }
+    }
 
     func openCameraPrivacySettings() {
         RecognizeMeSystemSettingsURLs.open(RecognizeMeSystemSettingsURLs.privacyCamera)

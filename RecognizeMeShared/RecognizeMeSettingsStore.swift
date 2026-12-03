@@ -421,6 +421,7 @@ nonisolated enum RecognizeMeIPC {
 
     enum Command: String, Sendable {
         case openSetup = "openSetup"
+        case requestCameraAccess = "requestCameraAccess"
         case openPasscodeSetup = "openPasscodeSetup"
         case openReenroll = "openReenroll"
         case openAddAlternateFace = "openAddAlternateFace"

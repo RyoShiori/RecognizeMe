@@ -17,11 +17,36 @@ import CoreServices
 import Foundation
 import SwiftUI
 
-// MARK: - CLI Options
+// MARK: - CLI Options & Camera Permission Dispatch Types
+
+private nonisolated enum CameraPermissionRequestSource: String, Sendable {
+    case prefPane
+    case cli
+    case launchArg = "launch_arg"
+    case onboarding
+    case ipc
+
+    init(untrusted raw: String?) {
+        self = raw.flatMap(Self.init(rawValue:)) ?? .ipc
+    }
+}
+
+private nonisolated enum CameraPermissionDeniedAction: Sendable {
+    case openSystemSettings
+    case openSetupWindow
+}
 
 private nonisolated struct AgentLaunchOptions: Sendable {
     var backgroundOnly: Bool = false
     var openSetupOnLaunch: Bool = false
+    var requestCameraAccessOnLaunch: Bool = false
+    var openSettingsIfCameraDeniedOnLaunch: Bool = false
+    /// Internal handoff flag bounding CLI -> LaunchServices delegation depth strictly to 1.
+    var delegatedFromCLI: Bool = false
+
+    var cameraDeniedAction: CameraPermissionDeniedAction {
+        openSettingsIfCameraDeniedOnLaunch ? .openSystemSettings : .openSetupWindow
+    }
     var openPasscodeSetupOnLaunch: Bool = false
     var openEnrollmentOnLaunch: Bool = false
     var openAddAlternateOnLaunch: Bool = false
@@ -63,6 +88,12 @@ private nonisolated struct AgentLaunchOptions: Sendable {
                 opts.backgroundOnly = true
             case "--open-setup":
                 opts.openSetupOnLaunch = true
+            case "--request-camera-access":
+                opts.requestCameraAccessOnLaunch = true
+            case "--open-settings-if-denied":
+                opts.openSettingsIfCameraDeniedOnLaunch = true
+            case "--delegated-from-cli":
+                opts.delegatedFromCLI = true
             case "--open-passcode-setup":
                 opts.openPasscodeSetupOnLaunch = true
             case "--open-enrollment":
@@ -183,6 +214,15 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return
         }
 
+        // When `--request-camera-access` is invoked directly from a shell/Terminal, delegate once to
+        // the LaunchServices-owned app bundle (via IPC or `NSWorkspace.openApplication`) so macOS TCC
+        // attributes the Camera prompt to `ryo.RecognizeMe` instead of Terminal. `--delegated-from-cli`
+        // bounds delegation depth strictly to 1, preventing recursion on exotic launch environments.
+        if options.requestCameraAccessOnLaunch && !options.delegatedFromCLI && Self.isDirectCLILaunch() {
+            runRequestCameraAccessCLIAndExit()
+            return
+        }
+
         #if DEBUG
         if options.step0ProbeMode {
             terminateCompetingInstances()
@@ -239,6 +279,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             || options.openEnrollmentOnLaunch
             || options.openPasscodeSetupOnLaunch
             || options.openSetupOnLaunch
+            || options.requestCameraAccessOnLaunch
 
         if options.checkForUpdatesOnLaunch {
             updater.checkForUpdatesFromUser()
@@ -253,6 +294,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             openSetupWindow(stage: .passcodePrompt(standalone: true))
         } else if options.openSetupOnLaunch {
             openSetupWindowForCurrentReadiness()
+        } else if options.requestCameraAccessOnLaunch {
+            handleRequestCameraAccess(
+                source: .launchArg,
+                deniedAction: options.cameraDeniedAction
+            )
         }
 
         // One-shot install/upgrade finalization runs after `refreshReadinessState()` populates
@@ -376,19 +422,38 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let enabledFlag = envelope.extra["enabled"] == "1"
         let rawUserID = envelope.extra["userID"]
         let rawRole = envelope.extra["role"]
-        return await handleIPCCommand(raw, enabledFlag: enabledFlag, rawUserID: rawUserID, rawRole: rawRole)
+        let source = CameraPermissionRequestSource(untrusted: envelope.extra["source"])
+        let deniedAction: CameraPermissionDeniedAction = (envelope.extra["openSettingsIfDenied"] == "1")
+            ? .openSystemSettings
+            : .openSetupWindow
+        return await handleIPCCommand(
+            raw,
+            enabledFlag: enabledFlag,
+            rawUserID: rawUserID,
+            rawRole: rawRole,
+            source: source,
+            deniedAction: deniedAction
+        )
     }
 
     private func handleIPCCommand(
         _ raw: String,
         enabledFlag: Bool,
         rawUserID: String? = nil,
-        rawRole: String? = nil
+        rawRole: String? = nil,
+        source: CameraPermissionRequestSource = .ipc,
+        deniedAction: CameraPermissionDeniedAction = .openSetupWindow
     ) async -> Bool {
         guard let cmd = RecognizeMeIPC.Command(rawValue: raw), let agent else { return false }
         switch cmd {
         case .openSetup:
             openSetupWindowForCurrentReadiness()
+
+        case .requestCameraAccess:
+            handleRequestCameraAccess(
+                source: source,
+                deniedAction: deniedAction
+            )
 
         case .openPasscodeSetup:
             openSetupWindow(stage: .passcodePrompt(standalone: true))
@@ -710,7 +775,185 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    private static func recordCameraPermissionAudit(
+        agent: LockScreenUnlockAgent,
+        source: CameraPermissionRequestSource,
+        detail: String
+    ) {
+        agent.recordExternalAuditEvent(
+            event: "camera_permission_requested",
+            detail: "source=\(source.rawValue) \(detail)"
+        )
+    }
+
+    private func handleRequestCameraAccess(
+        source: CameraPermissionRequestSource,
+        deniedAction: CameraPermissionDeniedAction
+    ) {
+        guard let agent else { return }
+
+        // Never present interactive TCC dialogs, System Settings, or Setup windows while locked.
+        if agent.isScreenLocked || LockScreenSessionMonitor.queryCGSessionIsLocked() {
+            Self.recordCameraPermissionAudit(agent: agent, source: source, detail: "skipped=screen_locked")
+            return
+        }
+
+        let liveBefore = AgentSystemPermissions.currentCameraAuthorization()
+        agent.permissions.refresh()
+        agent.publishStatusSnapshot(force: true, synchronous: true)
+
+        switch liveBefore {
+        case .authorized:
+            Self.recordCameraPermissionAudit(agent: agent, source: source, detail: "before=authorized after=authorized granted=true")
+
+        case .notDetermined:
+            Task { @MainActor [weak self, weak agent] in
+                guard let self, let agent else { return }
+                guard !agent.isScreenLocked, !LockScreenSessionMonitor.queryCGSessionIsLocked() else {
+                    Self.recordCameraPermissionAudit(agent: agent, source: source, detail: "skipped=screen_locked")
+                    return
+                }
+                if let window = self.setupWindow, window.isVisible {
+                    window.makeKeyAndOrderFront(nil)
+                }
+                let granted = await agent.permissions.requestCameraAccess()
+                await agent.refreshReadinessState(forcePublish: true)
+                Self.recordCameraPermissionAudit(
+                    agent: agent,
+                    source: source,
+                    detail: "before=notDetermined after=\(agent.permissions.cameraState.rawValue) granted=\(granted)"
+                )
+            }
+            return
+
+        case .denied:
+            Self.recordCameraPermissionAudit(agent: agent, source: source, detail: "before=denied after=denied granted=false")
+            switch deniedAction {
+            case .openSystemSettings:
+                agent.permissions.openCameraPrivacySettings()
+            case .openSetupWindow:
+                openSetupWindow(stage: .permissions)
+            }
+
+        case .restricted:
+            Self.recordCameraPermissionAudit(agent: agent, source: source, detail: "before=restricted after=restricted granted=false")
+            // System Settings > Camera cannot override Screen Time / MDM restrictions; show Setup notice.
+            openSetupWindow(stage: .permissions)
+        }
+
+        Task { await agent.refreshReadinessState(forcePublish: true) }
+    }
+
     // MARK: - CLI Utilities (Zero Secrets)
+
+    private func runRequestCameraAccessCLIAndExit() {
+        Task { @MainActor in
+            let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+
+            if hasRunningMatchingBundleInstance(at: bundleURL) {
+                let extra: [String: String] = [
+                    "source": CameraPermissionRequestSource.cli.rawValue,
+                    "openSettingsIfDenied": options.openSettingsIfCameraDeniedOnLaunch ? "1" : "0",
+                ]
+                if await RecognizeMeIPC.sendCommandAndWait(.requestCameraAccess, extra: extra, timeoutSeconds: 2.5) {
+                    emitCameraRequestCLIResultAndExit(
+                        dispatched: true,
+                        method: "ipc",
+                        bundleURL: bundleURL,
+                        snapshot: RecognizeMeSettingsStore.loadStatusSnapshot()
+                    )
+                }
+            }
+
+            guard bundleURL.pathExtension == "app" else {
+                emitCameraRequestCLIResultAndExit(
+                    dispatched: false,
+                    method: "notAnAppBundle",
+                    bundleURL: bundleURL,
+                    snapshot: nil
+                )
+            }
+
+            var launchArgs = ["--request-camera-access", "--delegated-from-cli"]
+            if options.openSettingsIfCameraDeniedOnLaunch {
+                launchArgs.append("--open-settings-if-denied")
+            }
+            let (launched, snapshot) = await launchAppViaLaunchServicesAndAwaitSnapshot(
+                at: bundleURL,
+                arguments: launchArgs
+            )
+            emitCameraRequestCLIResultAndExit(
+                dispatched: launched,
+                method: launched ? "launchServices" : "launchFailed",
+                bundleURL: bundleURL,
+                snapshot: snapshot
+            )
+        }
+    }
+
+    private func hasRunningMatchingBundleInstance(at bundleURL: URL) -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return false }
+        let myPID = getpid()
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains { app in
+            app.processIdentifier != myPID
+                && !app.isTerminated
+                && app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == bundleURL
+        }
+    }
+
+    private func launchAppViaLaunchServicesAndAwaitSnapshot(
+        at bundleURL: URL,
+        arguments: [String]
+    ) async -> (launched: Bool, snapshot: RecognizeMeAgentStatusSnapshot?) {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.arguments = arguments
+        cfg.createsNewApplicationInstance = true
+        cfg.activates = true
+        let launchedApp: NSRunningApplication? = await withCheckedContinuation { continuation in
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { app, _ in
+                continuation.resume(returning: app)
+            }
+        }
+        guard let launchedPID = launchedApp?.processIdentifier else {
+            return (false, nil)
+        }
+
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            if let snap = RecognizeMeSettingsStore.loadStatusSnapshot(),
+               snap.agentPID == launchedPID {
+                return (true, snap)
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return (true, nil)
+    }
+
+    private func emitCameraRequestCLIResultAndExit(
+        dispatched: Bool,
+        method: String,
+        bundleURL: URL,
+        snapshot: RecognizeMeAgentStatusSnapshot?
+    ) -> Never {
+        let reportedState = snapshot?.cameraState ?? (dispatched ? "pending" : "unknown")
+        var payload: [String: Any] = [
+            "dispatched": dispatched,
+            "method": method,
+            "bundlePath": bundleURL.path,
+            "cameraState": reportedState,
+        ]
+        if reportedState == AgentCameraAuthorizationState.denied.rawValue {
+            payload["hint"] = "Camera access is currently denied; run `tccutil reset Camera \(RecognizeMeSharedPaths.appBundleIdentifier)` and retry."
+        } else if reportedState == AgentCameraAuthorizationState.restricted.rawValue {
+            payload["hint"] = "Camera access is restricted by Screen Time or device management policy."
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            print(json)
+        }
+        fflush(stdout)
+        exit(dispatched ? 0 : 1)
+    }
 
     private func runSpaceAuditCLIAndExit() {
         let spaces = SkyLightSpaceBridge.shared.enumerateAllSpaces()
@@ -822,6 +1065,17 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             }
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.025))
         }
+    }
+
+    private static func isDirectCLILaunch() -> Bool {
+        if getppid() != 1 || isatty(STDIN_FILENO) != 0 || isatty(STDOUT_FILENO) != 0 {
+            return true
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let xpcService = env["XPC_SERVICE_NAME"], xpcService.hasPrefix("application.") {
+            return false
+        }
+        return env["TERM"] != nil || env["TERM_PROGRAM"] != nil
     }
 
     private static func wasLaunchedAsLoginItem() -> Bool {

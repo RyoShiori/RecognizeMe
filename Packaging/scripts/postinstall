@@ -3,14 +3,15 @@
 # RecognizeMe PKG postinstall script:
 #   1. Fixes ownership, permissions, and strips quarantine attributes on `/Applications/RecognizeMe.app`
 #      and `/Library/PreferencePanes/RecognizeMe.prefPane`.
-#   2. Refreshes LaunchServices registration so Finder / System Settings always resolve the canonical
-#      `/Applications/RecognizeMe.app` bundle rather than stale DerivedData copies.
+#   2. Refreshes LaunchServices registration as `$CONSOLE_USER` so Finder / System Settings / TCC
+#      always resolve the canonical `/Applications/RecognizeMe.app` bundle rather than stale copies.
 #   3. Reopens System Settings directly onto `RecognizeMe.prefPane` if it was open prior to install.
-#   4. Differentiates fresh install vs upgrade:
-#        - Upgrade (existing `settings.json` or `Vault`): silently relaunches `--background` for one-shot
-#          version-change finalization (`SMAppService` refresh + live agent startup).
-#        - Fresh install: asynchronously opens the guided First-Launch Setup window (`--open-setup`)
-#          in the active console user's GUI session without blocking Installer completion.
+#   4. Differentiates enrolled upgrade vs fresh / incomplete onboarding (after PackageKit finishes
+#      bundle registration & TCC cache refresh):
+#        - Enrolled upgrade (existing template in `Vault/*.enc`): silently relaunches `--background`
+#          for one-shot version-change finalization (`SMAppService` refresh + live agent startup).
+#        - Fresh install or incomplete onboarding (no enrolled template yet): asynchronously opens
+#          the guided First-Launch Setup window (`--open-setup`) in the active console user's GUI session.
 set -u
 
 log() {
@@ -22,21 +23,21 @@ PREFPANE_PATH="/Library/PreferencePanes/RecognizeMe.prefPane"
 REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-# 1. Ownership, permissions, and quarantine cleanup
-if [ -d "$APP_PATH" ]; then
+# 1. Ownership, permissions, and quarantine cleanup (refuse symlink targets)
+if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
     /usr/sbin/chown -R root:wheel "$APP_PATH" || true
     /bin/chmod -R a+rX "$APP_PATH" || true
     /usr/bin/xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
 fi
 
-if [ -d "$PREFPANE_PATH" ]; then
+if [ -d "$PREFPANE_PATH" ] && [ ! -L "$PREFPANE_PATH" ]; then
     /usr/sbin/chown -R root:wheel "$PREFPANE_PATH" || true
     /bin/chmod -R a+rX "$PREFPANE_PATH" || true
     /usr/bin/xattr -dr com.apple.quarantine "$PREFPANE_PATH" >/dev/null 2>&1 || true
 fi
 
 CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
-if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ] || [[ ! "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
     /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
     log "No active GUI console user; skipping session launch."
     exit 0
@@ -44,15 +45,20 @@ fi
 
 CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
 CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
-if [ -z "$CONSOLE_UID" ] || [ -z "$CONSOLE_HOME" ]; then
+if [ -z "$CONSOLE_UID" ] || [[ ! "$CONSOLE_UID" =~ ^[0-9]+$ ]] || [ -z "$CONSOLE_HOME" ] || [ "$CONSOLE_HOME" = "/" ]; then
     /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
     log "Unable to resolve console UID/home; skipping session launch."
     exit 0
 fi
 
-# 2. Refresh LaunchServices DB for the console user so `/Applications/RecognizeMe.app` is canonical.
-if [ -x "$LSREGISTER" ] && [ -d "$APP_PATH" ]; then
-    /bin/launchctl asuser "$CONSOLE_UID" "$LSREGISTER" -f -R -trusted "$APP_PATH" >/dev/null 2>&1 || true
+run_as_console_user() {
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- "$@"
+}
+
+# 2. Immediate LaunchServices refresh as `$CONSOLE_USER` before Step 3 reopens System Settings.
+#    Step 4 refreshes once more after PackageKit finishes touching/registering the bundle & TCC cache.
+if [ -x "$LSREGISTER" ] && [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
+    run_as_console_user "$LSREGISTER" -f -R -trusted "$APP_PATH" >/dev/null 2>&1 || true
 fi
 
 # Ensure no stale prefPane host process lingers before System Settings reloads.
@@ -94,28 +100,62 @@ if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
     SHOULD_REOPEN_SETTINGS=1
 fi
 
-if [ "$SHOULD_REOPEN_SETTINGS" -eq 1 ] && [ -d "$PREFPANE_PATH" ]; then
+if [ "$SHOULD_REOPEN_SETTINGS" -eq 1 ] && [ -d "$PREFPANE_PATH" ] && [ ! -L "$PREFPANE_PATH" ]; then
     if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
         log "System Settings is still running; skipping auto-open to avoid stale pane reuse."
     else
         /bin/sleep 0.25
         log "Reopening System Settings onto $PREFPANE_PATH for user $CONSOLE_USER."
-        /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$PREFPANE_PATH" >/dev/null 2>&1 || true
+        run_as_console_user /usr/bin/open "$PREFPANE_PATH" >/dev/null 2>&1 || true
     fi
 fi
 
-# 4. Fresh install vs Upgrade handoff (detached so Installer completes immediately).
-APP_SUPPORT="$CONSOLE_HOME/Library/Application Support/RecognizeMe"
-if [ -f "$APP_SUPPORT/settings.json" ] || [ -d "$APP_SUPPORT/Vault" ]; then
-    log "Existing configuration detected -> launching RecognizeMe agent silently in background."
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -g -a "$APP_PATH" --args --background >/dev/null 2>&1 || true
-else
-    log "Fresh installation detected -> scheduling RecognizeMe First-Launch Setup window."
-    /usr/bin/nohup /bin/bash -c "
-        /bin/sleep 0.6
-        /bin/launchctl asuser '$CONSOLE_UID' /usr/bin/open -a '$APP_PATH' --args --open-setup
-    " </dev/null >/dev/null 2>&1 &
+# 4. Enrolled upgrade vs fresh / incomplete onboarding handoff (detached so Installer finishes
+#    PackageKit bundle registration & TCC cache reset before RecognizeMe launches).
+#    Check `Vault/*.enc` safely as `$CONSOLE_USER` (never traverse `$HOME` as `root`): `settings.json`
+#    alone is written on first launch even when permissions/onboarding never finished.
+VAULT_DIR="$CONSOLE_HOME/Library/Application Support/RecognizeMe/Vault"
+LAUNCH_MODE="setup"
+if /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- /bin/bash -c '
+    vault="$1"
+    [ -d "$vault" ] && [ ! -L "$vault" ] || exit 1
+    shopt -s nullglob
+    for f in "$vault"/*.enc; do
+        if [ -f "$f" ] && [ ! -L "$f" ]; then
+            exit 0
+        fi
+    done
+    exit 1
+' _ "$VAULT_DIR" >/dev/null 2>&1; then
+    LAUNCH_MODE="background"
 fi
+
+if [ "$LAUNCH_MODE" = "background" ]; then
+    log "Existing enrolled face template detected -> scheduling silent background agent launch."
+else
+    log "No enrolled face template detected -> scheduling RecognizeMe First-Launch Setup window."
+fi
+
+/usr/bin/nohup /bin/bash -c '
+    uid="$1"
+    user="$2"
+    lsreg="$3"
+    app="$4"
+    mode="$5"
+    run_user() {
+        /bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "$user" -- "$@" >/dev/null 2>&1 || true
+    }
+    # Wait for PackageKit to finish post-script bundle registration & installd TCC reset.
+    /bin/sleep 1.8
+    if [ -x "$lsreg" ] && [ -d "$app" ] && [ ! -L "$app" ]; then
+        run_user "$lsreg" -f -R -trusted "$app"
+    fi
+    if [ "$mode" = "background" ]; then
+        run_user /usr/bin/open -g -a "$app" --args --background
+    else
+        run_user /usr/bin/open -a "$app" --args --open-setup
+    fi
+' _ "$CONSOLE_UID" "$CONSOLE_USER" "$LSREGISTER" "$APP_PATH" "$LAUNCH_MODE" </dev/null >/dev/null 2>&1 &
 
 log "Postinstall complete."
 exit 0

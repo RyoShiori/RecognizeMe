@@ -229,11 +229,19 @@ private struct FirstLaunchPermissionsView: View {
     let onCancel: () -> Void
 
     @State private var showFinderHelper: Bool = false
+    @State private var didCopyCameraResetCommand: Bool = false
+    @State private var copyFeedbackTask: Task<Void, Never>? = nil
     @State private var didPromptAccessibilityOnce: Bool = false
     @State private var didAutoAdvance: Bool = false
     @State private var isViewVisible: Bool = false
     @State private var startedIncomplete: Bool = false
     @State private var measuredFormHeight: CGFloat = 152
+
+    private var hasPermissionFooterHelper: Bool {
+        agent.permissions.cameraState == .restricted
+            || agent.permissions.cameraState == .denied
+            || (showFinderHelper && !accessibilityReady)
+    }
 
     private var cameraReady: Bool {
         agent.permissions.cameraState.isGranted
@@ -283,16 +291,40 @@ private struct FirstLaunchPermissionsView: View {
                         loginItemApprovalRow
                     }
                 } footer: {
-                    if showFinderHelper && !accessibilityReady {
-                        HStack(spacing: 2) {
-                            Text(L10n.string("setup.permissions.accessibility.finderHintPrefix"))
-                                .foregroundStyle(.secondary)
-                            Button(L10n.string("setup.permissions.accessibility.revealInFinderLink")) {
-                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    if hasPermissionFooterHelper {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if agent.permissions.cameraState == .restricted {
+                                Text(L10n.string("setup.permissions.camera.restrictedHint"))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if agent.permissions.cameraState == .denied {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(L10n.string("setup.permissions.camera.deniedRecoveryHint"))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button(
+                                        didCopyCameraResetCommand
+                                            ? L10n.string("setup.permissions.camera.copiedResetCommandButton")
+                                            : L10n.string("setup.permissions.camera.copyResetCommandButton")
+                                    ) {
+                                        copyCameraResetCommand()
+                                    }
+                                    .buttonStyle(.link)
+                                }
                             }
-                            .buttonStyle(.link)
-                            Text(L10n.string("setup.permissions.accessibility.finderHintSuffix"))
-                                .foregroundStyle(.secondary)
+
+                            if showFinderHelper && !accessibilityReady {
+                                HStack(spacing: 2) {
+                                    Text(L10n.string("setup.permissions.accessibility.finderHintPrefix"))
+                                        .foregroundStyle(.secondary)
+                                    Button(L10n.string("setup.permissions.accessibility.revealInFinderLink")) {
+                                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                                    }
+                                    .buttonStyle(.link)
+                                    Text(L10n.string("setup.permissions.accessibility.finderHintSuffix"))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         .font(.system(size: 11.5))
                         .padding(.top, 2)
@@ -359,6 +391,8 @@ private struct FirstLaunchPermissionsView: View {
         }
         .onDisappear {
             isViewVisible = false
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
         .task(id: shouldPollReadiness) {
             guard shouldPollReadiness else { return }
@@ -367,6 +401,13 @@ private struct FirstLaunchPermissionsView: View {
                 guard !Task.isCancelled else { break }
                 await agent.refreshReadinessState()
                 checkAutoAdvanceIfAppropriate()
+            }
+        }
+        .onChange(of: agent.permissions.cameraState) { _, newState in
+            if newState != .denied {
+                didCopyCameraResetCommand = false
+                copyFeedbackTask?.cancel()
+                copyFeedbackTask = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -415,12 +456,17 @@ private struct FirstLaunchPermissionsView: View {
             } else if agent.permissions.cameraState == .notDetermined {
                 Button(L10n.string("setup.permissions.camera.allowButton")) {
                     Task {
-                        _ = await agent.permissions.requestCameraAccess()
-                        await agent.refreshReadinessState()
+                        let granted = await agent.permissions.requestCameraAccess()
+                        await agent.refreshReadinessState(forcePublish: true)
+                        agent.recordExternalAuditEvent(
+                            event: "camera_permission_requested",
+                            detail: "source=onboarding before=notDetermined after=\(agent.permissions.cameraState.rawValue) granted=\(granted)"
+                        )
                         checkAutoAdvanceIfAppropriate()
                     }
                 }
                 .buttonStyle(.bordered)
+                .disabled(agent.permissions.isRequestingCameraAccess)
             } else {
                 Button(L10n.string("setup.accessibility.openSettingsButton")) {
                     agent.permissions.openCameraPrivacySettings()
@@ -497,6 +543,21 @@ private struct FirstLaunchPermissionsView: View {
             .buttonStyle(.bordered)
         }
         .padding(.vertical, 3)
+    }
+
+    private func copyCameraResetCommand() {
+        let cmd = "tccutil reset Camera \(RecognizeMeSharedPaths.appBundleIdentifier)"
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(cmd, forType: .string)
+        didCopyCameraResetCommand = true
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            didCopyCameraResetCommand = false
+            copyFeedbackTask = nil
+        }
     }
 
     private var allowedStatusLabel: some View {

@@ -40426,6 +40426,986 @@
         }
       }
     },
+    "setup.permissions.camera.copiedResetCommandButton" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تم النسخ"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiat"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zkopírováno"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopieret"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiert"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αντιγράφηκε"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copied"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiado"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiado"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopioitu"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copié"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copié"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "הועתק"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कॉपी किया गया"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopirano"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Másolva"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disalin"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiato"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コピーしました"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "복사됨"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disalin"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiert"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gekopieerd"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skopiowano"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiado"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiado"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiat"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скопировано"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skopírované"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopirano"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopierat"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "คัดลอกแล้ว"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopyalandı"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скопійовано"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã sao chép"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拷貝"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拷贝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拷貝"
+          }
+        }
+      }
+    },
+    "setup.permissions.camera.copyResetCommandButton" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "نسخ الأمر"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia l’ordre"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopírovat příkaz"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopier kommando"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Befehl kopieren"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αντιγραφή εντολής"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Command"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Command"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Command"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiar comando"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiar comando"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopioi komento"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copier la commande"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copier la commande"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "העתקת פקודה"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कमांड कॉपी करें"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiraj naredbu"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parancs másolása"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salin Perintah"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia comando"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コマンドをコピー"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "명령 복사"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salin Perintah"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopier kommando"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopieer commando"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiuj polecenie"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiar Comando"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiar comando"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiază comanda"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скопировать команду"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopírovať príkaz"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiraj ukaz"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiera kommando"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "คัดลอกคำสั่ง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Komutu Kopyala"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скопіювати команду"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sao chép lệnh"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷貝指令"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷贝命令"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷貝指令"
+          }
+        }
+      }
+    },
+    "setup.permissions.camera.deniedRecoveryHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إذا لم يظهر RecognizeMe ضمن «الكاميرا» في «إعدادات النظام»، شغّل «tccutil reset Camera ryo.RecognizeMe» في «الوحدة الطرفية»، ثم عد إلى هنا وانقر على «السماح»."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si RecognizeMe no apareix a “Càmera” dins de “Configuració del Sistema”, executa “tccutil reset Camera ryo.RecognizeMe” al Terminal i torna aquí per fer clic a “Permet”."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pokud se RecognizeMe nezobrazuje v části „Kamera“ v Nastavení systému, spusťte v Terminálu příkaz „tccutil reset Camera ryo.RecognizeMe“ a poté se sem vraťte a klikněte na „Povolit“."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hvis RecognizeMe ikke vises under “Kamera” i “Systemindstillinger”, skal du køre “tccutil reset Camera ryo.RecognizeMe” i Terminal og derefter vende tilbage hertil og klikke på “Tillad”."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn RecognizeMe nicht unter „Kamera“ in den „Systemeinstellungen“ erscheint, führe „tccutil reset Camera ryo.RecognizeMe“ im Terminal aus und klicke dann hier auf „Erlauben“."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αν το RecognizeMe δεν εμφανίζεται στην ενότητα «Κάμερα» στις «Ρυθμίσεις συστήματος», εκτελέστε «tccutil reset Camera ryo.RecognizeMe» στο Τερματικό και επιστρέψτε εδώ για να κάνετε κλικ στο «Να επιτρέπεται»."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If RecognizeMe doesn’t appear under Camera in System Settings, run “tccutil reset Camera ryo.RecognizeMe” in Terminal, then return here and click Allow."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If RecognizeMe doesn’t appear under Camera in System Settings, run “tccutil reset Camera ryo.RecognizeMe” in Terminal, then return here and click Allow."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If RecognizeMe doesn’t appear under Camera in System Settings, run “tccutil reset Camera ryo.RecognizeMe” in Terminal, then return here and click Allow."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si RecognizeMe no aparece en “Cámara” dentro de “Ajustes del Sistema”, ejecuta “tccutil reset Camera ryo.RecognizeMe” en Terminal y vuelve aquí para hacer clic en “Permitir”."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si RecognizeMe no aparece en “Cámara” dentro de “Configuración del Sistema”, ejecuta “tccutil reset Camera ryo.RecognizeMe” en Terminal y regresa aquí para hacer clic en “Permitir”."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jos RecognizeMe ei näy Järjestelmäasetusten Kamera-luettelossa, suorita Päätteessä ”tccutil reset Camera ryo.RecognizeMe”, palaa sitten tähän ja klikkaa ”Salli”."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si RecognizeMe n’apparaît pas dans « Caméra » des « Réglages Système », exécutez « tccutil reset Camera ryo.RecognizeMe » dans Terminal, puis revenez ici et cliquez sur « Autoriser »."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si RecognizeMe n’apparaît pas dans « Caméra » des « Réglages système », exécutez « tccutil reset Camera ryo.RecognizeMe » dans Terminal, puis revenez ici et cliquez sur « Autoriser »."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "אם RecognizeMe לא מופיע תחת ״מצלמה״ ב״הגדרות המערכת״, יש להריץ ״tccutil reset Camera ryo.RecognizeMe״ ב״מסוף״, ואז לחזור לכאן וללחוץ על ״אפשר״."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "यदि “सिस्टम सेटिंग” के “कैमरा” में RecognizeMe दिखाई न दे, तो टर्मिनल में “tccutil reset Camera ryo.RecognizeMe” चलाएँ, फिर यहाँ वापस आकर “अनुमति दें” पर क्लिक करें।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ako se RecognizeMe ne prikazuje pod „Kamera” u „Postavke sustava”, pokrenite „tccutil reset Camera ryo.RecognizeMe” u Terminalu, a zatim se vratite ovdje i kliknite „Dopusti”."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ha a RecognizeMe nem jelenik meg a „Rendszerbeállítások” „Kamera” listájában, futtassa a „tccutil reset Camera ryo.RecognizeMe” parancsot a Terminalban, majd térjen vissza ide, és kattintson az „Engedélyezés” gombra."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jika RecognizeMe tidak muncul di “Kamera” pada “Pengaturan Sistem”, jalankan “tccutil reset Camera ryo.RecognizeMe” di Terminal, lalu kembali ke sini dan klik “Izinkan”."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se RecognizeMe non appare in “Fotocamera” in “Impostazioni di Sistema”, esegui “tccutil reset Camera ryo.RecognizeMe” in Terminale, poi torna qui e fai clic su “Consenti”."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「システム設定」の「カメラ」にRecognizeMeが表示されない場合は、ターミナルで「tccutil reset Camera ryo.RecognizeMe」を実行してからここに戻り、「許可」をクリックしてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“시스템 설정”의 “카메라”에 RecognizeMe가 표시되지 않으면 터미널에서 “tccutil reset Camera ryo.RecognizeMe”를 실행한 다음 여기로 돌아와 “허용”을 클릭하십시오."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jika RecognizeMe tidak dipaparkan di bawah “Kamera” dalam “Seting Sistem”, jalankan “tccutil reset Camera ryo.RecognizeMe” dalam Terminal, kemudian kembali ke sini dan klik “Benarkan”."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hvis RecognizeMe ikke vises under «Kamera» i «Systeminnstillinger», kjører du «tccutil reset Camera ryo.RecognizeMe» i Terminal og kommer tilbake hit for å klikke på «Tillat»."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Als RecognizeMe niet wordt weergegeven onder ‘Camera’ in ‘Systeeminstellingen’, voer je ‘tccutil reset Camera ryo.RecognizeMe’ uit in Terminal en kom je hier terug om op ‘Sta toe’ te klikken."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeśli aplikacja RecognizeMe nie jest widoczna w sekcji „Kamera” w Ustawieniach systemowych, uruchom polecenie „tccutil reset Camera ryo.RecognizeMe” w Terminalu, a następnie wróć tutaj i kliknij „Zezwól”."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se o RecognizeMe não aparecer em “Câmera” nos “Ajustes do Sistema”, execute “tccutil reset Camera ryo.RecognizeMe” no Terminal e volte aqui para clicar em “Permitir”."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se o RecognizeMe não aparecer em “Câmara” nas “Definições do Sistema”, execute “tccutil reset Camera ryo.RecognizeMe” no Terminal e regresse aqui para clicar em “Permitir”."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dacă RecognizeMe nu apare la „Cameră” în „Configurări sistem”, rulați „tccutil reset Camera ryo.RecognizeMe” în Terminal, apoi reveniți aici și faceți clic pe „Permite”."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если RecognizeMe не отображается в разделе «Камера» в «Системных настройках», выполните «tccutil reset Camera ryo.RecognizeMe» в Терминале, затем вернитесь сюда и нажмите «Разрешить»."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ak sa RecognizeMe nezobrazuje v časti „Kamera“ v Systémových nastaveniach, spustite v Termináli príkaz „tccutil reset Camera ryo.RecognizeMe“, potom sa vráťte sem a kliknite na „Povoliť“."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Če se RecognizeMe ne prikaže pod »Kamera« v »Nastavitve sistema«, zaženite »tccutil reset Camera ryo.RecognizeMe« v Terminalu, nato se vrnite sem in kliknite »Dovoli«."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Om RecognizeMe inte visas under ”Kamera” i ”Systeminställningar” kör du ”tccutil reset Camera ryo.RecognizeMe” i Terminal och återvänder sedan hit och klickar på ”Tillåt”."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "หาก RecognizeMe ไม่แสดงใน “กล้อง” ภายใต้ “การตั้งค่าระบบ” ให้รัน “tccutil reset Camera ryo.RecognizeMe” ในเทอร์มินัล แล้วกลับมาที่นี่และคลิก “อนุญาต”"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe, “Sistem Ayarları” altındaki “Kamera” listesinde görünmüyorsa Terminal’de “tccutil reset Camera ryo.RecognizeMe” komutunu çalıştırın, ardından buraya dönüp “İzin Ver”i tıklayın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Якщо RecognizeMe не відображається в розділі «Камера» у «Системних параметрах», виконайте «tccutil reset Camera ryo.RecognizeMe» у Терміналі, а потім поверніться сюди й натисніть «Дозволити»."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nếu RecognizeMe không xuất hiện trong mục “Camera” của “Cài đặt hệ thống”, hãy chạy “tccutil reset Camera ryo.RecognizeMe” trong Terminal, sau đó quay lại đây và bấm “Cho phép”."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果 RecognizeMe 未出現在「系統設定」的「相機」列表中，請在「終端機」執行「tccutil reset Camera ryo.RecognizeMe」，然後返回此處點按「允許」。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果在“系统设置”的“摄像头”列表中未看到 RecognizeMe，请在“终端”运行“tccutil reset Camera ryo.RecognizeMe”，然后返回此处点击“允许”。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果在「系統設定」的「相機」列表中未看到 RecognizeMe，請在「終端機」執行「tccutil reset Camera ryo.RecognizeMe」，然後返回此處按一下「允許」。"
+          }
+        }
+      }
+    },
+    "setup.permissions.camera.restrictedHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الوصول إلى الكاميرا مقيّد بواسطة «مدة استخدام الجهاز» أو ملف تعريف إدارة الجهاز على هذا Mac."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’accés a la càmera està restringit per “Temps d’ús” o un perfil de gestió del dispositiu en aquest Mac."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Přístup ke kameře je na tomto Macu omezen funkcí Čas u obrazovky nebo profilem správy zařízení."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kameraadgang er begrænset af Skærmtid eller en enhedsadministrationsprofil på denne Mac."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Kamerazugriff wird auf diesem Mac durch „Bildschirmzeit“ oder ein Geräteverwaltungsprofil eingeschränkt."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Η πρόσβαση στην κάμερα περιορίζεται από τον Χρόνο επί οθόνης ή από ένα προφίλ διαχείρισης συσκευής σε αυτό το Mac."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera access is restricted by Screen Time or a device management profile on this Mac."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera access is restricted by Screen Time or a device management profile on this Mac."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera access is restricted by Screen Time or a device management profile on this Mac."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El acceso a la cámara está restringido por “Tiempo de uso” o un perfil de gestión de dispositivos en este Mac."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El acceso a la cámara está restringido por “Tiempo en pantalla” o un perfil de administración de dispositivos en esta Mac."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kameran käyttöä on rajoitettu tämän Macin Ruutuajassa tai laitehallintaprofiilissa."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’accès à la caméra est restreint par « Temps d’écran » ou un profil de gestion de l’appareil sur ce Mac."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’accès à la caméra est restreint par « Temps d’écran » ou un profil de gestion de l’appareil sur ce Mac."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "הגישה למצלמה מוגבלת על ידי ״זמן מסך״ או פרופיל ניהול מכשיר ב-Mac זה."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इस Mac पर कैमरा ऐक्सेस स्क्रीन टाइम या डिवाइस प्रबंधन प्रोफ़ाइल द्वारा प्रतिबंधित है।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pristup kameri ograničen je Vremenom uporabe zaslona ili profilom za upravljanje uređajem na ovom Macu."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A kamerához való hozzáférést a Képernyőidő vagy egy eszközkezelési profil korlátozza ezen a Macen."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Akses kamera dibatasi oleh Durasi Layar atau profil manajemen perangkat di Mac ini."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’accesso alla fotocamera è limitato da “Tempo di utilizzo” o da un profilo di gestione del dispositivo su questo Mac."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このMacでは、スクリーンタイムまたはデバイス管理プロファイルによってカメラへのアクセスが制限されています。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 Mac에서는 스크린 타임 또는 기기 관리 프로필에 의해 카메라 접근이 제한되어 있습니다."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Akses kamera dihadkan oleh Masa Skrin atau profil pengurusan peranti pada Mac ini."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kameratilgang er begrenset av Skjermtid eller en enhetsadministrasjonsprofil på denne Macen."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toegang tot de camera wordt beperkt door Schermtijd of een apparaatbeheerprofiel op deze Mac."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dostęp do kamery jest ograniczony przez Czas przed ekranem lub profil zarządzania urządzeniem na tym Macu."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O acesso à câmera está restrito pelo Tempo de Uso ou por um perfil de gerenciamento de dispositivo neste Mac."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O acesso à câmara está restringido pelo Tempo de ecrã ou por um perfil de gestão de dispositivos neste Mac."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accesul la cameră este restricționat de Timp de utilizare sau de un profil de gestionare a dispozitivului pe acest Mac."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Доступ к камере ограничен функцией «Экранное время» или профилем управления устройством на этом Mac."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prístup ku kamere je na tomto Macu obmedzený funkciou Čas pred obrazovkou alebo profilom správy zariadenia."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dostop do kamere je v tem Macu omejen s funkcijo Čas uporabe ali profilom za upravljanje naprave."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kameraåtkomst begränsas av Skärmtid eller en enhetshanteringsprofil på den här Mac-datorn."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "การเข้าถึงกล้องถูกจำกัดโดยเวลาหน้าจอหรือโปรไฟล์การจัดการอุปกรณ์บน Mac เครื่องนี้"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu Mac’te kamera erişimi Ekran Süresi veya bir aygıt yönetimi profili tarafından kısıtlanmıştır."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Доступ до камери обмежено Екранним часом або профілем керування пристроєм на цьому Mac."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quyền truy cập camera bị giới hạn bởi Thời gian sử dụng hoặc cấu hình quản lý thiết bị trên máy Mac này."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 Mac 的相機取用權限受「螢幕使用時間」或裝置管理描述檔限制。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 Mac 上的摄像头访问权限受“屏幕使用时间”或设备管理描述文件限制。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 Mac 上的相機取用權限受「螢幕使用時間」或裝置管理描述檔限制。"
+          }
+        }
+      }
+    },
     "setup.permissions.camera.subtitle" : {
       "extractionState" : "manual",
       "localizations" : {
