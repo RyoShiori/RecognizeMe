@@ -8,6 +8,9 @@
   </p>
   <h1 align="center">RecognizeMe</h1>
   <p><a href="README.md">English</a> | 简体中文</p>
+  <p>
+    <a href="https://trendshift.io/repositories/392214?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-392214" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392214/daily?language=Swift" alt="RyouDYFZ%2FRecognizeMe | Trendshift" width="250" height="55"/></a>
+  </p>
 </div>
 
 RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别应用。
