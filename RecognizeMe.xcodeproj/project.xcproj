@@ -110,6 +110,21 @@
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "script",
+          "name": "Verify Compiled Localization Tables",
+          "input-paths": [
+            "$(SRCROOT)/Tools/verify_localization.py",
+            "$(SRCROOT)/RecognizeMeShared/Localizable.xcstrings",
+            "$(SRCROOT)/RecognizeMe/InfoPlist.xcstrings",
+            "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)",
+          ],
+          "output-paths": [
+            "$(DERIVED_FILE_DIR)/localization_bundle_verified.stamp",
+          ],
+          "shell": "/bin/bash",
+          "script": "/usr/bin/python3 \"$SRCROOT/Tools/verify_localization.py\" --skip-source-checks --verify-bundle \"$TARGET_BUILD_DIR/$WRAPPER_NAME\" --stamp \"$DERIVED_FILE_DIR/localization_bundle_verified.stamp\"\n",
+        },
       ],
       "package-product-members": [
         {
@@ -165,6 +180,20 @@
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "script",
+          "name": "Verify Compiled Localization Tables",
+          "input-paths": [
+            "$(SRCROOT)/Tools/verify_localization.py",
+            "$(SRCROOT)/RecognizeMeShared/Localizable.xcstrings",
+            "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)",
+          ],
+          "output-paths": [
+            "$(DERIVED_FILE_DIR)/localization_bundle_verified.stamp",
+          ],
+          "shell": "/bin/bash",
+          "script": "/usr/bin/python3 \"$SRCROOT/Tools/verify_localization.py\" --skip-source-checks --verify-bundle \"$TARGET_BUILD_DIR/$WRAPPER_NAME\" --stamp \"$DERIVED_FILE_DIR/localization_bundle_verified.stamp\"\n",
+        },
       ],
       "build-settings": {
         "ARCHS": "arm64 arm64e",
@@ -266,6 +295,7 @@
     "MTL_FAST_MATH": "YES",
     "ONLY_ACTIVE_ARCH[config=Debug]": "YES",
     "SDKROOT": "macosx",
+    "STRINGS_FILE_OUTPUT_ENCODING": "binary",
     "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG $(inherited)",
     "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
     "SWIFT_EMIT_LOC_STRINGS": "NO",

@@ -53,10 +53,13 @@ nonisolated struct AppLocaleOverride: Equatable, Hashable, Sendable {
 nonisolated enum L10n {
     private final class BundleAnchor {}
 
-    /// The bundle owning the compiled `Localizable.loctable` for the current target
-    /// (`RecognizeMe.app` or `RecognizeMe.prefPane`).
+    private static let tableName = "Localizable"
+    private static let missingValueSentinel = "\u{0000}__RECOGNIZEME_L10N_MISS__\u{0000}"
+
+    /// The code-signed bundle owning the compiled `Localizable.strings` / `Localizable.loctable`
+    /// for the current target (`RecognizeMe.app` or `RecognizeMe.prefPane`).
     static let bundle: Bundle = Bundle(for: BundleAnchor.self)
-    private static let bundleDescription: LocalizedStringResource.BundleDescription = .atURL(bundle.bundleURL)
+    private static let bundleDescription: LocalizedStringResource.BundleDescription = .forClass(BundleAnchor.self)
 
     /// Optional process-wide override from `RECOGNIZEME_LOCALE` (Debug builds only).
     static let environmentLocaleOverride: AppLocaleOverride? = {
@@ -70,7 +73,10 @@ nonisolated enum L10n {
         #endif
     }()
 
-    private static let supportedLocalizations: [String] = bundle.localizations.filter { $0 != "Base" }
+    private static let supportedLocalizations: [String] = {
+        var seen = Set<String>()
+        return bundle.localizations.filter { $0 != "Base" && seen.insert($0).inserted }
+    }()
     private static let cachedPreferredLocale = Mutex<Locale?>(nil)
     private static let localeChangeObserverInstalled: Bool = {
         NotificationCenter.default.addObserver(
@@ -106,11 +112,48 @@ nonisolated enum L10n {
     private static func string(_ key: String, locale targetLocale: Locale) -> String {
         let resource = LocalizedStringResource(
             String.LocalizationValue(stringLiteral: key),
-            table: "Localizable",
+            table: tableName,
             locale: targetLocale,
             bundle: bundleDescription
         )
-        return String(localized: resource)
+        let primary = String(localized: resource)
+        if primary != key && !primary.isEmpty {
+            return primary
+        }
+        // Sealed in-bundle fallback via matched `.lproj` (then `en.lproj`) — never leaves `L10n.bundle`.
+        return lookupInOwnLproj(key, locale: targetLocale) ?? primary
+    }
+
+    private static func lookupInOwnLproj(_ key: String, locale targetLocale: Locale) -> String? {
+        var candidateLocs: [String] = []
+        if !supportedLocalizations.isEmpty {
+            let matched = Bundle.preferredLocalizations(
+                from: supportedLocalizations,
+                forPreferences: [targetLocale.identifier]
+            )
+            for loc in matched where !candidateLocs.contains(loc) {
+                candidateLocs.append(loc)
+            }
+        }
+        for fallback in [targetLocale.identifier, "en"] where !candidateLocs.contains(fallback) {
+            candidateLocs.append(fallback)
+        }
+
+        for loc in candidateLocs {
+            guard let lprojPath = bundle.path(forResource: loc, ofType: "lproj"),
+                  let lprojBundle = Bundle(path: lprojPath) else {
+                continue
+            }
+            let value = lprojBundle.localizedString(
+                forKey: key,
+                value: missingValueSentinel,
+                table: tableName
+            )
+            if value != missingValueSentinel && value != key && !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func resolvedTargetLocale(override: AppLocaleOverride?) -> Locale {

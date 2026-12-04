@@ -13,15 +13,31 @@ Checks:
   2. Project configuration parity:
      - `RecognizeMe.xcodeproj/project.xcproj` and `Packaging/RecognizeMeSettings-Info.plist`
        declare all 40 languages.
+     - `RecognizeMe.xcodeproj/project.xcproj` sets `STRINGS_FILE_OUTPUT_ENCODING = binary`
+       so Xcode never ships UTF-16LE XML `.strings` files with mismatched `encoding="UTF-8"`.
   3. Key cross-reference integrity & source-side literal hygiene:
      - 0 missing keys referenced in Swift; 0 unused/orphan keys in `Localizable.xcstrings`.
      - 0 `loc(en, zh)` helpers, 0 hardcoded user-visible UI literals, 0 non-comment CJK literals.
+  4. Compiled bundle verification (`--verify-bundle <path>`, optional `--runtime-check`):
+     - Every target bundle (`RecognizeMe.app`, `RecognizeMe.prefPane`) contains compiled
+       `Localizable` tables (`<lang>.lproj/Localizable.strings` or `Localizable.loctable`)
+       for all 40 languages in valid Apple binary property list (`bplist00`) format.
+     - Every compiled table parses strictly via `plistlib.loads`, contains 100% of keys
+       from `Localizable.xcstrings`, and has zero missing, empty, or raw-key (`val == key`) entries.
+     - `.app` bundles additionally contain valid `bplist00` `InfoPlist` tables for all 40 languages.
+     - With `--runtime-check`, macOS `Foundation` (`LocalizedStringResource` + `Bundle`) resolves
+       all keys for `en` and `zh-Hans` (and enrollment keys across all 40 languages) with 0 raw keys.
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import plistlib
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -119,6 +135,9 @@ def verify_project_localizations():
         if sorted(proj_langs) != REQUIRED_LANGS:
             fail(f"project.xcproj: supported langs mismatch (missing={sorted(set(REQUIRED_LANGS)-proj_langs)}, extra={sorted(proj_langs-set(REQUIRED_LANGS))})")
 
+    if not re.search(r'"STRINGS_FILE_OUTPUT_ENCODING"\s*:\s*"binary"', proj_text):
+        fail('project.xcproj: must set "STRINGS_FILE_OUTPUT_ENCODING": "binary" to prevent UTF-16LE XML with encoding="UTF-8" mismatch')
+
     plist_data = plistlib.loads(PREFPANE_PLIST_PATH.read_bytes())
     plist_langs = sorted(plist_data.get("CFBundleLocalizations") or [])
     if plist_langs != REQUIRED_LANGS:
@@ -213,17 +232,312 @@ def verify_swift_sources(catalog_keys: set[str]):
     print(f"Swift sources scanned: {len(swift_files)} files, {len(used_keys)}/{len(catalog_keys)} keys referenced")
 
 
-def main() -> int:
-    localizable_keys = verify_catalog(
-        LOCALIZABLE_PATH,
-        enforce_semantic_key=True,
+def load_expected_translations(path: Path, *, enforce_semantic_key: bool) -> dict[str, dict[str, str]]:
+    """Returns `{lang: {key: expected_value}}` from an `.xcstrings` catalog."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    strings = data.get("strings", {})
+    by_lang: dict[str, dict[str, str]] = {lang: {} for lang in REQUIRED_LANGS}
+    for key, meta in strings.items():
+        if not enforce_semantic_key and meta.get("extractionState") == "extracted_with_value":
+            continue
+        locs = meta.get("localizations") or {}
+        for lang in REQUIRED_LANGS:
+            val = ((locs.get(lang) or {}).get("stringUnit") or {}).get("value", "")
+            by_lang[lang][key] = val
+    return by_lang
+
+
+def _parse_strict_binary_plist(file_path: Path, label: str) -> dict | None:
+    if not file_path.is_file():
+        fail(f"{label}: missing file {file_path}")
+        return None
+    raw = file_path.read_bytes()
+    if len(raw) == 0:
+        fail(f"{label}: empty file {file_path}")
+        return None
+    if not raw.startswith(b"bplist00"):
+        bom = raw[:4].hex()
+        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            fail(
+                f"{label}: {file_path.name} is UTF-16 (header={bom}) instead of Apple binary property list (bplist00); "
+                f'set STRINGS_FILE_OUTPUT_ENCODING="binary" to avoid XML encoding="UTF-8" mismatch on macOS'
+            )
+        else:
+            fail(f"{label}: {file_path.name} is not a binary property list (header={bom}; expected bplist00)")
+        return None
+    try:
+        parsed = plistlib.loads(raw)
+    except Exception as exc:
+        fail(f"{label}: plistlib failed to parse {file_path.name}: {exc}")
+        return None
+    if not isinstance(parsed, dict):
+        fail(f"{label}: expected dictionary in {file_path.name}, got {type(parsed).__name__}")
+        return None
+    return parsed
+
+
+def _verify_compiled_table(
+    bundle_path: Path,
+    table_name: str,
+    expected_by_lang: dict[str, dict[str, str]],
+    *,
+    forbid_raw_key_values: bool,
+) -> int:
+    resources_dir = bundle_path / "Contents" / "Resources"
+    bundle_label = bundle_path.name
+    loctable_path = resources_dir / f"{table_name}.loctable"
+
+    verified_units = 0
+    if loctable_path.is_file():
+        loctable = _parse_strict_binary_plist(loctable_path, f"{bundle_label}/{table_name}.loctable")
+        if loctable is None:
+            return 0
+        for lang in REQUIRED_LANGS:
+            table = loctable.get(lang)
+            if not isinstance(table, dict):
+                fail(f"{bundle_label}/{table_name}.loctable: missing language '{lang}'")
+                continue
+            expected = expected_by_lang[lang]
+            for key, exp_val in expected.items():
+                actual = table.get(key)
+                if not isinstance(actual, str) or not actual:
+                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: missing or empty value")
+                elif forbid_raw_key_values and actual == key:
+                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value equals raw key")
+                elif actual != exp_val:
+                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value mismatch ({actual!r} != {exp_val!r})")
+                else:
+                    verified_units += 1
+        return verified_units
+
+    for lang in REQUIRED_LANGS:
+        strings_path = resources_dir / f"{lang}.lproj" / f"{table_name}.strings"
+        table = _parse_strict_binary_plist(strings_path, f"{bundle_label}/{lang}.lproj/{table_name}.strings")
+        if table is None:
+            continue
+        expected = expected_by_lang[lang]
+        for key, exp_val in expected.items():
+            actual = table.get(key)
+            if not isinstance(actual, str) or not actual:
+                fail(f"{bundle_label}/{lang}.lproj/{table_name}.strings[{key}]: missing or empty value")
+            elif forbid_raw_key_values and actual == key:
+                fail(f"{bundle_label}/{lang}.lproj/{table_name}.strings[{key}]: value equals raw key")
+            elif actual != exp_val:
+                fail(f"{bundle_label}/{lang}.lproj/{table_name}.strings[{key}]: value mismatch ({actual!r} != {exp_val!r})")
+            else:
+                verified_units += 1
+    return verified_units
+
+
+def verify_compiled_bundle(
+    bundle_path: Path,
+    localizable_expected: dict[str, dict[str, str]],
+    infoplist_expected: dict[str, dict[str, str]],
+) -> None:
+    if not bundle_path.is_dir():
+        fail(f"Bundle not found: {bundle_path}")
+        return
+    resources_dir = bundle_path / "Contents" / "Resources"
+    if not resources_dir.is_dir():
+        fail(f"{bundle_path.name}: missing Contents/Resources directory")
+        return
+
+    loc_units = _verify_compiled_table(
+        bundle_path,
+        "Localizable",
+        localizable_expected,
+        forbid_raw_key_values=True,
     )
-    verify_catalog(
-        INFOPLIST_PATH,
-        enforce_semantic_key=False,
+    info_summary = ""
+    if bundle_path.suffix == ".app":
+        info_units = _verify_compiled_table(
+            bundle_path,
+            "InfoPlist",
+            infoplist_expected,
+            forbid_raw_key_values=False,
+        )
+        info_summary = f", InfoPlist={info_units} units"
+
+    print(f"Compiled bundle verified: {bundle_path.name} (Localizable={loc_units} bplist00 units{info_summary})")
+
+
+def verify_runtime_bundle_lookup(
+    bundle_paths: list[Path],
+    localizable_expected: dict[str, dict[str, str]],
+) -> None:
+    """Verifies actual macOS Foundation (`LocalizedStringResource` + `Bundle`) resolution on compiled bundles."""
+    smoke_keys = [
+        "enroll.tutorial.welcome.title",
+        "enroll.tutorial.welcome.alternateTitle",
+        "enroll.tutorial.welcome.alternateMessage",
+        "enroll.tutorial.welcome.primaryButton",
+        "enroll.tutorial.welcome.secondaryButton",
+        "enroll.tutorial.howToSetUp.title",
+        "enroll.tutorial.howToSetUp.message",
+        "enroll.tutorial.howToSetUp.primaryButton",
+        "enroll.waiting.status",
+        "enroll.feedback.noFaceDetected.title",
+        "enroll.feedback.noFaceDetected.subtitle",
+        "pane.face.addFace",
+        "pane.face.addAlternateFace",
+    ]
+    payload = {
+        "bundles": [str(p.resolve()) for p in bundle_paths],
+        "fullLocales": {
+            "en": localizable_expected["en"],
+            "zh-Hans": localizable_expected["zh-Hans"],
+        },
+        "allLangSmoke": {
+            lang: {k: localizable_expected[lang][k] for k in smoke_keys}
+            for lang in REQUIRED_LANGS
+        },
+    }
+
+    swift_code = r'''
+import Foundation
+
+struct Payload: Decodable {
+    let bundles: [String]
+    let fullLocales: [String: [String: String]]
+    let allLangSmoke: [String: [String: String]]
+}
+
+let jsonPath = CommandLine.arguments[1]
+let data = try Data(contentsOf: URL(fileURLWithPath: jsonPath))
+let payload = try JSONDecoder().decode(Payload.self, from: data)
+var failures: [String] = []
+var totalChecked = 0
+
+func checkLookup(bundle: Bundle, bundleDesc: LocalizedStringResource.BundleDescription, lang: String, key: String, expected: String) {
+    totalChecked += 1
+    let res = LocalizedStringResource(
+        String.LocalizationValue(stringLiteral: key),
+        table: "Localizable",
+        locale: Locale(identifier: lang),
+        bundle: bundleDesc
     )
-    verify_project_localizations()
-    verify_swift_sources(localizable_keys)
+    let actual = String(localized: res)
+    if actual == key || actual != expected {
+        failures.append("\(bundle.bundleURL.lastPathComponent)[\(lang)][\(key)]: LSR got '\(actual)' expected '\(expected)'")
+    }
+    if let lprojPath = bundle.path(forResource: lang, ofType: "lproj"),
+       let lprojBundle = Bundle(path: lprojPath) {
+        let sentinel = "\u{0000}__MISS__\u{0000}"
+        let direct = lprojBundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
+        if direct == sentinel || direct == key || direct != expected {
+            failures.append("\(bundle.bundleURL.lastPathComponent)[\(lang)][\(key)]: NSBundle got '\(direct)' expected '\(expected)'")
+        }
+    }
+}
+
+for bundlePath in payload.bundles {
+    guard let bundle = Bundle(path: bundlePath) else {
+        failures.append("Could not open bundle at \(bundlePath)")
+        continue
+    }
+    let desc = LocalizedStringResource.BundleDescription.atURL(bundle.bundleURL)
+    for (lang, entries) in payload.fullLocales {
+        for (key, expected) in entries {
+            checkLookup(bundle: bundle, bundleDesc: desc, lang: lang, key: key, expected: expected)
+        }
+    }
+    for (lang, entries) in payload.allLangSmoke {
+        for (key, expected) in entries {
+            checkLookup(bundle: bundle, bundleDesc: desc, lang: lang, key: key, expected: expected)
+        }
+    }
+}
+
+if !failures.isEmpty {
+    for f in failures.prefix(30) {
+        fputs("RUNTIME_LOC_FAIL: \(f)\n", stderr)
+    }
+    if failures.count > 30 {
+        fputs("... and \(failures.count - 30) more\n", stderr)
+    }
+    exit(1)
+}
+print("Foundation runtime lookup verified: \(payload.bundles.count) bundle(s), \(totalChecked) lookups passed (0 raw keys).")
+'''
+
+    with tempfile.TemporaryDirectory(prefix="recognizeme-loc-rt-") as td:
+        td_path = Path(td)
+        json_file = td_path / "payload.json"
+        swift_file = td_path / "check.swift"
+        json_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        swift_file.write_text(swift_code, encoding="utf-8")
+        proc = subprocess.run(
+            ["xcrun", "swift", str(swift_file), str(json_file)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        if proc.returncode != 0:
+            err_lines = [line for line in proc.stderr.splitlines() if line.strip()]
+            if err_lines:
+                for line in err_lines[:20]:
+                    fail(line)
+            else:
+                fail(f"Foundation runtime localization check exited with status {proc.returncode}")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Verify RecognizeMe 40-language String Catalogs and compiled bundles.")
+    parser.add_argument(
+        "--verify-bundle",
+        action="append",
+        default=[],
+        help="Path to a compiled .app or .prefPane bundle to verify (may be passed multiple times).",
+    )
+    parser.add_argument(
+        "--skip-source-checks",
+        action="store_true",
+        help="Skip catalog/project/Swift source checks and validate only --verify-bundle targets.",
+    )
+    parser.add_argument(
+        "--runtime-check",
+        action="store_true",
+        help="Run macOS Foundation (LocalizedStringResource + Bundle) runtime lookups on --verify-bundle targets.",
+    )
+    parser.add_argument(
+        "--stamp",
+        default=None,
+        help="Optional output stamp file path to touch on success (for Xcode Run Script build phases).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if not args.skip_source_checks:
+        localizable_keys = verify_catalog(
+            LOCALIZABLE_PATH,
+            enforce_semantic_key=True,
+        )
+        verify_catalog(
+            INFOPLIST_PATH,
+            enforce_semantic_key=False,
+        )
+        verify_project_localizations()
+        verify_swift_sources(localizable_keys)
+
+    bundle_paths = [Path(p) for p in args.verify_bundle]
+    if bundle_paths:
+        localizable_expected = load_expected_translations(LOCALIZABLE_PATH, enforce_semantic_key=True)
+        needs_infoplist = any(p.suffix == ".app" for p in bundle_paths)
+        infoplist_expected = (
+            load_expected_translations(INFOPLIST_PATH, enforce_semantic_key=False)
+            if needs_infoplist
+            else {}
+        )
+        for bundle_path in bundle_paths:
+            verify_compiled_bundle(bundle_path, localizable_expected, infoplist_expected)
+        if args.runtime_check and not errors:
+            verify_runtime_bundle_lookup(bundle_paths, localizable_expected)
+    elif args.runtime_check:
+        fail("--runtime-check requires at least one --verify-bundle path")
 
     if errors:
         print(f"\nFAIL ({len(errors)} error(s)):")
@@ -232,6 +546,11 @@ def main() -> int:
         if len(errors) > 40:
             print(f"  ... and {len(errors) - 40} more")
         return 1
+
+    if args.stamp:
+        stamp_path = Path(args.stamp)
+        stamp_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp_path.write_text("ok\n", encoding="utf-8")
 
     print("\nALL 40-LANGUAGE LOCALIZATION VERIFICATION CHECKS PASSED (0 errors).")
     return 0

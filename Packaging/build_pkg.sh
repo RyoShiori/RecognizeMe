@@ -408,8 +408,13 @@ stage_build() {
     run_xcodebuild RecognizeMe "arm64"
     run_xcodebuild RecognizeMeSettings "arm64 arm64e"
 
-    echo "==> [2/6] Verifying version parity, minimum OS, & required prefPane Info.plist keys..."
+    echo "==> [2/6] Verifying version parity, minimum OS, compiled localizations, & required prefPane Info.plist keys..."
     verify_bundle_metadata "$APP_SRC" "$PREFPANE_SRC" 1
+    python3 "$ROOT/Tools/verify_localization.py" \
+      --skip-source-checks \
+      --verify-bundle "$APP_SRC" \
+      --verify-bundle "$PREFPANE_SRC" \
+      --runtime-check
 
     # Stage clean copies (strip Finder info / resource-fork detritus so strict codesign & notarization always pass)
     rm -rf "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane"
@@ -779,6 +784,11 @@ stage_verify() {
     local expanded_prefpane="$expand_dir/RecognizeMePrefPane.pkg/Payload/RecognizeMe.prefPane"
 
     verify_bundle_metadata "$expanded_app" "$expanded_prefpane" 0
+    python3 "$ROOT/Tools/verify_localization.py" \
+      --skip-source-checks \
+      --verify-bundle "$expanded_app" \
+      --verify-bundle "$expanded_prefpane" \
+      --runtime-check
 
     test -d "$expanded_app"
     test -f "$expanded_app/Contents/Resources/Assets.car"
