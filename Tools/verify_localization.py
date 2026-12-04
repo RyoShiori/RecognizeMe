@@ -138,6 +138,16 @@ def verify_project_localizations():
     if not re.search(r'"STRINGS_FILE_OUTPUT_ENCODING"\s*:\s*"binary"', proj_text):
         fail('project.xcproj: must set "STRINGS_FILE_OUTPUT_ENCODING": "binary" to prevent UTF-16LE XML with encoding="UTF-8" mismatch')
 
+    # Ensure both targets' sandboxed Run Script phases explicitly declare every compiled .strings file
+    # in input-paths (Xcode's user-script Seatbelt sandbox grants literal file reads, not directory subpaths).
+    for lang in REQUIRED_LANGS:
+        loc_input = f'"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/{lang}.lproj/Localizable.strings"'
+        if proj_text.count(loc_input) < 2:
+            fail(f"project.xcproj: missing {loc_input} in Verify Compiled Localization Tables input-paths for both targets")
+        info_input = f'"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/{lang}.lproj/InfoPlist.strings"'
+        if proj_text.count(info_input) < 1:
+            fail(f"project.xcproj: missing {info_input} in RecognizeMe Verify Compiled Localization Tables input-paths")
+
     plist_data = plistlib.loads(PREFPANE_PLIST_PATH.read_bytes())
     plist_langs = sorted(plist_data.get("CFBundleLocalizations") or [])
     if plist_langs != REQUIRED_LANGS:
@@ -282,33 +292,35 @@ def _verify_compiled_table(
     expected_by_lang: dict[str, dict[str, str]],
     *,
     forbid_raw_key_values: bool,
+    strings_only: bool = False,
 ) -> int:
     resources_dir = bundle_path / "Contents" / "Resources"
     bundle_label = bundle_path.name
-    loctable_path = resources_dir / f"{table_name}.loctable"
 
     verified_units = 0
-    if loctable_path.is_file():
-        loctable = _parse_strict_binary_plist(loctable_path, f"{bundle_label}/{table_name}.loctable")
-        if loctable is None:
-            return 0
-        for lang in REQUIRED_LANGS:
-            table = loctable.get(lang)
-            if not isinstance(table, dict):
-                fail(f"{bundle_label}/{table_name}.loctable: missing language '{lang}'")
-                continue
-            expected = expected_by_lang[lang]
-            for key, exp_val in expected.items():
-                actual = table.get(key)
-                if not isinstance(actual, str) or not actual:
-                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: missing or empty value")
-                elif forbid_raw_key_values and actual == key:
-                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value equals raw key")
-                elif actual != exp_val:
-                    fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value mismatch ({actual!r} != {exp_val!r})")
-                else:
-                    verified_units += 1
-        return verified_units
+    if not strings_only:
+        loctable_path = resources_dir / f"{table_name}.loctable"
+        if loctable_path.is_file():
+            loctable = _parse_strict_binary_plist(loctable_path, f"{bundle_label}/{table_name}.loctable")
+            if loctable is None:
+                return 0
+            for lang in REQUIRED_LANGS:
+                table = loctable.get(lang)
+                if not isinstance(table, dict):
+                    fail(f"{bundle_label}/{table_name}.loctable: missing language '{lang}'")
+                    continue
+                expected = expected_by_lang[lang]
+                for key, exp_val in expected.items():
+                    actual = table.get(key)
+                    if not isinstance(actual, str) or not actual:
+                        fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: missing or empty value")
+                    elif forbid_raw_key_values and actual == key:
+                        fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value equals raw key")
+                    elif actual != exp_val:
+                        fail(f"{bundle_label}/{table_name}.loctable[{lang}][{key}]: value mismatch ({actual!r} != {exp_val!r})")
+                    else:
+                        verified_units += 1
+            return verified_units
 
     for lang in REQUIRED_LANGS:
         strings_path = resources_dir / f"{lang}.lproj" / f"{table_name}.strings"
@@ -333,6 +345,8 @@ def verify_compiled_bundle(
     bundle_path: Path,
     localizable_expected: dict[str, dict[str, str]],
     infoplist_expected: dict[str, dict[str, str]],
+    *,
+    strings_only: bool = False,
 ) -> None:
     if not bundle_path.is_dir():
         fail(f"Bundle not found: {bundle_path}")
@@ -347,6 +361,7 @@ def verify_compiled_bundle(
         "Localizable",
         localizable_expected,
         forbid_raw_key_values=True,
+        strings_only=strings_only,
     )
     info_summary = ""
     if bundle_path.suffix == ".app":
@@ -355,6 +370,7 @@ def verify_compiled_bundle(
             "InfoPlist",
             infoplist_expected,
             forbid_raw_key_values=False,
+            strings_only=strings_only,
         )
         info_summary = f", InfoPlist={info_units} units"
 
@@ -394,6 +410,7 @@ def verify_runtime_bundle_lookup(
     }
 
     swift_code = r'''
+import Darwin
 import Foundation
 
 struct Payload: Decodable {
@@ -408,7 +425,15 @@ let payload = try JSONDecoder().decode(Payload.self, from: data)
 var failures: [String] = []
 var totalChecked = 0
 
-func checkLookup(bundle: Bundle, bundleDesc: LocalizedStringResource.BundleDescription, lang: String, key: String, expected: String) {
+func checkLookup(
+    bundle: Bundle,
+    bundleDesc: LocalizedStringResource.BundleDescription,
+    lang: String,
+    key: String,
+    expected: String,
+    totalChecked: inout Int,
+    failures: inout [String]
+) {
     totalChecked += 1
     let res = LocalizedStringResource(
         String.LocalizationValue(stringLiteral: key),
@@ -438,12 +463,28 @@ for bundlePath in payload.bundles {
     let desc = LocalizedStringResource.BundleDescription.atURL(bundle.bundleURL)
     for (lang, entries) in payload.fullLocales {
         for (key, expected) in entries {
-            checkLookup(bundle: bundle, bundleDesc: desc, lang: lang, key: key, expected: expected)
+            checkLookup(
+                bundle: bundle,
+                bundleDesc: desc,
+                lang: lang,
+                key: key,
+                expected: expected,
+                totalChecked: &totalChecked,
+                failures: &failures
+            )
         }
     }
     for (lang, entries) in payload.allLangSmoke {
         for (key, expected) in entries {
-            checkLookup(bundle: bundle, bundleDesc: desc, lang: lang, key: key, expected: expected)
+            checkLookup(
+                bundle: bundle,
+                bundleDesc: desc,
+                lang: lang,
+                key: key,
+                expected: expected,
+                totalChecked: &totalChecked,
+                failures: &failures
+            )
         }
     }
 }
@@ -501,6 +542,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Run macOS Foundation (LocalizedStringResource + Bundle) runtime lookups on --verify-bundle targets.",
     )
     parser.add_argument(
+        "--strings-only",
+        action="store_true",
+        help="Validate only <lang>.lproj/*.strings files without probing undeclared .loctable paths (for Xcode user script sandboxing).",
+    )
+    parser.add_argument(
         "--stamp",
         default=None,
         help="Optional output stamp file path to touch on success (for Xcode Run Script build phases).",
@@ -533,7 +579,12 @@ def main(argv: list[str] | None = None) -> int:
             else {}
         )
         for bundle_path in bundle_paths:
-            verify_compiled_bundle(bundle_path, localizable_expected, infoplist_expected)
+            verify_compiled_bundle(
+                bundle_path,
+                localizable_expected,
+                infoplist_expected,
+                strings_only=args.strings_only,
+            )
         if args.runtime_check and not errors:
             verify_runtime_bundle_lookup(bundle_paths, localizable_expected)
     elif args.runtime_check:
