@@ -81,6 +81,11 @@ final class PrefPaneViewModel {
         set { setDelayUnlockAfterLock(newValue) }
     }
 
+    var edgeLightEnabledSetting: Bool {
+        get { settings.edgeLightEnabled }
+        set { setEdgeLightEnabled(newValue) }
+    }
+
     var loginItemEnabledSetting: Bool {
         get { isLoginItemEnabled }
         set { setLoginItemEnabled(newValue) }
@@ -506,6 +511,12 @@ final class PrefPaneViewModel {
     func setDelayUnlockAfterLock(_ enabled: Bool) {
         guard settings.delayUnlockAfterLock != enabled else { return }
         settings.delayUnlockAfterLock = enabled
+        persistSettings(settings)
+    }
+
+    func setEdgeLightEnabled(_ enabled: Bool) {
+        guard settings.edgeLightEnabled != enabled else { return }
+        settings.edgeLightEnabled = enabled
         persistSettings(settings)
     }
 

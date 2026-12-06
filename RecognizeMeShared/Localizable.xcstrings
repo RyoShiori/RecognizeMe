@@ -20826,6 +20826,496 @@
         }
       }
     },
+    "pane.face.edgeLightSubtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يضيء حواف الشاشة ويرفع سطوعها مؤقتًا في الإضاءة المنخفضة للمساعدة في إضاءة وجهك أثناء فتح القفل."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il·lumina la vora de la pantalla i n’augmenta temporalment la brillantor amb poca llum per ajudar a il·luminar-te la cara en desbloquejar."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Při slabém osvětlení rozsvítí okraj obrazovky a dočasně zvýší jas displeje, aby pomohl osvětlit váš obličej při odemykání."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oplyser skærmkanten og øger midlertidigt skærmens lysstyrke i svagt lys for at hjælpe med at oplyse dit ansigt ved oplåsning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erhellt bei wenig Licht den Bildschirmrand und erhöht vorübergehend die Displayhelligkeit, um dein Gesicht beim Entsperren besser auszuleuchten."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Φωτίζει το περίγραμμα της οθόνης και αυξάνει προσωρινά τη φωτεινότητα σε χαμηλό φωτισμό για να φωτίσει το πρόσωπό σας κατά το ξεκλείδωμα."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brightens the screen border and temporarily raises display brightness in low light to help illuminate your face when unlocking."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brightens the screen border and temporarily raises display brightness in low light to help illuminate your face when unlocking."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brightens the screen border and temporarily raises display brightness in low light to help illuminate your face when unlocking."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ilumina el borde de la pantalla y aumenta temporalmente el brillo con poca luz para ayudar a iluminar tu cara al desbloquear."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ilumina el borde de la pantalla y aumenta temporalmente el brillo en poca luz para ayudar a iluminar tu rostro al desbloquear."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valaisee näytön reunat ja nostaa näytön kirkkautta tilapäisesti hämärässä kasvojen valaisemiseksi lukitusta avattaessa."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Éclaire le bord de l’écran et augmente temporairement la luminosité en faible éclairage pour aider à illuminer votre visage lors du déverrouillage."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Éclaire le bord de l’écran et augmente temporairement la luminosité en faible éclairage pour aider à illuminer votre visage lors du déverrouillage."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "מאיר את שולי המסך ומגביר זמנית את בהירות התצוגה בתאורה חלשה כדי לסייע בהארת הפנים בעת ביטול הנעילה."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कम रोशनी में अनलॉक करते समय चेहरे को रोशन करने के लिए स्क्रीन के किनारों को चमकाता है और अस्थायी रूप से डिस्प्ले की चमक बढ़ाता है।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Osvjetljava rub zaslona i privremeno povećava svjetlinu pri slabom osvjetljenju kako bi lakše osvijetlio vaše lice prilikom otključavanja."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gyenge fényben megvilágítja a képernyő szélét és átmenetileg növeli a kijelző fényerejét, hogy feloldáskor jobban megvilágítsa az arcodat."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Menerangi tepi layar dan menaikkan kecerahan layar sementara dalam kondisi minim cahaya untuk membantu menerangi wajah Anda saat membuka kunci."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Illumina il bordo dello schermo e aumenta temporaneamente la luminosità in condizioni di scarsa luce per illuminare il viso durante lo sblocco."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暗い環境でのロック解除時に画面の縁を明るく照らし、ディスプレイの輝度を一時的に上げて顔を認識しやすくします。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어두운 환경에서 잠금을 해제할 때 화면 가장자리를 밝히고 디스플레이 밝기를 일시적으로 높여 얼굴을 비추도록 돕습니다."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Menerangkan sempadan skrin dan meningkatkan kecerahan paparan buat sementara waktu dalam cahaya malap untuk membantu menerangi wajah anda semasa membuka kunci."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lyser opp skjermkanten og øker skjermens lysstyrke midlertidig i svakt lys for å lyse opp ansiktet ditt ved opplåsing."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verlicht de schermrand en verhoogt tijdelijk de schermhelderheid bij weinig licht om je gezicht beter te verlichten bij het ontgrendelen."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rozjaśnia krawędzie ekranu i tymczasowo zwiększa jasność wyświetlacza w słabym oświetleniu, aby doświetlić twarz podczas odblokowywania."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ilumina a borda da tela e aumenta temporariamente o brilho do monitor em pouca luz para ajudar a iluminar seu rosto ao desbloquear."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ilumina a margem do ecrã e aumenta temporariamente o brilho do monitor com pouca luz para ajudar a iluminar o rosto ao desbloquear."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Iluminează marginea ecranului și crește temporar luminozitatea afișajului în lumină slabă pentru a vă lumina fața la deblocare."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подсвечивает края экрана и временно повышает яркость дисплея при слабом освещении, чтобы подсветить лицо при разблокировке."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pri slabom osvetlení rozsvieti okraj obrazovky a dočasne zvýši jas displeja, aby pomohol osvetliť vašu tvár pri odomykaní."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pri šibki svetlobi osvetli rob zaslona in začasno poveča svetlost zaslona, da pomaga osvetliti vaš obraz pri odklepanju."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lyser upp skärmkanten och höjer tillfälligt skärmens ljusstyrka i svagt ljus för att lysa upp ansiktet vid upplåsning."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ส่องสว่างขอบหน้าจอและเพิ่มความสว่างจอภาพชั่วคราวในที่แสงน้อยเพื่อช่วยส่องใบหน้าของคุณขณะปลดล็อก"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Düşük ışıkta kilit açarken yüzünüzü aydınlatmaya yardımcı olmak için ekran kenarını parlatır ve ekran parlaklığını geçici olarak artırır."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Підсвічує краї екрана та тимчасово підвищує яскравість дисплея за слабкого освітлення, щоб підсвітити обличчя під час розблокування."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Làm sáng viền màn hình và tạm thời tăng độ sáng màn hình trong điều kiện thiếu sáng để giúp chiếu sáng khuôn mặt khi mở khóa."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在低光源鎖定畫面解鎖時點亮螢幕四周光框並暫時調高螢幕亮度，輔助照亮臉部。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在低光照锁屏解锁时点亮屏幕四周光框并临时提高屏幕亮度，辅助照亮面部。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在低光源鎖定畫面解鎖時點亮螢幕四周光框並暫時調高螢幕亮度，輔助照亮臉部。"
+          }
+        }
+      }
+    },
+    "pane.face.edgeLightToggle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إضاءة الحواف"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marc de llum"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Osvětlení po obvodu"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kantlys"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kantenlicht"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Φωτισμός άκρων"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edge Light"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edge Light"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edge Light"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marco de luz"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borde de luz"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reunavalo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cadre lumineux"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cadre lumineux"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "תאורת קצוות"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "एज लाइट"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rubno svjetlo"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keretfény"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cahaya Tepi"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bordo luminoso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "エッジライト"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "가장자리 조명"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lampu Pinggir"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kantlys"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Randverlichting"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doświetlenie ekranem"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borda Luminosa"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Borda de luz"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Iluminare margine"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Освещение по контуру"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Osvetlenie po obvode"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Osvetlitev robov"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kantljus"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ไฟขอบ"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kenar Işığı"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Бокове підсвічування"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đèn viền"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "邊緣燈"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "边缘光"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "邊緣光"
+          }
+        }
+      }
+    },
     "pane.face.evolutionToggle" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -105,6 +105,8 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// Prevents instant self-unlock after manual lock by requiring either absence->arrival (>= 1.5 s)
     /// or explicit key/click intent before releasing unlock (default `true`).
     var delayUnlockAfterLock: Bool = true
+    /// Enables self-drawn Lock-Screen Edge Light illumination in low-light environments (default `true`).
+    var edgeLightEnabled: Bool = true
     /// Maximum consecutive non-matching attempts before lockout & yield (`1...10`, default `5`).
     var maxFailedAttempts: Int = 5
     /// Master switch for dynamic observation template evolution (`false` = neither confirmation nor
@@ -128,6 +130,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         schemaVersion: Int = 1,
         agentEnabled: Bool = true,
         delayUnlockAfterLock: Bool = true,
+        edgeLightEnabled: Bool = true,
         maxFailedAttempts: Int = 5,
         templateEvolutionEnabled: Bool = true,
         idleTimeoutSeconds: TimeInterval = 120.0,
@@ -138,6 +141,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.schemaVersion = schemaVersion
         self.agentEnabled = agentEnabled
         self.delayUnlockAfterLock = delayUnlockAfterLock
+        self.edgeLightEnabled = edgeLightEnabled
         self.maxFailedAttempts = maxFailedAttempts
         self.templateEvolutionEnabled = templateEvolutionEnabled
         self.idleTimeoutSeconds = idleTimeoutSeconds
@@ -147,7 +151,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, agentEnabled, delayUnlockAfterLock, maxFailedAttempts
+        case schemaVersion, agentEnabled, delayUnlockAfterLock, edgeLightEnabled, maxFailedAttempts
         case templateEvolutionEnabled, idleTimeoutSeconds
         case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
     }
@@ -157,6 +161,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         agentEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentEnabled) ?? true
         delayUnlockAfterLock = try c.decodeIfPresent(Bool.self, forKey: .delayUnlockAfterLock) ?? true
+        edgeLightEnabled = try c.decodeIfPresent(Bool.self, forKey: .edgeLightEnabled) ?? true
         maxFailedAttempts = try c.decodeIfPresent(Int.self, forKey: .maxFailedAttempts) ?? 5
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
         idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0

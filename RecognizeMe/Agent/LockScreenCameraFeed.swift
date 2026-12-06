@@ -387,4 +387,41 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
             mediaTimestamp: mediaNow
         ))
     }
+
+    /// Fast strided Y-plane mean luminance sampler (`0...255`) for non-ALS fallback lighting checks.
+    static func sampleMeanLuminance(from pixelBuffer: CVPixelBuffer) -> Double? {
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
+            return nil
+        }
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard width > 0, height > 0, bytesPerRow >= width else { return nil }
+
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let stepX = max(1, width / 16)
+        let stepY = max(1, height / 16)
+        var sum: Double = 0.0
+        var count: Int = 0
+        var y = stepY / 2
+        while y < height {
+            let row = ptr.advanced(by: y * bytesPerRow)
+            var x = stepX / 2
+            while x < width {
+                sum += Double(row[x])
+                count += 1
+                x += stepX
+            }
+            y += stepY
+        }
+        guard count > 0 else { return nil }
+        return sum / Double(count)
+    }
 }

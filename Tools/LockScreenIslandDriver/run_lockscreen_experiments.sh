@@ -30,6 +30,10 @@ case "$MODE" in
     echo ">>> Launching Continuous Scanning (持续扫描人脸). Lock screen (Ctrl+Cmd+Q) to trigger; Ctrl+C to exit."
     exec "$DRIVERS_DIR/LockScreenIslandDriver.app/Contents/MacOS/LockScreenIslandDriver" --scenario authenticating
     ;;
+  edge-light)
+    echo ">>> Launching Edge Light + Notch Island (CGS Space 401). Lock screen (Ctrl+Cmd+Q) to trigger; Ctrl+C to exit."
+    exec "$DRIVERS_DIR/LockScreenIslandDriver.app/Contents/MacOS/LockScreenIslandDriver" --scenario edge-light
+    ;;
   success)
     echo ">>> Launching Scenario A (展开→识别中→成功收回). Lock screen (Ctrl+Cmd+Q) to trigger; Ctrl+C to exit."
     exec "$DRIVERS_DIR/LockScreenIslandDriver.app/Contents/MacOS/LockScreenIslandDriver" --scenario success

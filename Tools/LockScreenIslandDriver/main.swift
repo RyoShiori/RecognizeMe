@@ -36,6 +36,7 @@ import SwiftUI
 enum DriverScenario: String {
     case idle
     case authenticating
+    case edgeLight = "edge-light"
     case spinner
     case converging
     case success
@@ -201,6 +202,7 @@ final class LockScreenDriverAppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.scenarioTask?.cancel()
                 self.scenarioTask = nil
+                self.controller?.dismissEdgeLight(animated: false)
             }
         }
 
@@ -244,6 +246,18 @@ final class LockScreenDriverAppDelegate: NSObject, NSApplicationDelegate {
 
         case .authenticating:
             ctrl.transition(to: .authenticating)
+
+        case .edgeLight:
+            scenarioTask = Task { @MainActor in
+                ctrl.presentAlreadyLockedForWake(targetState: .authenticating)
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+                if let elDiag = ctrl.presentEdgeLight(strength: 0.85, tint: 0.50, animated: true) {
+                    let islDiag = ctrl.lastPanelDiagnostics ?? ctrl.panelController.diagnostics()
+                    print("[EdgeLight] Lit: edgeWin=\(elDiag.windowNumber)@\(elDiag.windowLevel) islandPrimary=\(islDiag?.primaryWindowNumber ?? -1)@\(islDiag?.primaryWindowLevel ?? -1) companion=\(islDiag?.companionWindowNumber ?? -1)@\(islDiag?.companionWindowLevel ?? -1) sharedSpace=\(elDiag.spaceID.map(String.init) ?? "nil")@\(elDiag.spaceAbsoluteLevel)")
+                    fflush(stdout)
+                }
+            }
 
         case .spinner:
             ctrl.transition(to: .spinner)
@@ -333,7 +347,12 @@ final class LockScreenDriverAppDelegate: NSObject, NSApplicationDelegate {
                 case "failure-only": ctrl.triggerFailure(autoEnterCarousel: false)
                 case "carousel": ctrl.transition(to: .carousel)
                 case "yielded", "yield": ctrl.yieldToPasscode()
-                case "hidden", "dismiss": ctrl.dismissForUnlock()
+                case "edge-light-on": _ = ctrl.presentEdgeLight(strength: 0.85, tint: 0.50, animated: true)
+                case "edge-light-off": ctrl.dismissEdgeLight(animated: true)
+                case "edge-light-off-now": ctrl.dismissEdgeLight(animated: false)
+                case "hidden", "dismiss":
+                    ctrl.dismissEdgeLight(animated: false)
+                    ctrl.dismissForUnlock()
                 case "crash": abort()
                 case "quit": NSApp.terminate(nil)
                 default: break

@@ -72,6 +72,9 @@ nonisolated struct LockScreenIslandConfiguration: Equatable, Sendable {
     var muteAudio: Bool? = nil
     /// Optional diagnostic badge shown on the island.
     var diagnosticBadgeText: String? = nil
+    /// Whether illuminating Edge Light should temporarily boost display brightness to maximum and restore on extinguish.
+    /// Enabled in RecognizeMe production (`LockScreenUnlockAgent`); disabled in automated test/preview harnesses.
+    var manageEdgeLightDisplayBrightness: Bool = false
 }
 
 /// Helper target bridging `CADisplayLink` `@objc` selector callbacks into `@MainActor LockScreenIslandController`.
@@ -93,6 +96,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
     let configuration: LockScreenIslandConfiguration
     let spaceManager: LockScreenSpaceManager
     let panelController: LockScreenIslandPanelController
+    let edgeLightController: LockScreenEdgeLightPanelController
     let sessionMonitor: LockScreenSessionMonitor
     let viewModel: LockScreenIslandViewModel
     let soundFeedback: LockScreenSoundFeedback
@@ -150,6 +154,19 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
             attachToCGSSpace: configuration.attachToCGSSpace,
             initialMetrics: resolvedMetrics
         )
+        let brightnessController: LockScreenEdgeLightBrightnessController? =
+            configuration.manageEdgeLightDisplayBrightness
+            ? LockScreenEdgeLightBrightnessController(
+                driver: SystemDisplayBrightnessDriver(),
+                recoveryLedgerURL: LockScreenEdgeLightBrightnessController.defaultRecoveryLedgerURL()
+            )
+            : nil
+        self.edgeLightController = LockScreenEdgeLightPanelController(
+            spaceManager: spaceManager,
+            attachToCGSSpace: configuration.attachToCGSSpace,
+            initialMetrics: resolvedMetrics,
+            brightnessController: brightnessController
+        )
         self.sessionMonitor = LockScreenSessionMonitor(deferInitialQuery: !configuration.followSystemLockState)
         self.soundFeedback = LockScreenSoundFeedback(muted: configuration.muteAudio)
         self.animationEngine = LockScreenAnimationEngine()
@@ -157,6 +174,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
 
         self.panelController.onScreenMetricsChanged = { [weak self] updatedMetrics in
             self?.viewModel.metrics = updatedMetrics
+            self?.edgeLightController.updateMetrics(updatedMetrics)
         }
         self.sessionMonitor.onChange = { [weak self] snapshot in
             self?.handleSystemLockChange(snapshot)
@@ -172,6 +190,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         if configuration.attachToCGSSpace {
             lastSpaceAudit = spaceManager.prepareSpace()
         }
+        edgeLightController.reclaimStaleBrightnessBoostIfNeeded()
 
         // Prewarm LockPanel, SwiftUI hosts, SF Symbol lock glyphs, `.ca` biometric stage, and `unlock.caf`
         // strictly offscreen (`alphaValue = 0`) so first lock eliminates the ~70 ms cold-start creation delay.
@@ -196,6 +215,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         animationEngine.snapToRest(atMs: Self.nowMs())
         viewModel.state = .hidden
         viewModel.snapToCollapsed()
+        edgeLightController.shutdownAndRelease()
         panelController.shutdownAndRelease()
         isStarted = false
     }
@@ -231,6 +251,40 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         viewModel.snapToCollapsed()
         animationEngine.snapToRest(atMs: Self.nowMs())
         panelController.flushHiddenLayout()
+        edgeLightController.prewarm(metrics: metrics)
+    }
+
+    // MARK: - Shared-Stack Edge Light Presentation (CGS Space 401, Level CGShieldingWindowLevel - 1)
+
+    /// Shows or updates the self-drawn Edge Light overlay inside the Island's existing CGS space (level 401),
+    /// strictly below the Island panels (`2147483627 < 2147483628 < 2147483629`).
+    @discardableResult
+    func presentEdgeLight(
+        strength: Double,
+        tint: Double = LockScreenEdgeLightSpec.defaultNormalizedTint,
+        animated: Bool = true
+    ) -> LockScreenEdgeLightPanelDiagnostics? {
+        let islandPrimaryWindowNumber = panelController.diagnostics()?.primaryWindowNumber
+        return edgeLightController.show(
+            metrics: viewModel.metrics,
+            strength: strength,
+            tint: tint,
+            animated: animated,
+            belowIslandWindowNumber: islandPrimaryWindowNumber
+        )
+    }
+
+    /// Updates Edge Light intensity & tint while already illuminated.
+    func updateEdgeLight(
+        strength: Double,
+        tint: Double = LockScreenEdgeLightSpec.defaultNormalizedTint
+    ) {
+        edgeLightController.updateIntensity(strength: strength, tint: tint)
+    }
+
+    /// Extinguishes Edge Light and detaches/orders out its panel cleanly without affecting the Island or space.
+    func dismissEdgeLight(animated: Bool) {
+        edgeLightController.hide(animated: animated)
     }
 
     // MARK: - Primary Lock / Wake / Unlock Choreography
@@ -471,6 +525,7 @@ final class LockScreenIslandController: LockScreenIslandPresenting {
         animationEngine.snapToRest(atMs: Self.nowMs())
         viewModel.state = .hidden
         viewModel.snapToCollapsed()
+        edgeLightController.hideImmediately()
         panelController.hideImmediately()
     }
 

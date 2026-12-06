@@ -130,6 +130,7 @@ final class LockScreenUnlockAgent {
     private(set) var adjudicatorCounters: AdjudicatorCounters = AdjudicatorCounters()
     private(set) var templateEvolutionStatuses: [TemplateEvolutionStatus] = []
     private(set) var activeSpaceID: UInt64? = nil
+    private(set) var isEdgeLightActive: Bool = false
     private(set) var lastSpaceAudit: SpaceLifecycleAuditReport? = nil
     private(set) var lastUnlockTotalDurationMs: Double? = nil
 
@@ -157,6 +158,8 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private let passwordInjector: LockScreenPasswordInjector
     @ObservationIgnored private let facePresenceDetector: any LockScreenFacePresenceDetecting
     @ObservationIgnored private let hidInputReader: any LockScreenHIDInputReading
+    @ObservationIgnored private var ambientLightSensor: (any AmbientLightSensorProviding)?
+    @ObservationIgnored private let systemEdgeLightProvider: any SystemEdgeLightActiveProviding
 
     // MARK: - Lock-Session Runtime Bookkeeping
 
@@ -164,6 +167,10 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var lockSessionStartMediaTime: CFTimeInterval?
     @ObservationIgnored private var lockUIShownMediaTime: CFTimeInterval?
     @ObservationIgnored private var unlockGate: LockScreenUnlockGate
+    @ObservationIgnored private var edgeLightStateMachine: LockScreenEdgeLightStateMachine
+    @ObservationIgnored private var passwordTypingDetector = LockScreenPasswordTypingDetector()
+    @ObservationIgnored private var edgeLightMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var cancelSystemEdgeLightObservation: (@MainActor () -> Void)?
     @ObservationIgnored private var intentInputDetector = LockScreenHIDIntentDetector()
     @ObservationIgnored private var intentInputMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var isObservingUnlockGate: Bool = false
@@ -205,7 +212,9 @@ final class LockScreenUnlockAgent {
         passwordInjector: LockScreenPasswordInjector = LockScreenPasswordInjector(),
         cameraFeed: LockScreenCameraFeed = LockScreenCameraFeed(),
         facePresenceDetector: any LockScreenFacePresenceDetecting = VisionLockScreenFacePresenceDetector(),
-        hidInputReader: any LockScreenHIDInputReading = SystemLockScreenHIDInputReader()
+        hidInputReader: any LockScreenHIDInputReading = SystemLockScreenHIDInputReader(),
+        ambientLightSensor: (any AmbientLightSensorProviding)? = nil,
+        systemEdgeLightProvider: any SystemEdgeLightActiveProviding = AVFoundationSystemEdgeLightActiveProvider()
     ) {
         self.configuration = configuration
         var loadedSettings = initialSettings ?? RecognizeMeSettingsStore.loadSettings()
@@ -222,7 +231,10 @@ final class LockScreenUnlockAgent {
         self.cameraFeed = cameraFeed
         self.facePresenceDetector = facePresenceDetector
         self.hidInputReader = hidInputReader
+        self.ambientLightSensor = ambientLightSensor
+        self.systemEdgeLightProvider = systemEdgeLightProvider
         self.unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
+        self.edgeLightStateMachine = LockScreenEdgeLightStateMachine(isSettingEnabled: loadedSettings.edgeLightEnabled)
 
         // Agent explicitly owns `LockScreenSessionMonitor` and drives `LockScreenIslandController`
         // (`followSystemLockState: false`) to prevent lock notification storms from resetting active
@@ -233,7 +245,8 @@ final class LockScreenUnlockAgent {
             attachToCGSSpace: true,
             followSystemLockState: false,
             muteAudio: configuration.muteAudio,
-            diagnosticBadgeText: configuration.diagnosticBadgeText
+            diagnosticBadgeText: configuration.diagnosticBadgeText,
+            manageEdgeLightDisplayBrightness: true
         )
         self.islandController = LockScreenIslandController(configuration: islandConfig)
         self.sessionMonitor = LockScreenSessionMonitor()
@@ -264,6 +277,12 @@ final class LockScreenUnlockAgent {
 
         // 2. Observe display sleep/wake so camera turns off immediately on display sleep.
         installWorkspaceObservers()
+
+        // 2b. Observe public read-only system Edge Light active state (macOS 26.2+).
+        _ = edgeLightStateMachine.setSystemEdgeLightActive(systemEdgeLightProvider.isSystemEdgeLightActive)
+        cancelSystemEdgeLightObservation = systemEdgeLightProvider.observeActiveChanges { [weak self] active in
+            self?.handleSystemEdgeLightActiveChanged(active)
+        }
 
         // 3. Start three-channel lock-screen / screensaver monitor.
         previousLockPresented = false
@@ -330,6 +349,9 @@ final class LockScreenUnlockAgent {
         displayPausedForSleep = false
         lastSleepWakeMediaTime = nil
         cancelActiveLockCycle(dismissIsland: false)
+        cancelSystemEdgeLightObservation?()
+        cancelSystemEdgeLightObservation = nil
+        stopEdgeLightForSessionEnd(immediate: true)
         let adjudicator = pipelineRuntime.adjudicator
         Task {
             await adjudicator.discardPendingConfirmationWindow(reason: "agent_stopped")
@@ -373,10 +395,20 @@ final class LockScreenUnlockAgent {
         var clean = newSettings
         clean.sanitize()
         let wasEnabled = currentSettings.agentEnabled
+        let previousEdgeLightEnabled = currentSettings.edgeLightEnabled
         currentSettings = clean
         configuration.maxFailedAttempts = clean.maxFailedAttempts
         configuration.attemptTimeoutSeconds = clean.idleTimeoutSeconds
         configuration.reauthTimeoutSeconds = clean.reauthTimeoutSeconds
+
+        let edgeTransition = edgeLightStateMachine.setSettingEnabled(clean.edgeLightEnabled)
+        applyEdgeLightTransition(edgeTransition)
+        if previousEdgeLightEnabled != clean.edgeLightEnabled {
+            recordEvent(
+                event: "edge_light_setting_updated",
+                detail: "enabled=\(clean.edgeLightEnabled)"
+            )
+        }
 
         await pipelineRuntime.adjudicator.updateRuntimePolicy(
             maxConsecutiveFailures: clean.maxFailedAttempts,
@@ -707,8 +739,9 @@ final class LockScreenUnlockAgent {
         } else if shouldPresent {
             if !snapshot.isSessionLocked {
                 // `CGSSessionScreenIsLocked` just became `false` while `loginwindow` is still dismissing
-                // the Lock UI to enter the desktop: shut off the camera & watchdogs immediately while
-                // keeping the Notch lock visible until the desktop actually appears (`!shouldPresent`).
+                // the Lock UI to enter the desktop: shut off the camera, Edge Light, & watchdogs immediately
+                // while keeping the Notch lock visible until the desktop actually appears (`!shouldPresent`).
+                handleEdgeLightUnlockSucceeded()
                 attemptTimeoutTask?.cancel()
                 attemptTimeoutTask = nil
                 reauthTimeoutTask?.cancel()
@@ -756,6 +789,7 @@ final class LockScreenUnlockAgent {
         lockUIShownMediaTime = lockUIShownInitially ? now : nil
         unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
         _ = unlockGate.beginCycle(lockTime: now, entryMode: effectiveGateEntryMode)
+        prepareEdgeLightForNewLockCycle()
         failedAttemptsInCurrentLock = 0
         didInjectInCurrentLock = false
         pendingEvolutionMatchInfo = nil
@@ -1097,6 +1131,7 @@ final class LockScreenUnlockAgent {
         }
 
         self.authSession = session
+        beginEdgeLightMonitoringForActiveAuth(cycleID: cycleID)
         recordEvent(
             event: "auth_attempt_started",
             detail: "attempt=\(attemptNumber)/\(configuration.maxFailedAttempts) continuous=true carouselBg=\(preserveCarouselVisual) op=\(operationID.uuidString.prefix(8))",
@@ -1298,6 +1333,18 @@ final class LockScreenUnlockAgent {
             return
         }
 
+        // Non-ALS fallback ONLY: when hardware ALS is unavailable, sample frame Y-plane mean luminance
+        // for Edge Light low-light detection without modifying the CGImage or any recognition/PAD threshold.
+        if currentSettings.edgeLightEnabled,
+           edgeLightStateMachine.isAuthSessionActive,
+           edgeLightStateMachine.lightingSource != .alsHID,
+           let pixelBuffer = frame.pixelBuffer,
+           pollHardwareALSLux() == nil,
+           let meanLuma = LockScreenCameraFeed.sampleMeanLuminance(from: pixelBuffer) {
+            let transition = edgeLightStateMachine.ingestFallbackMeanLuminance(meanLuma)
+            applyEdgeLightTransition(transition)
+        }
+
         isFrameInFlight = true
         cameraFeed.setConsumerBusy(true)
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -1367,6 +1414,7 @@ final class LockScreenUnlockAgent {
             guard !isHandlingAttemptOutcome else { return }
             isHandlingAttemptOutcome = true
             isScanningActive = false
+            handleEdgeLightUnlockSucceeded()
             attemptTimeoutTask?.cancel()
             attemptTimeoutTask = nil
             reauthTimeoutTask?.cancel()
@@ -1597,7 +1645,8 @@ final class LockScreenUnlockAgent {
         phase = .failureShakingAndCarousel
 
         if reachedLimit {
-            // Terminal failure limit / lockout reached -> stop camera immediately.
+            // Terminal failure limit / lockout reached -> stop camera & Edge Light immediately.
+            stopEdgeLightForSessionEnd(immediate: false)
             cameraFeed.stop()
         } else {
             // Keep camera continuously warm & running (no LED flicker / cold-start stall);
@@ -1661,6 +1710,7 @@ final class LockScreenUnlockAgent {
         displayPausedForSleep = false
         lastSleepWakeMediaTime = nil
 
+        handleEdgeLightUnlockSucceeded()
         cancelActiveLockCycle(dismissIsland: false)
         modelPrewarmTask?.cancel()
         modelPrewarmTask = nil
@@ -1772,6 +1822,7 @@ final class LockScreenUnlockAgent {
         activeAttemptTask = nil
 
         cameraFeed.stop()
+        stopEdgeLightForSessionEnd(immediate: false)
         let activeSession = authSession
         authSession = nil
         if let activeSession {
@@ -1803,6 +1854,7 @@ final class LockScreenUnlockAgent {
         reauthTimeoutTask = nil
         postInjectionWatchdogTask?.cancel()
         postInjectionWatchdogTask = nil
+        stopEdgeLightForSessionEnd(immediate: true)
         cameraFeed.stop()
 
         let activeSession = authSession
@@ -1871,6 +1923,8 @@ final class LockScreenUnlockAgent {
             isDisplayAsleep = true
         }
         lastSleepWakeMediaTime = nil
+        // Always finish any in-flight smooth brightness restore before sleep (even right after unlock).
+        islandController.edgeLightController.finishPendingBrightnessRestoreSynchronously()
 
         guard isScreenLocked else { return }
         let alreadyPaused = displayPausedForSleep
@@ -1947,6 +2001,195 @@ final class LockScreenUnlockAgent {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+    }
+
+    // MARK: - Self-Drawn Lock-Screen Edge Light Orchestration (Shared CGS Space 401)
+
+    private func resolvedAmbientLightSensor() -> any AmbientLightSensorProviding {
+        if let existing = ambientLightSensor {
+            return existing
+        }
+        let created = IOHIDAmbientLightSensorReader.makeDefault(enabled: true)
+        ambientLightSensor = created
+        return created
+    }
+
+    private func pollHardwareALSLux() -> Double? {
+        #if DEBUG
+        if let rawForced = ProcessInfo.processInfo.environment["RECOGNIZEME_FORCE_LOW_LIGHT_LUX"],
+           let forced = Double(rawForced),
+           forced.isFinite,
+           forced >= 0.0 {
+            return forced
+        }
+        #endif
+        return resolvedAmbientLightSensor().readCurrentLux()?.lux
+    }
+
+    private func prepareEdgeLightForNewLockCycle() {
+        edgeLightMonitorTask?.cancel()
+        edgeLightMonitorTask = nil
+        passwordTypingDetector.reset()
+        let resetTransition = edgeLightStateMachine.resetForNewLockCycle()
+        applyEdgeLightTransition(resetTransition)
+        let sysTransition = edgeLightStateMachine.setSystemEdgeLightActive(systemEdgeLightProvider.isSystemEdgeLightActive)
+        applyEdgeLightTransition(sysTransition)
+    }
+
+    private func beginEdgeLightMonitoringForActiveAuth(cycleID: UUID) {
+        guard isCycleActive(cycleID) else { return }
+
+        // Arm privacy-safe HID password-typing edge detector once per lock cycle (absorbing Trigger-B's single keyDown).
+        if !passwordTypingDetector.armed {
+            let baseline = hidInputReader.readSnapshot()
+            passwordTypingDetector.arm(
+                baseline: LockScreenKeyDownTimingSample(
+                    mediaTime: baseline.mediaTime,
+                    secondsSinceKeyDown: baseline.secondsSinceKeyDown
+                ),
+                intentTriggerKeyDownAt: unlockGate.intentTriggerKeyDownMediaTime
+            )
+        }
+
+        let sysTransition = edgeLightStateMachine.setSystemEdgeLightActive(systemEdgeLightProvider.isSystemEdgeLightActive)
+        applyEdgeLightTransition(sysTransition)
+
+        let sessionTransition = edgeLightStateMachine.setAuthSessionActive(true)
+        applyEdgeLightTransition(sessionTransition)
+
+        if let lux = pollHardwareALSLux() {
+            let luxTransition = edgeLightStateMachine.ingestALSLux(lux)
+            applyEdgeLightTransition(luxTransition)
+        }
+
+        edgeLightMonitorTask?.cancel()
+        edgeLightMonitorTask = Task { @MainActor [weak self] in
+            var tickCount: UInt64 = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isCycleActive(cycleID),
+                      self.edgeLightStateMachine.isAuthSessionActive else {
+                    return
+                }
+                tickCount &+= 1
+
+                // 1. Sub-50 ms privacy-safe check for user starting to type password (Turn-Off Condition 4).
+                if !self.edgeLightStateMachine.isUserTypingPassword {
+                    let hidSnap = self.hidInputReader.readSnapshot()
+                    let keySample = LockScreenKeyDownTimingSample(
+                        mediaTime: hidSnap.mediaTime,
+                        secondsSinceKeyDown: hidSnap.secondsSinceKeyDown
+                    )
+                    if self.passwordTypingDetector.hasUserStartedTyping(sample: keySample) {
+                        let typingTransition = self.edgeLightStateMachine.markUserStartedTypingPassword()
+                        self.applyEdgeLightTransition(typingTransition)
+                        continue
+                    }
+                }
+
+                // 2. 100 ms poll of system Edge Light active state (Condition 1) & hardware ALS lux (Condition 5).
+                if tickCount % 2 == 0 {
+                    let sysActive = self.systemEdgeLightProvider.isSystemEdgeLightActive
+                    if sysActive != self.edgeLightStateMachine.isSystemEdgeLightActive {
+                        let sysT = self.edgeLightStateMachine.setSystemEdgeLightActive(sysActive)
+                        self.applyEdgeLightTransition(sysT)
+                    }
+                    if let lux = self.pollHardwareALSLux() {
+                        let luxT = self.edgeLightStateMachine.ingestALSLux(lux)
+                        self.applyEdgeLightTransition(luxT)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleSystemEdgeLightActiveChanged(_ active: Bool) {
+        let transition = edgeLightStateMachine.setSystemEdgeLightActive(active)
+        applyEdgeLightTransition(transition)
+    }
+
+    private func handleEdgeLightUnlockSucceeded() {
+        edgeLightMonitorTask?.cancel()
+        edgeLightMonitorTask = nil
+        passwordTypingDetector.reset()
+        let transition = edgeLightStateMachine.markUnlockSucceeded()
+        applyEdgeLightTransition(transition)
+        if isEdgeLightActive || islandController.edgeLightController.isVisible {
+            islandController.dismissEdgeLight(animated: false)
+            isEdgeLightActive = false
+        }
+    }
+
+    private func stopEdgeLightForSessionEnd(immediate: Bool) {
+        edgeLightMonitorTask?.cancel()
+        edgeLightMonitorTask = nil
+        passwordTypingDetector.reset()
+        let transition = edgeLightStateMachine.setAuthSessionActive(false)
+        if immediate {
+            if case .turnOff(let reason, _) = transition {
+                islandController.dismissEdgeLight(animated: false)
+                isEdgeLightActive = false
+                recordEvent(
+                    event: "edge_light_extinguished",
+                    detail: "reason=\(reason.rawValue) immediate=true",
+                    includeLockElapsed: true
+                )
+            } else if isEdgeLightActive || islandController.edgeLightController.isVisible {
+                islandController.dismissEdgeLight(animated: false)
+                isEdgeLightActive = false
+            }
+        } else {
+            applyEdgeLightTransition(transition)
+        }
+    }
+
+    private func applyEdgeLightTransition(_ transition: EdgeLightTransition) {
+        switch transition {
+        case .unchanged:
+            return
+
+        case .turnOn(let strength, let width, let tint, let source, let filteredLux):
+            let diag = islandController.presentEdgeLight(
+                strength: strength,
+                tint: tint,
+                animated: true
+            )
+            isEdgeLightActive = (diag != nil)
+            let luxText = filteredLux.map { String(format: "%.2f", $0) } ?? "nil"
+            let savedBrightText = diag?.savedPreBoostBrightness.map { String(format: "%.2f", $0) } ?? "nil"
+            recordEvent(
+                event: "edge_light_lit",
+                detail: String(
+                    format: "source=%@ lux=%@ strength=%.3f width=%.3f tint=%.2f level=%d space=%@ win=%d brightnessBoost=%@ savedBrightness=%@",
+                    source.rawValue,
+                    luxText,
+                    strength,
+                    width,
+                    tint,
+                    diag?.windowLevel ?? LockScreenEdgeLightSpec.edgeLightShieldingLevel,
+                    diag?.spaceID.map(String.init) ?? "nil",
+                    diag?.windowNumber ?? -1,
+                    (diag?.isBrightnessBoosted ?? false) ? "true" : "false",
+                    savedBrightText
+                ),
+                includeLockElapsed: true
+            )
+
+        case .updateIntensity(let strength, _, let tint, _, _):
+            guard isEdgeLightActive else { return }
+            islandController.updateEdgeLight(strength: strength, tint: tint)
+
+        case .turnOff(let reason, let immediate):
+            islandController.dismissEdgeLight(animated: !immediate)
+            isEdgeLightActive = false
+            recordEvent(
+                event: "edge_light_extinguished",
+                detail: "reason=\(reason.rawValue) immediate=\(immediate)",
+                includeLockElapsed: true
+            )
+        }
     }
 
     // MARK: - Safe Helpers & Telemetry Archiving (Zero Secrets)

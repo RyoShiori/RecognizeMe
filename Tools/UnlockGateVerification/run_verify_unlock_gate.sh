@@ -46,6 +46,11 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/LockScreen/LockScreenCAGlyphViews+Deterministic.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenIslandController.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenIslandPanelController.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenEdgeLightSpec.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenEdgeLightStateMachine.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenEdgeLightLayer.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenEdgeLightBrightnessController.swift" \
+    "$ROOT/RecognizeMe/LockScreen/LockScreenEdgeLightPanelController.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenIslandViews.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenNotchGeometry.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \

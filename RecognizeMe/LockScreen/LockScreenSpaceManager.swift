@@ -387,6 +387,28 @@ final class LockScreenSpaceManager {
         return true
     }
 
+    /// Attaches windows to the already-active lock-screen space strictly WITHOUT creating a new space.
+    /// Used by sibling overlays (e.g., Lock-Screen Edge Light) sharing the Island's space lifecycle.
+    @discardableResult
+    func attachIfSpaceExists(windows: [NSWindow]) -> Bool {
+        guard let spaceID = activeSpaceID else { return false }
+        let numbers = windows.map(\.windowNumber).filter { $0 > 0 }
+        guard !numbers.isEmpty else { return false }
+        bridge.attachWindows(numbers, to: spaceID)
+        attachedWindowNumbers.formUnion(numbers)
+        return true
+    }
+
+    /// Returns whether `windowNumber` is currently tracked as attached to the active space.
+    func isWindowAttached(_ windowNumber: Int) -> Bool {
+        windowNumber > 0 && attachedWindowNumbers.contains(windowNumber)
+    }
+
+    /// Count of window numbers currently attached to the active space.
+    var attachedWindowCount: Int {
+        attachedWindowNumbers.count
+    }
+
     /// Detaches specific windows from our lock-screen space without destroying the space.
     func detach(windows: [NSWindow]) {
         guard let spaceID = activeSpaceID else { return }
