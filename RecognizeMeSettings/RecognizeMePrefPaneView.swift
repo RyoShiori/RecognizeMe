@@ -154,13 +154,16 @@ private struct PasswordSectionView: View {
                         Button(L10n.string("pane.password.changeButton")) {
                             model.openPasscodeSetup()
                         }
+                        .fixedSize()
                         Button(L10n.string("pane.password.removeButton")) {
                             model.pendingConfirmation = .removePassword
                         }
+                        .fixedSize()
                     } else {
                         Button(L10n.string("pane.password.setUpButton")) {
                             model.openPasscodeSetup()
                         }
+                        .fixedSize()
                     }
                 }
             } label: {
@@ -252,6 +255,7 @@ private struct FaceRecognitionSectionView: View {
                             model.openLoginItemsSettings()
                         }
                         .controlSize(.small)
+                        .fixedSize()
 
                         Toggle(
                             L10n.string("pane.face.loginItemToggle"),
@@ -261,6 +265,7 @@ private struct FaceRecognitionSectionView: View {
                     }
                 } label: {
                     Text(L10n.string("pane.face.loginItemToggle"))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Toggle(
@@ -276,29 +281,39 @@ private struct FaceRecognitionSectionView: View {
 
             if !model.dynamicFaces.isEmpty {
                 ForEach(model.dynamicFaces) { face in
-                    LabeledContent(evolutionRowLabel(for: face)) {
+                    LabeledContent {
                         HStack(spacing: 8) {
                             Text(verbatim: "\(face.totalDynamicCount)/\(face.maxDynamicObservations)")
                                 .foregroundStyle(Color.secondary)
+                                .fixedSize()
 
                             Button(L10n.string("pane.face.restoreOriginalButton")) {
                                 model.rollbackEvolution(for: face.userID)
                             }
+                            .fixedSize()
                         }
+                    } label: {
+                        Text(evolutionRowLabel(for: face))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else if model.hasDynamicObservations {
-                LabeledContent(L10n.string("pane.face.evolvedTemplateLabel")) {
+                LabeledContent {
                     HStack(spacing: 8) {
                         if model.totalDynamicObservationCount > 0 {
                             Text(verbatim: "\(model.totalDynamicObservationCount)/\(model.maxDynamicObservations)")
                                 .foregroundStyle(Color.secondary)
+                                .fixedSize()
                         }
 
                         Button(L10n.string("pane.face.restoreOriginalButton")) {
                             model.rollbackEvolution()
                         }
+                        .fixedSize()
                     }
+                } label: {
+                    Text(L10n.string("pane.face.evolvedTemplateLabel"))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         } header: {
@@ -311,7 +326,7 @@ private struct FaceRecognitionSectionView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 // Centered circular Face slots (Primary + optional Alternate) + translucent "+" button directly on canvas
-                HStack(alignment: .top, spacing: 44) {
+                HStack(alignment: .top, spacing: 32) {
                     Spacer(minLength: 0)
 
                     ForEach(Array(model.enrolledFaces.prefix(RecognizeMeSharedPaths.maxEnrolledFaces))) { face in
@@ -390,14 +405,20 @@ private struct SecurityPermissionsSectionView: View {
             }
 
             if model.isLockedOut {
-                LabeledContent(L10n.string("pane.security.lockoutLabel")) {
+                LabeledContent {
                     HStack(spacing: 8) {
                         Text(model.lockoutReasonText)
                             .foregroundStyle(Color.orange)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button(L10n.string("pane.security.lockoutResetButton")) {
                             model.resetLockout()
                         }
+                        .fixedSize()
                     }
+                } label: {
+                    Text(L10n.string("pane.security.lockoutLabel"))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -427,24 +448,31 @@ private struct SecurityPermissionsSectionView: View {
                 Text(L10n.string("pane.security.idleTimeout5Min")).tag(TimeInterval(300))
             }
 
-            LabeledContent(L10n.string("pane.security.permissionsLabel")) {
+            LabeledContent {
                 HStack(spacing: 8) {
                     if model.cameraAuthorized && model.accessibilityTrusted {
                         Text(L10n.string("pane.security.permissionsGranted"))
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         if !model.cameraAuthorized {
                             Button(L10n.string("pane.security.cameraButton")) {
                                 model.requestOrOpenCameraPermission()
                             }
+                            .fixedSize()
                         }
                         if !model.accessibilityTrusted {
                             Button(L10n.string("pane.security.accessibilityButton")) {
                                 model.openAccessibilityPrivacySettings()
                             }
+                            .fixedSize()
                         }
                     }
                 }
+            } label: {
+                Text(L10n.string("pane.security.permissionsLabel"))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             VStack(alignment: .leading, spacing: 3) {
@@ -505,8 +533,56 @@ private struct AboutSectionView: View {
 private struct PrefPaneFooterView: View {
     @Bindable var model: PrefPaneViewModel
 
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
+            Button(L10n.string("pane.footer.checkForUpdatesButton")) {
+                model.checkForUpdates()
+            }
+            .disabled(model.isPerformingUninstall)
+            .fixedSize()
+
+            Button(L10n.string("pane.footer.uninstallButton"), role: .destructive) {
+                model.pendingConfirmation = .uninstall
+            }
+            .disabled(model.isPerformingUninstall)
+            .fixedSize()
+        }
+    }
+
+    private var stackedVersionMetadata: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(L10n.format("pane.footer.version", model.appVersionDisplay))
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+
+            Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
+                .font(.caption)
+                .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
+                .lineLimit(1)
+        }
+        .fixedSize()
+    }
+
+    private var wrappingVersionMetadata: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(L10n.format("pane.footer.version", model.appVersionDisplay))
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
+                .font(.caption)
+                .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var body: some View {
-        // Clean boxless footer bar directly on the System Settings canvas
+        // Clean boxless footer bar directly on the System Settings canvas.
+        // Uses `ViewThatFits` so compact locales keep metadata and buttons side-by-side while
+        // verbose locales (e.g. Russian, German, French) place action buttons on their own full-width
+        // row so neither buttons nor version strings truncate at System Settings' 500 pt detail width.
         VStack(alignment: .leading, spacing: 8) {
             if let banner = model.statusBannerMessage {
                 Text(banner)
@@ -515,35 +591,25 @@ private struct PrefPaneFooterView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Text(L10n.format("pane.footer.version", model.appVersionDisplay))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-
-                    Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
-                        .font(.caption)
-                        .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 0) {
+                    stackedVersionMetadata
+                    Spacer(minLength: 12)
+                    actionButtons
                 }
 
-                Spacer(minLength: 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        actionButtons
+                    }
 
-                Button(L10n.string("pane.footer.checkForUpdatesButton")) {
-                    model.checkForUpdates()
+                    wrappingVersionMetadata
                 }
-                .disabled(model.isPerformingUninstall)
-
-                Button(L10n.string("pane.footer.uninstallButton"), role: .destructive) {
-                    model.pendingConfirmation = .uninstall
-                }
-                .disabled(model.isPerformingUninstall)
             }
             .padding(.top, 8)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -581,6 +647,8 @@ private struct EnrolledFaceSlotView: View {
             Text(title)
                 .font(.subheadline)
                 .foregroundStyle(.primary.opacity(0.88))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -612,6 +680,8 @@ private struct AddFaceSlotView: View {
                 Text(title)
                     .font(.subheadline)
                     .foregroundStyle(.primary.opacity(0.88))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .contentShape(Rectangle())
         }

@@ -11,13 +11,21 @@
 //      (`.formStyle(.grouped)`) so every control, card, divider, picker, switch, button, and
 //      confirmation dialog renders with 100% native macOS styling while System Settings' outer
 //      `ScrollView(.vertical)` owns scrolling.
-//    - Exact synchronous initial height measurement in `loadMainView()` via a temporary offscreen
-//      `NSWindow`: macOS System Settings' `PrefPaneViewRepresentable` wraps `NSRemoteView` inside
-//      an `NSStackView` whose `sizeThatFits` reads `mainView.frame` from initial ViewBridge load
-//      and does not re-grow when the service window later calls `window.setContentSize(...)`.
-//      Measuring the true Form document height upfront (and never calling `window.setContentSize`
-//      after load) keeps the ViewBridge service window height locked 1:1 with `NSRemoteView` so
-//      AppKit's bottom-left origin never clips the top of the pane above the titlebar.
+//    - Exact synchronous initial sizing in `loadMainView()` via a temporary offscreen `NSWindow`:
+//      `NSPrefRemoteViewService` (`legacyLoader-arm64`) captures `mainView.frame` at initial
+//      ViewBridge load as the service window size, and host-side `NSRemoteView.intrinsicContentSize`
+//      returns that fixed `serviceViewSize` (ignoring `intrinsicContentSize.width == noIntrinsicMetric`).
+//      In macOS System Settings (`PrefPaneViewRepresentable`), `NSRemoteView` is centered inside an
+//      `NSStackView` within the detail column (`ceil(508 * _NSLocalizedUserInterfaceWidthFactor())`,
+//      i.e. `508 pt` in EN/CJK and `582 pt` in RU on macOS 15 Sequoia). Using the legacy `668 pt`
+//      width overflows Sequoia's narrow detail column and clips the right side of every row, while
+//      enabling `NSPrefPaneSupportsAutoLayout` forces `H:[currentPrefView(668)]` inside
+//      `PreferencePanes.framework`. Sizing the pane to `500 pt` (matching `NSPrefPaneMinimumWidth`
+//      and modern System Settings' detail column) guarantees zero horizontal clipping across all
+//      macOS versions and locales, and measuring the grouped `Form` document height upfront at that
+//      exact width (without ever calling `window.setContentSize` after load) keeps the ViewBridge
+//      service window height locked 1:1 with `NSRemoteView` so AppKit's bottom-left origin never
+//      clips the top of the pane above the titlebar.
 //    - If dynamic content later grows taller than the allocated pane height (e.g. status banner,
 //      lockout row, or added face before pane reload), inner scrolling automatically enables as a
 //      fallback so bottom controls remain reachable while the top stays anchored.
@@ -124,10 +132,13 @@ private final class PrefPaneContainerView: NSView {
     private var pendingScrollModeSync: Bool = false
     private var isPaneActive: Bool = false
 
-    /// Default legacy System Settings detail width (`+[NSPrefPaneUtils showAllScrollViewWidth]`).
-    /// Used as the initial measurement width so `NSPrefRemoteViewService` hands System Settings
-    /// the exact Form content height before ViewBridge locks the `NSRemoteView` frame.
-    private static let initialSeedWidth: CGFloat = 668
+    /// Modern System Settings detail-column width (`500 pt`, comfortably within macOS System
+    /// Settings' `ceil(508 * _NSLocalizedUserInterfaceWidthFactor())` detail column and aligned
+    /// with `NSPrefPaneMinimumWidth = 500` in Info.plist). `NSPrefRemoteViewService` locks the
+    /// ViewBridge `serviceViewSize` to `mainView.frame`, so both initial height measurement and
+    /// initial frame width MUST use this width rather than the legacy `668 pt` System Preferences
+    /// width (which overflows and clips the right side on macOS 15 Sequoia).
+    private static let preferredWidth: CGFloat = 500
     private static let minimumHeight: CGFloat = 420
     private static let fallbackHeight: CGFloat = 860
     private static let measurementProbeHeight: CGFloat = 2400
@@ -135,7 +146,7 @@ private final class PrefPaneContainerView: NSView {
     init(model: PrefPaneViewModel) {
         let initialHeight = Self.measureInitialContentHeight(
             model: model,
-            width: Self.initialSeedWidth
+            width: Self.preferredWidth
         )
         self.initialContentHeight = initialHeight
         self.measuredContentHeight = initialHeight
@@ -147,7 +158,7 @@ private final class PrefPaneContainerView: NSView {
         hosting.sizingOptions = []
         self.hostingView = hosting
 
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.initialSeedWidth, height: initialHeight))
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.preferredWidth, height: initialHeight))
 
         self.wantsLayer = true
         self.layer?.backgroundColor = NSColor.clear.cgColor
