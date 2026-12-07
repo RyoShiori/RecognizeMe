@@ -5,7 +5,7 @@
 //
 //  Root App window host managing all enrollment presentation states:
 //    - `.tutorial(.welcome / .howToSetUp)`: Page 1 tutorial (zero camera startup)
-//    - `.capturing`: App window dimmed & frozen in Waiting State while Notch Black Panel runs capture
+//    - `.capturing`: App window shows Waiting State until camera setup completes and the Notch panel opens
 //    - `.completed`: Wake-up completion state after Notch checkmark & retract
 //    - `.cardinalTimeout`: 60.0 s timeout full-page recovery (Try Again / Fewer Angles / Cancel)
 //    - `.failed`: Failure full-page recovery (Try Again / Cancel)
@@ -98,8 +98,19 @@ struct ContentView: View {
                 .transition(.opacity)
 
             case .capturing:
-                AppWaitingView(language: coordinator.language)
+                if coordinator.isExternalCameraConfirmationPresented {
+                    ExternalCameraConfirmationView(
+                        isSaving: coordinator.isSavingExternalCameraApproval,
+                        saveFailed: coordinator.externalCameraApprovalSaveFailed,
+                        language: coordinator.language,
+                        onUseCamera: coordinator.approveExternalCameraUse,
+                        onCancel: coordinator.rejectExternalCameraUse
+                    )
                     .transition(.opacity)
+                } else {
+                    AppWaitingView(language: coordinator.language)
+                        .transition(.opacity)
+                }
 
             case .completed(let usedFewerAngles):
                 EnrollmentCompleteView(
@@ -133,17 +144,30 @@ struct ContentView: View {
                 .transition(.opacity)
 
             case .failed(let reason):
-                EnrollmentFailureView(
-                    reason: reason,
-                    language: coordinator.language,
-                    onTryAgain: {
-                        coordinator.startCapture()
-                    },
-                    onCancel: {
-                        coordinator.returnToTutorial(.welcome)
-                    }
-                )
-                .transition(.opacity)
+                if reason == .noCameraDetected {
+                    NoCameraDetectedView(
+                        language: coordinator.language,
+                        onTryAgain: {
+                            coordinator.startCapture()
+                        },
+                        onCancel: {
+                            coordinator.returnToTutorial(.welcome)
+                        }
+                    )
+                    .transition(.opacity)
+                } else {
+                    EnrollmentFailureView(
+                        reason: reason,
+                        language: coordinator.language,
+                        onTryAgain: {
+                            coordinator.startCapture()
+                        },
+                        onCancel: {
+                            coordinator.returnToTutorial(.welcome)
+                        }
+                    )
+                    .transition(.opacity)
+                }
             }
         }
         .frame(
@@ -151,6 +175,7 @@ struct ContentView: View {
             height: TutorialLayoutConstants.macWindowHeight
         )
         .animation(.easeInOut(duration: 0.28), value: coordinator.step)
+        .animation(.spring(response: 0.35, dampingFraction: 0.86), value: coordinator.isExternalCameraConfirmationPresented)
         .background(
             HostWindowAccessor { window in
                 coordinator.attachHostWindow(window)

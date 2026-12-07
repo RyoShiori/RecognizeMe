@@ -32,7 +32,7 @@ struct EnrollmentFailureView: View {
                     .foregroundStyle(Color(nsColor: .labelColor))
                     .accessibilityAddTraits(.isHeader)
 
-                Text(CaptureStrings.failureMessage(language: language))
+                Text(CaptureStrings.failureMessage(reason: reason, language: language))
                     .font(.system(size: TutorialLayoutConstants.messageFontSize, weight: .regular))
                     .foregroundStyle(Color(nsColor: .gray))
                     .padding(.top, 8)

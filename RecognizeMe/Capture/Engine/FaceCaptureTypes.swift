@@ -17,8 +17,8 @@ import Foundation
 
 // MARK: - Shared Camera Device Selection
 
-/// Selects physical Apple cameras off `@MainActor` while rejecting virtual CMIO extensions,
-/// Continuity Camera, suspended clamshell cameras, and untrusted external cameras.
+/// Selects built-in cameras preferentially and only permits an explicitly approved physical
+/// external camera for lock-screen authentication.
 nonisolated enum CameraDeviceSelector {
     /// CoreAudio `kAudioDeviceTransportTypeVirtual` (`'virt'`).
     private static let virtualTransportType: Int32 = 0x76697274
@@ -112,50 +112,186 @@ nonisolated enum CameraDeviceSelector {
     }
 
     static func isVirtualCamera(_ device: AVCaptureDevice) -> Bool {
-        if device.transportType == virtualTransportType || device.deviceType == .continuityCamera {
+        isVirtualCamera(
+            transportType: device.transportType,
+            deviceType: device.deviceType,
+            plugInBundleID: cmioPlugInBundleID(for: device.uniqueID),
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        )
+    }
+
+    static func isVirtualCamera(
+        transportType: Int32,
+        deviceType: AVCaptureDevice.DeviceType,
+        plugInBundleID: String?,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        if transportType == virtualTransportType || deviceType == .continuityCamera {
             return true
         }
-        if let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID) {
+        if let plugInBundleID {
             if !plugInBundleID.hasPrefix("com.apple.") || disallowedApplePlugInBundleIDs.contains(plugInBundleID) {
                 return true
             }
         }
-        let model = device.modelID.lowercased()
-        let name = device.localizedName.lowercased()
+        let model = modelID.lowercased()
+        let name = localizedName.lowercased()
         return model.contains("virtual") || name.contains("virtual camera")
     }
 
-    static func isUsableAppleCamera(_ device: AVCaptureDevice) -> Bool {
-        guard device.isConnected, !device.isSuspended, !isVirtualCamera(device) else {
-            return false
-        }
+    private static func hasTrustedApplePlugIn(_ device: AVCaptureDevice) -> Bool {
         guard let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID),
               plugInBundleID.hasPrefix("com.apple."),
               !disallowedApplePlugInBundleIDs.contains(plugInBundleID) else {
             return false
         }
-        return device.deviceType == .builtInWideAngleCamera || device.manufacturer == "Apple Inc."
+        return true
     }
 
-    /// Lock-screen authentication strictly allows active, non-suspended built-in Mac / Apple display
-    /// hardware cameras backed by an Apple platform CMIO plug-in.
-    static func selectLockScreenCamera() -> AVCaptureDevice? {
+    static func isUsableBuiltInCamera(_ device: AVCaptureDevice) -> Bool {
+        guard device.isConnected, !device.isSuspended, !isVirtualCamera(device) else {
+            return false
+        }
+        return device.deviceType == .builtInWideAngleCamera
+            && hasTrustedApplePlugIn(device)
+    }
+
+    /// External cameras are trusted only when CoreMediaIO reports an Apple platform plug-in.
+    /// The manufacturer may be third-party (for example a Logitech UVC webcam); virtual transport,
+    /// virtual naming, Continuity Camera, non-Apple CMIO plug-ins and inactive devices remain denied.
+    static func isUsableExternalCamera(_ device: AVCaptureDevice) -> Bool {
+        isUsableExternalCamera(
+            deviceType: device.deviceType,
+            isConnected: device.isConnected,
+            isSuspended: device.isSuspended,
+            transportType: device.transportType,
+            plugInBundleID: cmioPlugInBundleID(for: device.uniqueID),
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        )
+    }
+
+    static func isUsableExternalCamera(
+        deviceType: AVCaptureDevice.DeviceType,
+        isConnected: Bool,
+        isSuspended: Bool,
+        transportType: Int32,
+        plugInBundleID: String?,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        guard isConnected,
+              !isSuspended,
+              deviceType == .external,
+              let plugInBundleID,
+              plugInBundleID.hasPrefix("com.apple."),
+              !disallowedApplePlugInBundleIDs.contains(plugInBundleID),
+              !isVirtualCamera(
+                transportType: transportType,
+                deviceType: deviceType,
+                plugInBundleID: plugInBundleID,
+                modelID: modelID,
+                localizedName: localizedName
+              ) else {
+            return false
+        }
+        return true
+    }
+
+    static func selectBuiltInCamera() -> AVCaptureDevice? {
         if let builtIn = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified),
-           isUsableAppleCamera(builtIn) {
+           isUsableBuiltInCamera(builtIn) {
             return builtIn
         }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external],
+            deviceTypes: [.builtInWideAngleCamera],
             mediaType: .video,
             position: .unspecified
         )
-        return discovery.devices.first { isUsableAppleCamera($0) }
+        return discovery.devices.first { isUsableBuiltInCamera($0) }
     }
 
-    /// Enrollment uses the exact same trusted Apple camera policy as lock-screen authentication so an
-    /// unsupported external/Continuity camera can never enroll and then silently fail on the lock screen.
-    static func selectDefaultCamera() -> AVCaptureDevice? {
-        selectLockScreenCamera()
+    static func selectExternalCamera(preferredUniqueID: String? = nil) -> AVCaptureDevice? {
+        let cameras = selectExternalCameras()
+        if let preferredUniqueID,
+           let preferred = cameras.first(where: { $0.uniqueID == preferredUniqueID }) {
+            return preferred
+        }
+        return cameras.first
+    }
+
+    private static func selectExternalCameras() -> [AVCaptureDevice] {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.external],
+            mediaType: .video,
+            position: .unspecified
+        )
+        return discovery.devices.filter { isUsableExternalCamera($0) }
+    }
+
+    enum SelectionPlan: Equatable, Sendable {
+        case builtIn
+        case approvedExternal(String)
+        case confirmationRequired(String)
+        case unavailable
+    }
+
+    static func selectionPlan(
+        builtInUniqueID: String?,
+        externalUniqueID: String?,
+        approvedExternalUniqueID: String?,
+        allowsConfirmation: Bool
+    ) -> SelectionPlan {
+        if builtInUniqueID != nil {
+            return .builtIn
+        }
+        guard let externalUniqueID else {
+            return .unavailable
+        }
+        if externalUniqueID == approvedExternalUniqueID {
+            return .approvedExternal(externalUniqueID)
+        }
+        return allowsConfirmation ? .confirmationRequired(externalUniqueID) : .unavailable
+    }
+
+    static func selectedExternalUniqueID(
+        for plan: SelectionPlan,
+        userConfirmed: Bool
+    ) -> String? {
+        switch plan {
+        case .approvedExternal(let uniqueID):
+            return uniqueID
+        case .confirmationRequired(let uniqueID):
+            return userConfirmed ? uniqueID : nil
+        case .builtIn, .unavailable:
+            return nil
+        }
+    }
+
+    /// Lock-screen capture never prompts: built-in is preferred, and an external camera is
+    /// eligible only when its exact uniqueID was approved during an interactive enrollment flow.
+    static func selectLockScreenCamera(approvedExternalCameraID: String? = nil) -> AVCaptureDevice? {
+        if let builtIn = selectBuiltInCamera() {
+            return builtIn
+        }
+        guard let approvedExternalCameraID,
+              let external = selectExternalCameras().first(where: { $0.uniqueID == approvedExternalCameraID }),
+              case .approvedExternal(let approvedID) = selectionPlan(
+                builtInUniqueID: nil,
+                externalUniqueID: external.uniqueID,
+                approvedExternalUniqueID: approvedExternalCameraID,
+                allowsConfirmation: false
+              ),
+              external.uniqueID == approvedID else {
+            return nil
+        }
+        return external
+    }
+
+    static func selectDefaultCamera(approvedExternalCameraID: String? = nil) -> AVCaptureDevice? {
+        selectLockScreenCamera(approvedExternalCameraID: approvedExternalCameraID)
     }
 }
 

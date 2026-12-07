@@ -35,6 +35,7 @@ enum EnrollmentFlowStep: Equatable, Sendable {
 nonisolated enum EnrollmentFailureReason: Error, Equatable, Sendable {
     case cameraPermissionDenied
     case cameraUnavailable
+    case noCameraDetected
     case sessionInterrupted
     case verificationTimeout
 
@@ -47,7 +48,7 @@ nonisolated enum EnrollmentFailureReason: Error, Equatable, Sendable {
 
 /// Internal capture phase inside the Notch Black Panel.
 enum CapturePhase: Equatable, Sendable {
-    /// Notch expanding & camera stream warming up.
+    /// Camera setup is warming up before the capture panel expands.
     case initializing
     /// Center pose capture (`PoseBucketSetKind.center`): continuous circular framing ring.
     case centerCapture
@@ -549,15 +550,51 @@ enum CaptureStrings {
         if reason.usesTimeoutTitle {
             return timeoutTitle(language: language)
         }
+        switch reason {
+        case .noCameraDetected:
+            return L10n.string("camera.noDevice.title", localeOverride: language)
+        default:
+            break
+        }
         return L10n.string("enroll.failure.title", localeOverride: language)
     }
 
-    static func failureMessage(language: AppLocaleOverride? = nil) -> String {
-        L10n.string("enroll.failure.message", localeOverride: language)
+    static func failureMessage(
+        reason: EnrollmentFailureReason,
+        language: AppLocaleOverride? = nil
+    ) -> String {
+        if reason == .noCameraDetected {
+            return L10n.string("camera.noDevice.message", localeOverride: language)
+        }
+        return L10n.string("enroll.failure.message", localeOverride: language)
     }
 
     static func cameraPermissionHint(language: AppLocaleOverride? = nil) -> String {
         L10n.string("enroll.failure.cameraPermissionHint", localeOverride: language)
+    }
+
+    static func externalCameraConfirmationTitle(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.confirm.title", localeOverride: language)
+    }
+
+    static func externalCameraConfirmationMessage(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.confirm.message", localeOverride: language)
+    }
+
+    static func externalCameraUseButton(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.confirm.use", localeOverride: language)
+    }
+
+    static func externalCameraContinueButton(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("setup.common.continueButton", localeOverride: language)
+    }
+
+    static func externalCameraCancelButton(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.confirm.cancel", localeOverride: language)
+    }
+
+    static func externalCameraApprovalSaveError(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.approval.saveError", localeOverride: language)
     }
 
     static func tryAgainButtonTitle(language: AppLocaleOverride? = nil) -> String {

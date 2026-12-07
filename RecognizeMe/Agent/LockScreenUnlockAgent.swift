@@ -1114,6 +1114,7 @@ final class LockScreenUnlockAgent {
         if !cameraFeed.isRunning {
             let detector = facePresenceDetector
             cameraFeed.start(
+                approvedExternalCameraID: currentSettings.approvedExternalCameraID,
                 onFrame: { [weak self] frame in
                     self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
                 },
@@ -1289,6 +1290,7 @@ final class LockScreenUnlockAgent {
         if !cameraFeed.isRunning {
             let detector = facePresenceDetector
             cameraFeed.start(
+                approvedExternalCameraID: currentSettings.approvedExternalCameraID,
                 onFrame: { [weak self] frame in
                     self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
                 },

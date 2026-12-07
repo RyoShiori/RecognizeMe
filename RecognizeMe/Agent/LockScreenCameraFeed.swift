@@ -143,6 +143,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     /// Starts capturing mirrored frames on `sessionQueue`.
     /// Fails closed immediately if Camera TCC permission is not already `.authorized` (never prompts on lock screen).
     func start(
+        approvedExternalCameraID: String? = nil,
         onFrame: @escaping @Sendable (LockScreenCameraFrame) -> Void,
         onError: @escaping @Sendable (LockScreenCameraFeedError) -> Void
     ) {
@@ -166,7 +167,10 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         }
 
         sessionQueue.async { [weak self] in
-            self?.configureAndStartOnSessionQueue(generation: startGeneration)
+            self?.configureAndStartOnSessionQueue(
+                generation: startGeneration,
+                approvedExternalCameraID: approvedExternalCameraID
+            )
         }
     }
 
@@ -205,10 +209,15 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
 
     // MARK: - Private Camera Configuration (Runs Strictly on `sessionQueue`)
 
-    private func configureAndStartOnSessionQueue(generation expectedGen: UInt64) {
+    private func configureAndStartOnSessionQueue(
+        generation expectedGen: UInt64,
+        approvedExternalCameraID: String?
+    ) {
         guard isGenerationCurrent(expectedGen) else { return }
 
-        guard let device = CameraDeviceSelector.selectLockScreenCamera() else {
+        guard let device = CameraDeviceSelector.selectLockScreenCamera(
+            approvedExternalCameraID: approvedExternalCameraID
+        ) else {
             emitErrorAndStop(.cameraUnavailable, expectedGen: expectedGen)
             return
         }

@@ -10,8 +10,8 @@
 //    S2. RecognizeMeSecureFileIO enforces `0700` on pre-existing `0755` directories, writes `0600`
 //        files atomically without `0644` exposure, rejects symlinked directories, and
 //        RecognizeMeSecureMemory scrubs writable `CFData` + Swift `Data` buffers.
-//    S3. CameraDeviceSelector inspects CoreMediaIO DAL plug-in bundle IDs and rejects virtual /
-//        Continuity cameras while keeping enrollment and lock-screen eligibility aligned.
+//    S3. CameraDeviceSelector prioritizes built-in cameras, requires explicit per-device approval
+//        for physical external cameras, and rejects virtual / Continuity cameras.
 //    S4. FeedbackArbiter fails closed (`.lowCaptureQuality`) when Vision `captureQuality` is `nil`.
 //
 
@@ -140,6 +140,123 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
     let enrollCam = CameraDeviceSelector.selectDefaultCamera()
     try check(lockCam?.uniqueID == enrollCam?.uniqueID, "Enrollment and lock-screen camera selection diverged")
 
+    let builtInPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: "built-in-id",
+        externalUniqueID: "uvc-id",
+        approvedExternalUniqueID: nil,
+        allowsConfirmation: true
+    )
+    try check(builtInPlan == .builtIn, "Built-in camera must take priority without requesting external-camera confirmation")
+
+    let externalPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: nil,
+        externalUniqueID: "uvc-id",
+        approvedExternalUniqueID: nil,
+        allowsConfirmation: true
+    )
+    try check(externalPlan == .confirmationRequired("uvc-id"), "Unapproved external camera must require confirmation")
+    try check(
+        CameraDeviceSelector.selectedExternalUniqueID(for: externalPlan, userConfirmed: true) == "uvc-id",
+        "Accepted external-camera confirmation did not select the camera"
+    )
+    try check(
+        CameraDeviceSelector.selectedExternalUniqueID(for: externalPlan, userConfirmed: false) == nil,
+        "Rejected external-camera confirmation must fail closed"
+    )
+    try check(
+        CameraDeviceSelector.selectionPlan(
+            builtInUniqueID: nil,
+            externalUniqueID: nil,
+            approvedExternalUniqueID: nil,
+            allowsConfirmation: true
+        ) == .unavailable,
+        "No cameras must produce unavailable"
+    )
+    try check(
+        CameraDeviceSelector.selectionPlan(
+            builtInUniqueID: nil,
+            externalUniqueID: "uvc-id",
+            approvedExternalUniqueID: nil,
+            allowsConfirmation: false
+        ) == .unavailable,
+        "Lock-screen policy must not use an unapproved external camera"
+    )
+    try check(
+        CameraDeviceSelector.selectionPlan(
+            builtInUniqueID: nil,
+            externalUniqueID: "uvc-id",
+            approvedExternalUniqueID: "uvc-id",
+            allowsConfirmation: false
+        ) == .approvedExternal("uvc-id"),
+        "Lock-screen policy must use the exact previously approved camera"
+    )
+
+    let physicalUVCAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .external,
+        isConnected: true,
+        isSuspended: false,
+        transportType: 0x75736220,
+        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        modelID: "UVC Webcam",
+        localizedName: "Logitech Webcam"
+    )
+    try check(physicalUVCAllowed, "Physical third-party UVC camera backed by Apple's CMIO plug-in must be eligible")
+
+    let virtualCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .external,
+        isConnected: true,
+        isSuspended: false,
+        transportType: 0x76697274,
+        plugInBundleID: "com.apple.cmio.DAL.VirtualCamera",
+        modelID: "Virtual Camera",
+        localizedName: "Virtual Camera"
+    )
+    try check(!virtualCameraAllowed, "Virtual transport / naming must be rejected")
+
+    let continuityCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .continuityCamera,
+        isConnected: true,
+        isSuspended: false,
+        transportType: 0,
+        plugInBundleID: "com.apple.cmio.ContinuityCaptureAgent",
+        modelID: "Continuity Camera",
+        localizedName: "iPhone Camera"
+    )
+    try check(!continuityCameraAllowed, "Continuity Camera must be rejected")
+
+    let thirdPartyCMIOAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .external,
+        isConnected: true,
+        isSuspended: false,
+        transportType: 0x75736220,
+        plugInBundleID: "com.example.virtualcamera",
+        modelID: "External Camera",
+        localizedName: "External Camera"
+    )
+    try check(!thirdPartyCMIOAllowed, "Third-party CMIO plug-ins must remain rejected")
+
+    let suspendedCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .external,
+        isConnected: true,
+        isSuspended: true,
+        transportType: 0x75736220,
+        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        modelID: "UVC Webcam",
+        localizedName: "USB Webcam"
+    )
+    try check(!suspendedCameraAllowed, "Suspended external cameras must be rejected")
+
+    let disconnectedCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
+        deviceType: .external,
+        isConnected: false,
+        isSuspended: false,
+        transportType: 0x75736220,
+        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        modelID: "UVC Webcam",
+        localizedName: "USB Webcam"
+    )
+    try check(!disconnectedCameraAllowed, "Disconnected external cameras must be rejected")
+
     let discovery = AVCaptureDevice.DiscoverySession(
         deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
         mediaType: .video,
@@ -149,10 +266,13 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         if let bundleID = CameraDeviceSelector.cmioPlugInBundleID(for: dev.uniqueID),
            !bundleID.hasPrefix("com.apple.") {
             try check(CameraDeviceSelector.isVirtualCamera(dev), "Third-party CMIO plug-in \(bundleID) must be classified as virtual")
-            try check(!CameraDeviceSelector.isUsableAppleCamera(dev), "Third-party CMIO plug-in \(bundleID) must be rejected")
+            try check(!CameraDeviceSelector.isUsableExternalCamera(dev), "Third-party CMIO plug-in \(bundleID) must be rejected")
+        }
+        if dev.deviceType == .continuityCamera {
+            try check(!CameraDeviceSelector.isUsableExternalCamera(dev), "Continuity Camera device must be rejected")
         }
     }
-    print("[PASS] S3: CameraDeviceSelector CMIO plug-in verification & enrollment/lock parity verified.")
+    print("[PASS] S3: built-in priority, external consent, UVC eligibility & virtual-camera rejection verified.")
 }
 
 private nonisolated func testS4FeedbackArbiterFailClosedQuality() throws {

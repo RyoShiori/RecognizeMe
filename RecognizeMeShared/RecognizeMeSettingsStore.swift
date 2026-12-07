@@ -119,6 +119,9 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// (`0` = disabled by default; presets `900`, `1800`, `2700` [45 min], `3600`, `14400`).
     /// Face unlocks never reset this timer; once elapsed, Touch ID or login password is required again.
     var reauthTimeoutSeconds: TimeInterval = 0.0
+    /// External camera explicitly approved in the interactive enrollment flow. The lock-screen
+    /// agent will only use this exact device when no built-in camera is available.
+    var approvedExternalCameraID: String? = nil
     /// Last app version string (`MARKETING_VERSION (CFBundleVersion)`) seen at startup for one-shot upgrade finalization.
     var lastSeenAppVersion: String? = nil
     /// ISO-8601 timestamp of last modification.
@@ -136,6 +139,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled: Bool = true,
         idleTimeoutSeconds: TimeInterval = 120.0,
         reauthTimeoutSeconds: TimeInterval = 0.0,
+        approvedExternalCameraID: String? = nil,
         lastSeenAppVersion: String? = nil,
         updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
     ) {
@@ -147,6 +151,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.templateEvolutionEnabled = templateEvolutionEnabled
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.reauthTimeoutSeconds = reauthTimeoutSeconds
+        self.approvedExternalCameraID = approvedExternalCameraID
         self.lastSeenAppVersion = lastSeenAppVersion
         self.updatedAtISO8601 = updatedAtISO8601
     }
@@ -154,7 +159,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, agentEnabled, delayUnlockAfterLock, edgeLightEnabled, maxFailedAttempts
         case templateEvolutionEnabled, idleTimeoutSeconds
-        case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
+        case reauthTimeoutSeconds, approvedExternalCameraID, lastSeenAppVersion, updatedAtISO8601
     }
 
     init(from decoder: Decoder) throws {
@@ -167,6 +172,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
         idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
         reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
+        approvedExternalCameraID = try c.decodeIfPresent(String.self, forKey: .approvedExternalCameraID)
         lastSeenAppVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenAppVersion)
         updatedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? RecognizeMeDateFormatting.iso8601String()
     }
