@@ -305,6 +305,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         // `loginItemState` via `SMAppService.mainApp.status`, then handles default interactive launch routing.
         Task { @MainActor [weak self] in
             guard let self, let agent = self.agent else { return }
+            await agent.waitForPolicyReady()
             await agent.refreshReadinessState()
             await self.performVersionFinalizationIfNeeded(agent: agent)
             if !hasExplicitLaunchAction && !self.options.backgroundOnly && !launchedAsLoginItem {
@@ -918,8 +919,10 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return (false, nil)
         }
 
-        let deadline = Date().addingTimeInterval(2.5)
-        while Date() < deadline {
+        let deadlineMono = RecognizeMeMonotonicClock.continuousSeconds().map { $0 + 2.5 }
+        while let deadline = deadlineMono,
+              let nowMono = RecognizeMeMonotonicClock.continuousSeconds(),
+              nowMono < deadline {
             if let snap = RecognizeMeSettingsStore.loadStatusSnapshot(),
                snap.agentPID == launchedPID {
                 return (true, snap)
@@ -979,6 +982,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             await runtime.adjudicator.clearEscrowedSecret()
             await runtime.adjudicator.clearPersistedLockoutState()
             RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
+            try? FileManager.default.removeItem(at: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL)
             fflush(stdout)
             exit(0)
         }
@@ -987,7 +991,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func runStatusCLIAndExit() {
         Task { @MainActor in
             let settings = RecognizeMeSettingsStore.loadSettings()
-            let runtime = RecognitionPipelineRuntime()
+            let runtime = RecognitionPipelineRuntime(
+                adjudicator: UnlockAdjudicator(readOnly: true)
+            )
             await runtime.adjudicator.updateRuntimePolicy(
                 maxConsecutiveFailures: settings.maxFailedAttempts,
                 templateEvolutionEnabled: settings.templateEvolutionEnabled,
@@ -1054,9 +1060,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         for app in others {
             app.terminate()
         }
-        // Wait briefly (bounded 500 ms) so departing instances finish CGS space teardown before we allocate ours.
-        let deadline = Date().addingTimeInterval(0.50)
-        while Date() < deadline {
+        // Wait briefly (bounded 500 ms monotonic) so departing instances finish CGS space teardown before we allocate ours.
+        let deadlineMono = RecognizeMeMonotonicClock.continuousSeconds().map { $0 + 0.50 }
+        while let deadline = deadlineMono,
+              let nowMono = RecognizeMeMonotonicClock.continuousSeconds(),
+              nowMono < deadline {
             let alive = others.contains { app in
                 !app.isTerminated && kill(app.processIdentifier, 0) == 0
             }

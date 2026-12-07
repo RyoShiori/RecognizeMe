@@ -34,6 +34,12 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     var spaceAbsoluteLevel: Int32 = LockScreenSpaceManager.defaultAbsoluteLevel
     /// Owner tag in the on-disk CGS space reclaim ledger.
     var spaceOwnerTag: String = "ryo.RecognizeMe.lockScreenIsland"
+    /// Whether the island panel attaches to a real CGS space (`true` in production; `false` in headless tests).
+    var attachToCGSSpace: Bool = true
+    /// Whether `start()`/`stop()` lifecycle starts `LockScreenIslandController` (`true` in production; `false` in headless CLI tests).
+    var startIslandController: Bool = true
+    /// Whether status snapshots are written to `agent-status.json` (`true` in production; `false` in isolated tests).
+    var publishSystemStatusSnapshots: Bool = true
     /// Optional diagnostic badge shown on the island (`nil` in production).
     var diagnosticBadgeText: String? = nil
     /// Mute audio feedback (for automated tests).
@@ -75,6 +81,26 @@ nonisolated enum AgentUnlockPhase: String, Codable, Equatable, Sendable {
     case unlockedRetracting
     case failureShakingAndCarousel
     case yieldedToPasscode
+}
+
+/// Explicit startup policy-readiness state for `LockScreenUnlockAgent`.
+/// Never shares a sentinel numeric value (such as `0.0`) with a valid configured policy.
+nonisolated enum AgentRuntimePolicyState: Equatable, Sendable {
+    case uninitialized
+    case migrationFailed(failedItemCount: Int)
+    case ready(reauthPolicy: ReauthTimeoutPolicy)
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    var isReauthTimeoutEnabled: Bool {
+        if case .ready(let policy) = self {
+            return policy.isEnabled
+        }
+        return false
+    }
 }
 
 /// Strictly non-secret structured audit event persisted to `agent-events.jsonl` and shown on Status UI.
@@ -121,6 +147,8 @@ final class LockScreenUnlockAgent {
     // MARK: - Observable State (Shared with First-Launch Onboarding & Status Publisher)
 
     private(set) var isRunning: Bool = false
+    private(set) var startupPolicyState: AgentRuntimePolicyState = .uninitialized
+    private(set) var hasInstalledWorkspaceObservers: Bool = false
     private(set) var currentSettings: RecognizeMeSettings
     private(set) var phase: AgentUnlockPhase = .stopped
     private(set) var isScreenLocked: Bool = false
@@ -160,9 +188,13 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private let hidInputReader: any LockScreenHIDInputReading
     @ObservationIgnored private var ambientLightSensor: (any AmbientLightSensorProviding)?
     @ObservationIgnored private let systemEdgeLightProvider: any SystemEdgeLightActiveProviding
+    @ObservationIgnored private let legacyKeychainMigrationHandler: @Sendable () -> KeychainLegacyMigrationOutcome
 
     // MARK: - Lock-Session Runtime Bookkeeping
 
+    @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored private var policyReadyTask: Task<Void, Never>?
+    @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var lockCycleID = UUID()
     @ObservationIgnored private var lockSessionStartMediaTime: CFTimeInterval?
     @ObservationIgnored private var lockUIShownMediaTime: CFTimeInterval?
@@ -214,7 +246,9 @@ final class LockScreenUnlockAgent {
         facePresenceDetector: any LockScreenFacePresenceDetecting = VisionLockScreenFacePresenceDetector(),
         hidInputReader: any LockScreenHIDInputReading = SystemLockScreenHIDInputReader(),
         ambientLightSensor: (any AmbientLightSensorProviding)? = nil,
-        systemEdgeLightProvider: any SystemEdgeLightActiveProviding = AVFoundationSystemEdgeLightActiveProvider()
+        systemEdgeLightProvider: any SystemEdgeLightActiveProviding = AVFoundationSystemEdgeLightActiveProvider(),
+        sessionMonitor: LockScreenSessionMonitor? = nil,
+        legacyKeychainMigrationHandler: (@Sendable () -> KeychainLegacyMigrationOutcome)? = nil
     ) {
         self.configuration = configuration
         var loadedSettings = initialSettings ?? RecognizeMeSettingsStore.loadSettings()
@@ -233,6 +267,11 @@ final class LockScreenUnlockAgent {
         self.hidInputReader = hidInputReader
         self.ambientLightSensor = ambientLightSensor
         self.systemEdgeLightProvider = systemEdgeLightProvider
+        self.legacyKeychainMigrationHandler = legacyKeychainMigrationHandler ?? {
+            RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                markerFileURL: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL
+            )
+        }
         self.unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
         self.edgeLightStateMachine = LockScreenEdgeLightStateMachine(isSettingEnabled: loadedSettings.edgeLightEnabled)
 
@@ -242,14 +281,14 @@ final class LockScreenUnlockAgent {
         let islandConfig = LockScreenIslandConfiguration(
             spaceAbsoluteLevel: configuration.spaceAbsoluteLevel,
             spaceOwnerTag: configuration.spaceOwnerTag,
-            attachToCGSSpace: true,
+            attachToCGSSpace: configuration.attachToCGSSpace,
             followSystemLockState: false,
             muteAudio: configuration.muteAudio,
             diagnosticBadgeText: configuration.diagnosticBadgeText,
             manageEdgeLightDisplayBrightness: true
         )
         self.islandController = LockScreenIslandController(configuration: islandConfig)
-        self.sessionMonitor = LockScreenSessionMonitor()
+        self.sessionMonitor = sessionMonitor ?? LockScreenSessionMonitor()
         self.isScreenLocked = self.sessionMonitor.snapshot.shouldPresentLockIsland
         self.sessionMonitor.onChange = { [weak self] snapshot in
             self?.handleLockSessionSnapshotChanged(snapshot)
@@ -261,12 +300,19 @@ final class LockScreenUnlockAgent {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        startupPolicyState = .uninitialized
+        hasInstalledWorkspaceObservers = false
         phase = .standbyUnlocked
 
-        // 1. Start island controller -> runs stale CGS space reclaim & allocates single idempotent space.
-        islandController.start()
-        lastSpaceAudit = islandController.lastSpaceAudit
-        activeSpaceID = islandController.spaceManager.activeSpaceID
+        // 1. Start island controller -> runs stale CGS space reclaim & allocates single idempotent space
+        //    (does NOT register lock/wake listeners because `followSystemLockState == false`).
+        if configuration.startIslandController {
+            islandController.start()
+            lastSpaceAudit = islandController.lastSpaceAudit
+            activeSpaceID = islandController.spaceManager.activeSpaceID
+        }
 
         let staleCount = lastSpaceAudit?.staleLedgerEntriesFound.count ?? 0
         let reclaimed = lastSpaceAudit?.reclaimedLiveSpaceIDs ?? []
@@ -275,36 +321,90 @@ final class LockScreenUnlockAgent {
             detail: "spaceLevel=\(configuration.spaceAbsoluteLevel) activeSpace=\(activeSpaceID.map(String.init) ?? "nil") staleFound=\(staleCount) reclaimed=\(reclaimed) maxFailures=\(configuration.maxFailedAttempts) reauthTimeout=\(Int(configuration.reauthTimeoutSeconds))s"
         )
 
-        // 2. Observe display sleep/wake so camera turns off immediately on display sleep.
-        installWorkspaceObservers()
-
-        // 2b. Observe public read-only system Edge Light active state (macOS 26.2+).
-        _ = edgeLightStateMachine.setSystemEdgeLightActive(systemEdgeLightProvider.isSystemEdgeLightActive)
-        cancelSystemEdgeLightObservation = systemEdgeLightProvider.observeActiveChanges { [weak self] active in
-            self?.handleSystemEdgeLightActiveChanged(active)
-        }
-
-        // 3. Start three-channel lock-screen / screensaver monitor.
-        previousLockPresented = false
-        sessionMonitor.start()
-
-        Task { @MainActor [weak self] in
+        // 2. Apply runtime policy BEFORE enabling lock-screen / sleep-wake listeners so no unlock
+        //    judgment can ever race against an uninitialized policy window. Explicit one-time
+        //    legacy Keychain migration executes strictly here (never inside read-only `load()`/`--status`).
+        let migrationHandler = legacyKeychainMigrationHandler
+        let readyTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.lifecycleGeneration == generation {
+                    self.policyReadyTask = nil
+                }
+            }
+            let migrationOutcome = await Task.detached(priority: .utility) {
+                migrationHandler()
+            }.value
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
+            if case .completed(let migrated, let cleaned) = migrationOutcome, (migrated > 0 || cleaned > 0) {
+                self.recordEvent(
+                    event: "keychain_legacy_migration_completed",
+                    detail: "migrated=\(migrated) cleanedStaleLegacy=\(cleaned)"
+                )
+            } else if case .failed(let failedCount) = migrationOutcome {
+                // Fail closed even when reauthentication timeout is disabled (0 s): never transition to
+                // `.ready` or activate unlock listeners if legacy lockout/escrow migration failed.
+                self.startupPolicyState = .migrationFailed(failedItemCount: failedCount)
+                self.readinessState = .lockedOut(reason: .system)
+                self.publishStatusSnapshot(force: true)
+                self.recordEvent(
+                    event: "keychain_legacy_migration_failed",
+                    detail: "failedItems=\(failedCount) -> fail_closed"
+                )
+                return
+            }
+
             await self.pipelineRuntime.adjudicator.setAuditEventSink { [weak self] event, detail in
                 Task { @MainActor [weak self] in
                     self?.recordEvent(event: event, detail: detail)
                 }
             }
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
+
+            let configuredReauth = self.configuration.reauthTimeoutSeconds
             await self.pipelineRuntime.adjudicator.updateRuntimePolicy(
                 maxConsecutiveFailures: self.configuration.maxFailedAttempts,
                 templateEvolutionEnabled: self.currentSettings.templateEvolutionEnabled,
-                reauthTimeoutSeconds: self.configuration.reauthTimeoutSeconds
+                reauthTimeoutSeconds: configuredReauth
             )
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
+            self.startupPolicyState = .ready(
+                reauthPolicy: ReauthTimeoutPolicy.fromConfiguredSeconds(configuredReauth)
+            )
+        }
+        policyReadyTask = readyTask
+
+        // 3. Only AFTER policy initialization completes, install sleep/wake & lock-screen listeners.
+        startupTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.lifecycleGeneration == generation {
+                    self.startupTask = nil
+                }
+            }
+            await readyTask.value
+            guard let self, self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
+            guard self.startupPolicyState.isReady else {
+                await self.refreshReadinessState(forcePublish: true)
+                return
+            }
+
+            self.installWorkspaceObservers()
+
+            // Observe public read-only system Edge Light active state (macOS 26.2+).
+            _ = self.edgeLightStateMachine.setSystemEdgeLightActive(self.systemEdgeLightProvider.isSystemEdgeLightActive)
+            self.cancelSystemEdgeLightObservation = self.systemEdgeLightProvider.observeActiveChanges { [weak self] active in
+                self?.handleSystemEdgeLightActiveChanged(active)
+            }
+
+            // Start three-channel lock-screen / screensaver monitor strictly after policy is ready.
+            self.previousLockPresented = false
+            self.sessionMonitor.start()
+
             // Startup TTL cleaner pass (plus daily periodic sweep below).
             _ = await self.pipelineRuntime.adjudicator.purgeExpiredDynamicObservations()
             self.startDailyDynamicCleanupSchedule()
             await self.refreshReadinessState()
-            guard self.isRunning else { return }
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
 
             if self.currentSettings.agentEnabled && self.sessionMonitor.snapshot.shouldPresentLockIsland && !self.previousLockPresented {
                 self.previousLockPresented = true
@@ -317,6 +417,16 @@ final class LockScreenUnlockAgent {
                 )
             }
         }
+    }
+
+    /// Awaits completion of startup policy application (`updateRuntimePolicy`), without deadlocking `refreshReadinessState()`.
+    func waitForPolicyReady() async {
+        await policyReadyTask?.value
+    }
+
+    /// Awaits completion of the entire startup sequence (policy ready + listeners installed + initial readiness refresh).
+    func waitForStartupReady() async {
+        await startupTask?.value
     }
 
     private func startDailyDynamicCleanupSchedule() {
@@ -337,6 +447,12 @@ final class LockScreenUnlockAgent {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        lifecycleGeneration &+= 1
+        policyReadyTask?.cancel()
+        policyReadyTask = nil
+        startupTask?.cancel()
+        startupTask = nil
+        startupPolicyState = .uninitialized
         perceptionSyncTask?.cancel()
         perceptionSyncTask = nil
         dailyDynamicCleanupTask?.cancel()
@@ -361,7 +477,9 @@ final class LockScreenUnlockAgent {
         pipelineRuntime.evictModels()
         sessionMonitor.stop()
         removeWorkspaceObservers()
-        islandController.stop()
+        if configuration.startIslandController {
+            islandController.stop()
+        }
         activeSpaceID = nil
         phase = .stopped
         recordEvent(event: "agent_stopped", detail: "clean_shutdown")
@@ -410,11 +528,22 @@ final class LockScreenUnlockAgent {
             )
         }
 
+        await waitForPolicyReady()
+        if case .migrationFailed = startupPolicyState {
+            readinessState = .lockedOut(reason: .system)
+            publishStatusSnapshot(force: true)
+            return
+        }
         await pipelineRuntime.adjudicator.updateRuntimePolicy(
             maxConsecutiveFailures: clean.maxFailedAttempts,
             templateEvolutionEnabled: clean.templateEvolutionEnabled,
             reauthTimeoutSeconds: clean.reauthTimeoutSeconds
         )
+        if startupPolicyState.isReady {
+            startupPolicyState = .ready(
+                reauthPolicy: ReauthTimeoutPolicy.fromConfiguredSeconds(clean.reauthTimeoutSeconds)
+            )
+        }
 
         if !clean.agentEnabled {
             cancelActiveLockCycle(dismissIsland: false)
@@ -475,6 +604,7 @@ final class LockScreenUnlockAgent {
         await clearEscrowedPasscode()
         await pipelineRuntime.adjudicator.clearPersistedLockoutState()
         RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
+        try? FileManager.default.removeItem(at: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL)
         stop()
     }
 
@@ -509,6 +639,7 @@ final class LockScreenUnlockAgent {
                 let shouldForcePublish = self.pendingForcePublish
                 self.pendingForcePublish = false
 
+                await self.waitForPolicyReady()
                 await self.permissions.refreshAsync()
                 let summary = await self.pipelineRuntime.adjudicator.readinessSummary()
 
@@ -541,6 +672,7 @@ final class LockScreenUnlockAgent {
     /// Writes a strictly secret-free runtime status snapshot to `agent-status.json` for `RecognizeMe.prefPane`.
     /// Deduplicates unchanged snapshots and performs JSON encoding + disk write asynchronously off `@MainActor`.
     func publishStatusSnapshot(force: Bool = false, synchronous: Bool = false) {
+        guard configuration.publishSystemStatusSnapshots else { return }
         let faceSnapshots: [EnrolledFaceSlotSnapshot] = templateEvolutionStatuses.map { evo in
             EnrolledFaceSlotSnapshot(
                 userID: evo.userID,
@@ -666,6 +798,7 @@ final class LockScreenUnlockAgent {
     // MARK: - Lock-Screen / Screensaver Transition Handling
 
     private func handleLockSessionSnapshotChanged(_ snapshot: LockScreenSessionSnapshot) {
+        guard isRunning, startupPolicyState.isReady else { return }
         let wasScreenLocked = isScreenLocked
         let shouldPresent = snapshot.shouldPresentLockIsland
         isScreenLocked = shouldPresent
@@ -773,6 +906,15 @@ final class LockScreenUnlockAgent {
     ) {
         guard currentSettings.agentEnabled else {
             recordEvent(event: "lock_cycle_skipped_disabled", detail: trigger)
+            return
+        }
+        guard startupPolicyState.isReady else {
+            readinessState = .lockedOut(reason: .system)
+            publishStatusSnapshot()
+            recordEvent(
+                event: "lock_cycle_blocked_policy_uninitialized",
+                detail: "\(trigger) -> fail-closed(manual_unlock_required)"
+            )
             return
         }
         cancelActiveLockCycle(dismissIsland: false)
@@ -1446,7 +1588,7 @@ final class LockScreenUnlockAgent {
             switch reason {
             case .adjudicatorBlocked(.lockedOut):
                 isTerminalLockout = true
-                mayBeReauthExpiry = (configuration.reauthTimeoutSeconds > 0)
+                mayBeReauthExpiry = startupPolicyState.isReauthTimeoutEnabled
             case .adjudicatorBlocked(.noSecret):
                 isTerminalLockout = true
                 mayBeReauthExpiry = false
@@ -1458,7 +1600,7 @@ final class LockScreenUnlockAgent {
                 mayBeReauthExpiry = false
             case .verdictDisagreement:
                 isTerminalLockout = false
-                mayBeReauthExpiry = (configuration.reauthTimeoutSeconds > 0)
+                mayBeReauthExpiry = startupPolicyState.isReauthTimeoutEnabled
             default:
                 isTerminalLockout = false
                 mayBeReauthExpiry = false
@@ -1915,6 +2057,7 @@ final class LockScreenUnlockAgent {
         }
 
         workspaceObservers = [displaySleepObs, systemSleepObs, displayWakeObs, systemWakeObs]
+        hasInstalledWorkspaceObservers = true
     }
 
     private func handleSleepNotification(isDisplaySleep: Bool) {
@@ -1942,7 +2085,7 @@ final class LockScreenUnlockAgent {
     }
 
     private func handleWakeNotification(isDisplayWake: Bool) {
-        guard isRunning else { return }
+        guard isRunning, startupPolicyState.isReady else { return }
         let now = CACurrentMediaTime()
         lastSleepWakeMediaTime = now
 
@@ -2001,6 +2144,7 @@ final class LockScreenUnlockAgent {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        hasInstalledWorkspaceObservers = false
     }
 
     // MARK: - Self-Drawn Lock-Screen Edge Light Orchestration (Shared CGS Space 401)

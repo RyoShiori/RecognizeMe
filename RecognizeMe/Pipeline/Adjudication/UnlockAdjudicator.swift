@@ -37,17 +37,20 @@ nonisolated struct PersistedLockoutState: Codable, Equatable, Sendable {
     let consecutiveFailures: Int
     let lockoutReason: AdjudicatorLockoutReason?
     let lastManualAuthAtEpochSeconds: TimeInterval?
+    let lastManualAuthMonotonicSeconds: TimeInterval?
     let loginSessionToken: String?
 
     init(
         consecutiveFailures: Int,
         lockoutReason: AdjudicatorLockoutReason?,
         lastManualAuthAtEpochSeconds: TimeInterval? = nil,
+        lastManualAuthMonotonicSeconds: TimeInterval? = nil,
         loginSessionToken: String? = nil
     ) {
         self.consecutiveFailures = consecutiveFailures
         self.lockoutReason = lockoutReason
         self.lastManualAuthAtEpochSeconds = lastManualAuthAtEpochSeconds
+        self.lastManualAuthMonotonicSeconds = lastManualAuthMonotonicSeconds
         self.loginSessionToken = loginSessionToken
     }
 
@@ -55,6 +58,7 @@ nonisolated struct PersistedLockoutState: Codable, Equatable, Sendable {
         case consecutiveFailures
         case lockoutReason
         case lastManualAuthAtEpochSeconds
+        case lastManualAuthMonotonicSeconds
         case loginSessionToken
     }
 
@@ -63,6 +67,7 @@ nonisolated struct PersistedLockoutState: Codable, Equatable, Sendable {
         consecutiveFailures = try c.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
         lockoutReason = try c.decodeIfPresent(AdjudicatorLockoutReason.self, forKey: .lockoutReason)
         lastManualAuthAtEpochSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .lastManualAuthAtEpochSeconds)
+        lastManualAuthMonotonicSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .lastManualAuthMonotonicSeconds)
         loginSessionToken = try c.decodeIfPresent(String.self, forKey: .loginSessionToken)
     }
 }
@@ -73,26 +78,32 @@ nonisolated protocol LockoutStateStoring: Sendable {
     func clear()
 }
 
-private nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Sendable {
+nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Sendable {
     static let defaultService = "ryo.RecognizeMe.adjudicator.lockout"
     static let defaultAccount = "lockout.state.v1"
 
     let service: String
     let account: String
     let enabled: Bool
+    let readOnly: Bool
+    private let backend: any RecognizeMeKeychainBackend
 
     init(
         service: String = defaultService,
         account: String = defaultAccount,
-        enabled: Bool = true
+        enabled: Bool = true,
+        readOnly: Bool = false,
+        backend: any RecognizeMeKeychainBackend = SystemRecognizeMeKeychainBackend.shared
     ) {
         self.service = service
         self.account = account
         self.enabled = enabled
+        self.readOnly = readOnly
+        self.backend = backend
     }
 
     private var itemStore: RecognizeMeKeychainItemStore {
-        RecognizeMeKeychainItemStore(service: service, account: account)
+        RecognizeMeKeychainItemStore(service: service, account: account, backend: backend)
     }
 
     func load() -> PersistedLockoutState? {
@@ -101,12 +112,12 @@ private nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Senda
     }
 
     func save(_ state: PersistedLockoutState) {
-        guard enabled, let data = try? JSONEncoder().encode(state) else { return }
+        guard enabled, !readOnly, let data = try? JSONEncoder().encode(state) else { return }
         _ = itemStore.upsert(data, label: "RecognizeMe Lockout State")
     }
 
     func clear() {
-        guard enabled else { return }
+        guard enabled, !readOnly else { return }
         _ = itemStore.delete()
     }
 }
@@ -118,6 +129,7 @@ nonisolated enum AdjudicatorError: Error, Equatable, Sendable {
     case operationAlreadyExists
     case operationNotFound
     case invalidEmbeddingDimension
+    case readOnlyMode
 }
 
 nonisolated struct AdjudicatorReadinessSummary: Sendable {
@@ -252,7 +264,8 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         let lockSessionID: UUID
         var lastOperationID: UUID
         var openedAt: Date
-        var expiresAt: Date
+        var openedAtMonotonic: TimeInterval
+        var expiresAtMonotonic: TimeInterval
         var candidates: [BufferedCandidateFrame]
         var timeoutTask: Task<Void, Never>?
 
@@ -273,7 +286,8 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         let lockSessionID: UUID
         let userID: UUID
         let openedAt: Date
-        let expiresAt: Date
+        let openedAtMonotonic: TimeInterval
+        let expiresAtMonotonic: TimeInterval
         let adjudicatorConfidence: UserIdentityConfidence
         let antiSpoofAllFramesPassed: Bool
         let hadMultipleFaces: Bool
@@ -292,16 +306,23 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
     }
 
+    private struct ManualAuthTimeAnchor: Equatable, Sendable {
+        let wallClockAt: Date
+        let monotonicSeconds: TimeInterval
+    }
+
     private let templateVault: TemplateVault
     private let escrowVault: EscrowSecretVault
     private let lockoutStore: any LockoutStateStoring
+    private let readOnly: Bool
     private var maxConsecutiveFailures: Int
-    private var reauthTimeoutSeconds: TimeInterval
+    private var reauthPolicy: ReauthTimeoutPolicy
     private let minRawQualityScore: Float
     private(set) var evolutionPolicy: TemplateEvolutionPolicy
     let auditLog: TemplateEvolutionAuditLog
     private var auditEventSink: (@Sendable (_ event: String, _ detail: String) -> Void)?
     private let nowProvider: @Sendable () -> Date
+    private let monotonicNowProvider: @Sendable () -> TimeInterval?
     private let loginSessionTokenProvider: @Sendable () -> String?
 
     /// Strictly private calibrator — calibrated floating-point probabilities NEVER cross the boundary.
@@ -329,13 +350,70 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     private static let maxAllowedClockRollbackSeconds: TimeInterval = 60.0
     private var lockoutReason: AdjudicatorLockoutReason? = nil
     private var consecutiveFailures: Int = 0
-    private var lastManualAuthAt: Date? = nil
+    private var lastManualAuthAnchor: ManualAuthTimeAnchor? = nil
     private var loginSessionToken: String? = nil
     private var hasCountedCurrentReauthTimeout: Bool = false
     private var countersState = AdjudicatorCounters()
 
+    private static func resolveInitialReauthPolicy(
+        explicitPolicy: ReauthTimeoutPolicy?,
+        timeoutSeconds: TimeInterval?
+    ) -> ReauthTimeoutPolicy {
+        if let explicitPolicy {
+            return explicitPolicy
+        }
+        if let timeoutSeconds {
+            return ReauthTimeoutPolicy.fromConfiguredSeconds(timeoutSeconds)
+        }
+        return .uninitialized
+    }
+
+    private init(
+        templateVault: TemplateVault,
+        escrowVault: EscrowSecretVault,
+        calibrator: ProbabilityCalibrator?,
+        shouldLoadBundleCalibrator: Bool,
+        maxConsecutiveFailures: Int,
+        minRawQualityScore: Float,
+        evolutionPolicy: TemplateEvolutionPolicy,
+        auditLog: TemplateEvolutionAuditLog,
+        auditEventSink: (@Sendable (_ event: String, _ detail: String) -> Void)?,
+        persistLockoutState: Bool?,
+        lockoutStore: (any LockoutStateStoring)?,
+        reauthPolicy: ReauthTimeoutPolicy?,
+        reauthTimeoutSeconds: TimeInterval?,
+        nowProvider: (@Sendable () -> Date)?,
+        monotonicNowProvider: (@Sendable () -> TimeInterval?)?,
+        loginSessionTokenProvider: @escaping @Sendable () -> String?,
+        readOnly: Bool
+    ) {
+        self.templateVault = templateVault
+        self.escrowVault = escrowVault
+        self.readOnly = readOnly
+        let shouldEnableKeychainStore = persistLockoutState ?? (escrowVault.service == EscrowSecretVault.defaultService)
+        self.lockoutStore = lockoutStore ?? KeychainLockoutStateStore(
+            enabled: shouldEnableKeychainStore,
+            readOnly: readOnly
+        )
+        self.calibrator = calibrator
+        self.shouldLoadBundleCalibrator = shouldLoadBundleCalibrator
+        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
+        self.reauthPolicy = Self.resolveInitialReauthPolicy(
+            explicitPolicy: reauthPolicy,
+            timeoutSeconds: reauthTimeoutSeconds
+        )
+        self.minRawQualityScore = minRawQualityScore
+        self.evolutionPolicy = evolutionPolicy
+        self.auditLog = auditLog
+        self.auditEventSink = auditEventSink
+        self.nowProvider = nowProvider ?? { Date() }
+        self.monotonicNowProvider = monotonicNowProvider ?? { RecognizeMeMonotonicClock.continuousSeconds() }
+        self.loginSessionTokenProvider = loginSessionTokenProvider
+    }
+
     /// Default production initializer: defers disk/Keychain template decryption and bundle LUT
     /// loading until first actor call so `@MainActor` app launch never blocks on Keychain or file I/O.
+    /// Starts with `reauthPolicy = .uninitialized` (fail-closed) unless explicitly configured.
     init(
         templateVault: TemplateVault = TemplateVault(),
         escrowVault: EscrowSecretVault = EscrowSecretVault(),
@@ -346,28 +424,37 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         auditEventSink: (@Sendable (_ event: String, _ detail: String) -> Void)? = nil,
         persistLockoutState: Bool? = nil,
         lockoutStore: (any LockoutStateStoring)? = nil,
-        reauthTimeoutSeconds: TimeInterval = 0.0,
-        nowProvider: @escaping @Sendable () -> Date = { Date() },
-        loginSessionTokenProvider: @escaping @Sendable () -> String? = { UnlockAdjudicator.currentSystemLoginSessionToken() }
+        reauthPolicy: ReauthTimeoutPolicy? = nil,
+        reauthTimeoutSeconds: TimeInterval? = nil,
+        nowProvider: (@Sendable () -> Date)? = nil,
+        monotonicNowProvider: (@Sendable () -> TimeInterval?)? = nil,
+        loginSessionTokenProvider: @escaping @Sendable () -> String? = { UnlockAdjudicator.currentSystemLoginSessionToken() },
+        readOnly: Bool = false
     ) {
-        self.templateVault = templateVault
-        self.escrowVault = escrowVault
-        let shouldPersist = persistLockoutState ?? (escrowVault.service == EscrowSecretVault.defaultService)
-        self.lockoutStore = lockoutStore ?? KeychainLockoutStateStore(enabled: shouldPersist)
-        self.calibrator = nil
-        self.shouldLoadBundleCalibrator = true
-        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
-        self.reauthTimeoutSeconds = (reauthTimeoutSeconds.isFinite && reauthTimeoutSeconds > 0.0) ? reauthTimeoutSeconds : 0.0
-        self.minRawQualityScore = minRawQualityScore
-        self.evolutionPolicy = evolutionPolicy
-        self.auditLog = auditLog
-        self.auditEventSink = auditEventSink
-        self.nowProvider = nowProvider
-        self.loginSessionTokenProvider = loginSessionTokenProvider
+        self.init(
+            templateVault: templateVault,
+            escrowVault: escrowVault,
+            calibrator: nil,
+            shouldLoadBundleCalibrator: true,
+            maxConsecutiveFailures: maxConsecutiveFailures,
+            minRawQualityScore: minRawQualityScore,
+            evolutionPolicy: evolutionPolicy,
+            auditLog: auditLog,
+            auditEventSink: auditEventSink,
+            persistLockoutState: persistLockoutState,
+            lockoutStore: lockoutStore,
+            reauthPolicy: reauthPolicy,
+            reauthTimeoutSeconds: reauthTimeoutSeconds,
+            nowProvider: nowProvider,
+            monotonicNowProvider: monotonicNowProvider,
+            loginSessionTokenProvider: loginSessionTokenProvider,
+            readOnly: readOnly
+        )
     }
 
     /// Explicit calibrator initializer (for verification suites and fail-closed `calibrator: nil` tests).
     /// Vault template loading still runs lazily inside the actor on first access.
+    /// Starts with `reauthPolicy = .uninitialized` (fail-closed) unless explicitly configured.
     init(
         templateVault: TemplateVault = TemplateVault(),
         escrowVault: EscrowSecretVault = EscrowSecretVault(),
@@ -379,24 +466,32 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         auditEventSink: (@Sendable (_ event: String, _ detail: String) -> Void)? = nil,
         persistLockoutState: Bool? = nil,
         lockoutStore: (any LockoutStateStoring)? = nil,
-        reauthTimeoutSeconds: TimeInterval = 0.0,
-        nowProvider: @escaping @Sendable () -> Date = { Date() },
-        loginSessionTokenProvider: @escaping @Sendable () -> String? = { UnlockAdjudicator.currentSystemLoginSessionToken() }
+        reauthPolicy: ReauthTimeoutPolicy? = nil,
+        reauthTimeoutSeconds: TimeInterval? = nil,
+        nowProvider: (@Sendable () -> Date)? = nil,
+        monotonicNowProvider: (@Sendable () -> TimeInterval?)? = nil,
+        loginSessionTokenProvider: @escaping @Sendable () -> String? = { UnlockAdjudicator.currentSystemLoginSessionToken() },
+        readOnly: Bool = false
     ) {
-        self.templateVault = templateVault
-        self.escrowVault = escrowVault
-        let shouldPersist = persistLockoutState ?? (escrowVault.service == EscrowSecretVault.defaultService)
-        self.lockoutStore = lockoutStore ?? KeychainLockoutStateStore(enabled: shouldPersist)
-        self.calibrator = calibrator
-        self.shouldLoadBundleCalibrator = false
-        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
-        self.reauthTimeoutSeconds = (reauthTimeoutSeconds.isFinite && reauthTimeoutSeconds > 0.0) ? reauthTimeoutSeconds : 0.0
-        self.minRawQualityScore = minRawQualityScore
-        self.evolutionPolicy = evolutionPolicy
-        self.auditLog = auditLog
-        self.auditEventSink = auditEventSink
-        self.nowProvider = nowProvider
-        self.loginSessionTokenProvider = loginSessionTokenProvider
+        self.init(
+            templateVault: templateVault,
+            escrowVault: escrowVault,
+            calibrator: calibrator,
+            shouldLoadBundleCalibrator: false,
+            maxConsecutiveFailures: maxConsecutiveFailures,
+            minRawQualityScore: minRawQualityScore,
+            evolutionPolicy: evolutionPolicy,
+            auditLog: auditLog,
+            auditEventSink: auditEventSink,
+            persistLockoutState: persistLockoutState,
+            lockoutStore: lockoutStore,
+            reauthPolicy: reauthPolicy,
+            reauthTimeoutSeconds: reauthTimeoutSeconds,
+            nowProvider: nowProvider,
+            monotonicNowProvider: monotonicNowProvider,
+            loginSessionTokenProvider: loginSessionTokenProvider,
+            readOnly: readOnly
+        )
     }
 
     /// Attaches an external non-secret audit sink (used by `LockScreenUnlockAgent` to record the
@@ -405,37 +500,74 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         self.auditEventSink = sink
     }
 
-    /// Combines the current macOS boot session UUID (`kern.bootsessionuuid`) and GUI login audit session ID
-    /// so agent restarts within the same login session preserve `lastManualAuthAt`, while a fresh macOS
-    /// login after reboot or logout resets the manual-authentication watermark cleanly.
-    private nonisolated static let cachedSystemLoginSessionToken: String? = {
-        var parts: [String] = []
+    /// Static per-boot UUID (`kern.bootsessionuuid`); safe to cache once per process lifetime.
+    private nonisolated static let cachedBootSessionUUID: String? = {
         var size: Int = 0
-        if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 {
-            var buffer = [UInt8](repeating: 0, count: size)
-            if sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 {
-                let nulIndex = buffer.firstIndex(of: 0) ?? buffer.endIndex
-                let uuid = String(decoding: buffer[..<nulIndex], as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !uuid.isEmpty {
-                    parts.append("boot:\(uuid)")
-                }
-            }
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else {
+            return nil
         }
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let auditNumber = dict["kCGSSessionAuditIDKey"] as? NSNumber {
-            parts.append("audit:\(auditNumber.int64Value)")
-        } else {
-            var auditInfo = auditinfo_addr_t()
-            if getaudit_addr(&auditInfo, Int32(MemoryLayout<auditinfo_addr_t>.size)) == 0 {
-                parts.append("audit:\(auditInfo.ai_asid)")
-            }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return nil
         }
-        return parts.isEmpty ? nil : parts.joined(separator: "|")
+        let nulIndex = buffer.firstIndex(of: 0) ?? buffer.endIndex
+        let uuid = String(decoding: buffer[..<nulIndex], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return uuid.isEmpty ? nil : uuid
     }()
 
+    /// Combines the current macOS boot session UUID (`kern.bootsessionuuid`) and live active console GUI
+    /// login audit session ID (`CGSessionCopyCurrentDictionary`) so agent restarts within the same
+    /// GUI login session preserve the dual-anchored manual-auth watermark, while a fresh macOS GUI
+    /// login after reboot or logout resets cleanly. Queried dynamically (never permanently caching `nil`)
+    /// so early LoginItem startup or Fast User Switching transitions recover cleanly; non-GUI / SSH
+    /// sessions return `nil` and can never impersonate a fresh LoginWindow authentication.
     nonisolated static func currentSystemLoginSessionToken() -> String? {
-        cachedSystemLoginSessionToken
+        guard let bootUUID = cachedBootSessionUUID,
+              let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let auditNumber = dict["kCGSSessionAuditIDKey"] as? NSNumber,
+              let loginDone = (dict["kCGSessionLoginDoneKey"] as? NSNumber)?.boolValue,
+              loginDone,
+              let onConsole = (dict["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue,
+              onConsole else {
+            return nil
+        }
+        return "boot:\(bootUUID)|audit:\(auditNumber.int64Value)"
+    }
+
+    private func currentMonotonicSeconds() -> TimeInterval? {
+        guard let value = monotonicNowProvider(), value.isFinite, value >= 0.0 else {
+            return nil
+        }
+        return value
+    }
+
+    /// Sole converged write point for manual-authentication watermarks (`lastManualAuthAnchor`).
+    /// Never writes in `readOnly` mode; fails closed (leaves anchor `nil`) if the monotonic clock is unavailable.
+    private func commitManualAuthWatermark(
+        clearFailureLockout: Bool,
+        now: Date,
+        monotonicNow: TimeInterval?,
+        sessionToken: String?
+    ) {
+        guard !readOnly else { return }
+        if clearFailureLockout {
+            self.lockoutReason = nil
+            self.consecutiveFailures = 0
+        } else if self.lockoutReason == .reauthTimeout {
+            self.lockoutReason = nil
+        }
+        self.hasCountedCurrentReauthTimeout = false
+        self.loginSessionToken = sessionToken ?? self.loginSessionToken
+        if let mono = monotonicNow, mono.isFinite, mono >= 0.0 {
+            self.lastManualAuthAnchor = ManualAuthTimeAnchor(
+                wallClockAt: now,
+                monotonicSeconds: mono
+            )
+        } else {
+            self.lastManualAuthAnchor = nil
+        }
+        persistLockoutState()
     }
 
     /// Loads encrypted three-category templates, persisted lockout state, and default bundle LUT once.
@@ -448,8 +580,9 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
 
         let now = nowProvider()
+        let monoNow = currentMonotonicSeconds()
         let currentToken = loginSessionTokenProvider()
-        // Missing state leaves lastManualAuthAt unset until a verified authentication.
+        // Missing state leaves lastManualAuthAnchor unset until a verified authentication.
         if let persisted = lockoutStore.load() {
             self.consecutiveFailures = max(0, persisted.consecutiveFailures)
             self.lockoutReason = persisted.lockoutReason
@@ -457,28 +590,58 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             if let persistedToken = persisted.loginSessionToken,
                let currentToken,
                persistedToken != currentToken {
-                // Fresh macOS login (reboot or logout/re-login required login password authentication).
-                self.lastManualAuthAt = now
-                self.loginSessionToken = currentToken
-                if self.lockoutReason == .reauthTimeout {
-                    self.lockoutReason = nil
+                if !readOnly {
+                    // Fresh macOS GUI login (reboot or logout/re-login required LoginWindow password auth).
+                    commitManualAuthWatermark(
+                        clearFailureLockout: false,
+                        now: now,
+                        monotonicNow: monoNow,
+                        sessionToken: currentToken
+                    )
+                } else {
+                    // Pure read-only / audit path (`--status`): NEVER write Keychain or fabricate a watermark.
+                    self.loginSessionToken = persistedToken
+                    self.lastManualAuthAnchor = nil
                 }
-                self.hasCountedCurrentReauthTimeout = false
-                persistLockoutState()
             } else {
                 self.loginSessionToken = currentToken ?? persisted.loginSessionToken
-                if let epoch = persisted.lastManualAuthAtEpochSeconds, epoch.isFinite {
-                    self.lastManualAuthAt = Date(timeIntervalSince1970: epoch)
+                if let epoch = persisted.lastManualAuthAtEpochSeconds,
+                   epoch.isFinite,
+                   let persistedMono = persisted.lastManualAuthMonotonicSeconds,
+                   persistedMono.isFinite,
+                   persistedMono >= 0.0,
+                   let monoNow {
+                    let wallAt = Date(timeIntervalSince1970: epoch)
+                    let wallElapsed = now.timeIntervalSince(wallAt)
+                    let monoElapsed = monoNow - persistedMono
+                    // Cross-restart dual-anchor verification: wall clock must not precede the recorded
+                    // timestamp, monotonic time must not regress, and both elapsed deltas must agree
+                    // within tolerance; any mismatch fails closed to manual unlock.
+                    if monoElapsed.isFinite
+                        && wallElapsed.isFinite
+                        && monoElapsed >= 0.0
+                        && wallElapsed >= 0.0
+                        && abs(wallElapsed - monoElapsed) <= Self.maxAllowedClockRollbackSeconds {
+                        self.lastManualAuthAnchor = ManualAuthTimeAnchor(
+                            wallClockAt: wallAt,
+                            monotonicSeconds: persistedMono
+                        )
+                    } else {
+                        self.lastManualAuthAnchor = nil
+                    }
+                } else {
+                    self.lastManualAuthAnchor = nil
                 }
             }
         } else {
             self.loginSessionToken = currentToken
+            self.lastManualAuthAnchor = nil
         }
 
         var staticMap: [UUID: SealedIdentityTemplate] = [:]
         var confirmedMap: [UUID: [DynamicFaceObservation]] = [:]
         var inferredMap: [UUID: [DynamicFaceObservation]] = [:]
-        for record in templateVault.loadAllUserRecords() {
+        for record in templateVault.loadAllUserRecords(allowLegacyMigration: !readOnly) {
             staticMap[record.userID] = record.staticTemplate
             confirmedMap[record.userID] = record.confirmedDynamic
             inferredMap[record.userID] = record.inferredDynamic
@@ -489,39 +652,76 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     private func persistLockoutState() {
+        guard !readOnly else { return }
         lockoutStore.save(PersistedLockoutState(
             consecutiveFailures: consecutiveFailures,
             lockoutReason: lockoutReason,
-            lastManualAuthAtEpochSeconds: lastManualAuthAt?.timeIntervalSince1970,
+            lastManualAuthAtEpochSeconds: lastManualAuthAnchor?.wallClockAt.timeIntervalSince1970,
+            lastManualAuthMonotonicSeconds: lastManualAuthAnchor?.monotonicSeconds,
             loginSessionToken: loginSessionToken
         ))
     }
 
-    private func isReauthTimeoutExpired(at now: Date) -> Bool {
-        guard reauthTimeoutSeconds > 0.0 else { return false }
-        guard let lastAuth = lastManualAuthAt else { return true }
-        let elapsed = now.timeIntervalSince(lastAuth)
-        if elapsed < -Self.maxAllowedClockRollbackSeconds {
+    private func isReauthTimeoutExpired(at now: Date, monotonicNow: TimeInterval?) -> Bool {
+        switch reauthPolicy {
+        case .uninitialized:
             return true
+        case .disabled:
+            return false
+        case .enabled(let timeoutSeconds):
+            guard let anchor = lastManualAuthAnchor,
+                  let monoNow = monotonicNow,
+                  monoNow.isFinite else {
+                return true
+            }
+            let monoElapsed = monoNow - anchor.monotonicSeconds
+            guard monoElapsed.isFinite, monoElapsed >= 0.0 else {
+                return true
+            }
+            let wallElapsed = now.timeIntervalSince(anchor.wallClockAt)
+            if wallElapsed < -Self.maxAllowedClockRollbackSeconds {
+                return true
+            }
+            return monoElapsed >= timeoutSeconds
         }
-        return elapsed >= reauthTimeoutSeconds
     }
 
-    private func remainingReauthSeconds(at now: Date) -> TimeInterval? {
-        guard reauthTimeoutSeconds > 0.0 else { return nil }
-        guard let lastAuth = lastManualAuthAt else { return 0.0 }
-        let elapsed = now.timeIntervalSince(lastAuth)
-        if elapsed < -Self.maxAllowedClockRollbackSeconds {
+    private func remainingReauthSeconds(at now: Date, monotonicNow: TimeInterval?) -> TimeInterval? {
+        switch reauthPolicy {
+        case .uninitialized:
             return 0.0
+        case .disabled:
+            return nil
+        case .enabled(let timeoutSeconds):
+            guard let anchor = lastManualAuthAnchor,
+                  let monoNow = monotonicNow,
+                  monoNow.isFinite else {
+                return 0.0
+            }
+            let monoElapsed = monoNow - anchor.monotonicSeconds
+            guard monoElapsed.isFinite, monoElapsed >= 0.0 else {
+                return 0.0
+            }
+            let wallElapsed = now.timeIntervalSince(anchor.wallClockAt)
+            if wallElapsed < -Self.maxAllowedClockRollbackSeconds {
+                return 0.0
+            }
+            return max(0.0, timeoutSeconds - monoElapsed)
         }
-        return max(0.0, reauthTimeoutSeconds - elapsed)
     }
 
-    private func effectiveLockoutReason(at now: Date, recordMetricIfExpired: Bool) -> AdjudicatorLockoutReason? {
+    private func effectiveLockoutReason(
+        at now: Date,
+        monotonicNow: TimeInterval?,
+        recordMetricIfExpired: Bool
+    ) -> AdjudicatorLockoutReason? {
         if let explicit = lockoutReason {
             return explicit
         }
-        if isReauthTimeoutExpired(at: now) {
+        guard reauthPolicy.isInitialized else {
+            return .system
+        }
+        if isReauthTimeoutExpired(at: now, monotonicNow: monotonicNow) {
             if recordMetricIfExpired && !hasCountedCurrentReauthTimeout {
                 hasCountedCurrentReauthTimeout = true
                 countersState.lockoutReauthTimeout += 1
@@ -553,12 +753,13 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     /// Updates non-secret runtime policy settings synced from `settings.json` (written by `RecognizeMe.prefPane`).
+    /// Intentionally O(1) in-memory without triggering `ensureLoaded()` so startup policy initialization
+    /// never blocks lock/wake listener registration behind Keychain IPC or template vault decryption.
     func updateRuntimePolicy(
         maxConsecutiveFailures: Int,
         templateEvolutionEnabled: Bool,
         reauthTimeoutSeconds: TimeInterval? = nil
     ) {
-        ensureLoaded()
         self.maxConsecutiveFailures = max(1, min(10, maxConsecutiveFailures))
         let wasEnabled = self.evolutionPolicy.evolutionEnabled
         self.evolutionPolicy.evolutionEnabled = templateEvolutionEnabled
@@ -575,32 +776,37 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             closeAllPendingDonationSessions()
         }
         if let reauth = reauthTimeoutSeconds {
-            let normalized: TimeInterval = (reauth.isFinite && reauth > 0.0) ? reauth : 0.0
-            self.reauthTimeoutSeconds = normalized
-            if normalized == 0.0 || !isReauthTimeoutExpired(at: nowProvider()) {
+            let newPolicy = ReauthTimeoutPolicy.fromConfiguredSeconds(reauth)
+            self.reauthPolicy = newPolicy
+            if newPolicy == .disabled
+                || (hasLoadedVaultTemplates && !isReauthTimeoutExpired(at: nowProvider(), monotonicNow: currentMonotonicSeconds())) {
                 self.hasCountedCurrentReauthTimeout = false
             }
         }
     }
 
+    /// Returns the explicit periodic-reauthentication policy state (`.uninitialized`, `.disabled`, or `.enabled`).
+    func currentReauthPolicy() async -> ReauthTimeoutPolicy {
+        reauthPolicy
+    }
+
     /// Returns the remaining seconds before manual Touch ID / password reauthentication is required,
-    /// or `nil` when reauthentication timeout is disabled.
+    /// `nil` when reauthentication timeout is explicitly disabled, or `0.0` when uninitialized/expired.
     func reauthWindowRemainingSeconds() async -> TimeInterval? {
         ensureLoaded()
-        return remainingReauthSeconds(at: nowProvider())
+        return remainingReauthSeconds(at: nowProvider(), monotonicNow: currentMonotonicSeconds())
     }
 
     /// Refreshes the manual-authentication watermark (e.g. after verifying the macOS login password in Setup)
     /// without clearing unrelated failure/spoof lockouts.
     func recordManualAuthWatermark() async {
         ensureLoaded()
-        lastManualAuthAt = nowProvider()
-        loginSessionToken = loginSessionTokenProvider() ?? loginSessionToken
-        if lockoutReason == .reauthTimeout {
-            lockoutReason = nil
-        }
-        hasCountedCurrentReauthTimeout = false
-        persistLockoutState()
+        commitManualAuthWatermark(
+            clearFailureLockout: false,
+            now: nowProvider(),
+            monotonicNow: currentMonotonicSeconds(),
+            sessionToken: loginSessionTokenProvider()
+        )
     }
 
     // MARK: - UnlockAdjudicating: State, Escrow & Template Lifecycle
@@ -618,9 +824,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     func readinessSummary() async -> AdjudicatorReadinessSummary {
         ensureLoaded()
         let now = nowProvider()
+        let monoNow = currentMonotonicSeconds()
         let escrowExists = cachedHasEscrowedSecret(forceRefresh: true)
         let state: AdjudicatorReadinessState
-        if let reason = effectiveLockoutReason(at: now, recordMetricIfExpired: false) {
+        if let reason = effectiveLockoutReason(at: now, monotonicNow: monoNow, recordMetricIfExpired: false) {
             state = .lockedOut(reason: reason)
         } else if staticTemplatesByUserID.isEmpty {
             state = .noEnrolledTemplate
@@ -640,13 +847,17 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             hasEscrowedSecret: escrowExists,
             counters: countersState,
             evolutionStatuses: evoStatuses,
-            reauthRemainingSeconds: remainingReauthSeconds(at: now)
+            reauthRemainingSeconds: remainingReauthSeconds(at: now, monotonicNow: monoNow)
         )
     }
 
     func syncState() async -> AdjudicatorReadinessState {
         ensureLoaded()
-        if let reason = effectiveLockoutReason(at: nowProvider(), recordMetricIfExpired: true) {
+        if let reason = effectiveLockoutReason(
+            at: nowProvider(),
+            monotonicNow: currentMonotonicSeconds(),
+            recordMetricIfExpired: true
+        ) {
             return .lockedOut(reason: reason)
         }
         guard !staticTemplatesByUserID.isEmpty else {
@@ -671,11 +882,13 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     func storeEscrowedSecret(_ secretData: Data, label: String = "RecognizeMe Unlock Escrow Secret") async throws {
+        guard !readOnly else { throw AdjudicatorError.readOnlyMode }
         try escrowVault.storeSecret(secretData, label: label)
         hasEscrowedSecretCached = true
     }
 
     func clearEscrowedSecret() async {
+        guard !readOnly else { return }
         escrowVault.clearSecret()
         hasEscrowedSecretCached = false
     }
@@ -688,6 +901,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         usedFewerAngles: Bool,
         faceRole: EnrolledFaceRole = .primary
     ) async throws -> UUID {
+        guard !readOnly else { throw AdjudicatorError.readOnlyMode }
         ensureLoaded()
         let effectiveRole: EnrolledFaceRole = (staticTemplatesByUserID.isEmpty || (staticTemplatesByUserID.count == 1 && staticTemplatesByUserID[userID] != nil))
             ? .primary
@@ -709,6 +923,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     func removeEnrolledTemplate(userID: UUID) async {
+        guard !readOnly else { return }
         ensureLoaded()
         staticTemplatesByUserID.removeValue(forKey: userID)
         confirmedDynamicByUserID.removeValue(forKey: userID)
@@ -721,19 +936,20 @@ actor UnlockAdjudicator: UnlockAdjudicating {
 
     func resetLockoutAfterPasscodeAuth() async {
         ensureLoaded()
-        lockoutReason = nil
-        consecutiveFailures = 0
-        lastManualAuthAt = nowProvider()
-        loginSessionToken = loginSessionTokenProvider() ?? loginSessionToken
-        hasCountedCurrentReauthTimeout = false
-        persistLockoutState()
+        commitManualAuthWatermark(
+            clearFailureLockout: true,
+            now: nowProvider(),
+            monotonicNow: currentMonotonicSeconds(),
+            sessionToken: loginSessionTokenProvider()
+        )
     }
 
     /// Removes the persisted Keychain lockout entry during app uninstall cleanup.
     func clearPersistedLockoutState() async {
+        guard !readOnly else { return }
         lockoutReason = nil
         consecutiveFailures = 0
-        lastManualAuthAt = nil
+        lastManualAuthAnchor = nil
         loginSessionToken = nil
         hasCountedCurrentReauthTimeout = false
         lockoutStore.clear()
@@ -753,9 +969,11 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     // MARK: - UnlockAdjudicating: Per-Frame Evaluation & Final Independent Verdict
 
     func beginAuthenticationOperation(operationID: UUID) async throws {
+        guard !readOnly else { throw AdjudicatorError.readOnlyMode }
         ensureLoaded()
         let now = nowProvider()
-        if let reason = effectiveLockoutReason(at: now, recordMetricIfExpired: true) {
+        let monoNow = currentMonotonicSeconds()
+        if let reason = effectiveLockoutReason(at: now, monotonicNow: monoNow, recordMetricIfExpired: true) {
             throw AdjudicatorError.lockedOut(reason)
         }
         guard calibrator != nil else {
@@ -999,9 +1217,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
 
         let now = nowProvider()
+        let monoNow = currentMonotonicSeconds()
 
-        // 1. Check lockout state first (explicit lockouts + optional reauth timeout).
-        if effectiveLockoutReason(at: now, recordMetricIfExpired: true) != nil {
+        // 1. Check lockout state first (explicit lockouts + policy readiness + optional reauth timeout).
+        if effectiveLockoutReason(at: now, monotonicNow: monoNow, recordMetricIfExpired: true) != nil {
             emitConfirmationDiscardedIfOpen(window: op.updateWindow, operationID: operationID, reason: "locked_out")
             let outcome: OperationOutcome = .unlockBlocked(reason: .lockedOut)
             recordOutcome(outcome, for: operationID)
@@ -1118,8 +1337,21 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             return .success(outcome)
         }
 
-        // 6. All independent Adjudicator gates passed -> issue opaque authorization receipt.
-        //    Face unlock intentionally does NOT refresh `lastManualAuthAt` (only Touch ID / password auth does).
+        // 6. Require valid monotonic timestamp before issuing an authorization receipt (fail-closed even when reauth is disabled).
+        guard let monoNow else {
+            emitConfirmationDiscardedIfOpen(
+                window: op.updateWindow,
+                operationID: operationID,
+                userID: matchedUserID,
+                reason: "monotonic_clock_unavailable"
+            )
+            let outcome: OperationOutcome = .unlockBlocked(reason: .vaultError)
+            recordOutcome(outcome, for: operationID)
+            return .success(outcome)
+        }
+
+        // 7. All independent Adjudicator gates passed -> issue opaque authorization receipt.
+        //    Face unlock intentionally does NOT refresh `lastManualAuthAnchor` (only Touch ID / password auth does).
         if consecutiveFailures != 0 || lockoutReason != nil {
             consecutiveFailures = 0
             lockoutReason = nil
@@ -1131,6 +1363,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             operationID: operationID,
             userID: matchedUserID,
             issuedAt: now,
+            issuedAtMonotonicSeconds: monoNow,
             escrowKeyTag: escrowVault.escrowKeyTag
         )
         let outcome: OperationOutcome = .unlocked(receipt: receipt, matcherAgreed: true)
@@ -1210,6 +1443,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     ///
     /// RecognizeMe's own face-unlock password injection MUST NEVER call this method.
     func confirmPendingUpdateWindow() async -> ConfirmationCommitOutcome {
+        guard !readOnly else { return .discarded(reason: "read_only_mode") }
         ensureLoaded()
 
         guard var pending = takePendingConfirmationWindow() else {
@@ -1246,7 +1480,9 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
 
         let now = nowProvider()
-        guard now <= pending.expiresAt else {
+        guard let monoNow = currentMonotonicSeconds(),
+              monoNow >= pending.openedAtMonotonic,
+              monoNow <= pending.expiresAtMonotonic else {
             emitEvolutionAudit(
                 event: "confirmation_discarded",
                 userID: nil,
@@ -1416,6 +1652,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         discreteConfidence: UserIdentityConfidence,
         antiSpoofingVerified: Bool
     ) async -> TemplateEvolutionCommitOutcome {
+        guard !readOnly else { return .skipped(reason: "read_only_mode") }
         ensureLoaded()
 
         guard var pending = takePendingDonationSession(operationID: operationID) else {
@@ -1435,7 +1672,9 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
 
         let now = nowProvider()
-        guard now <= pending.expiresAt else {
+        guard let monoNow = currentMonotonicSeconds(),
+              monoNow >= pending.openedAtMonotonic,
+              monoNow <= pending.expiresAtMonotonic else {
             return .skipped(reason: "donation_window_expired")
         }
 
@@ -1558,6 +1797,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     /// One-click dynamic reset: wipes all `confirmedDynamic` and `inferredDynamic` observations for `userID`
     /// while NEVER touching `static`.
     func resetDynamicObservations(userID: UUID) async throws -> TemplateEvolutionStatus {
+        guard !readOnly else { throw AdjudicatorError.readOnlyMode }
         ensureLoaded()
         guard staticTemplatesByUserID[userID] != nil else {
             throw TemplateVaultError.templateNotFound
@@ -1590,6 +1830,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     /// Invoked on agent startup, on the daily periodic cleanup sweep, and before capacity enforcement.
     @discardableResult
     func purgeExpiredDynamicObservations() async -> Int {
+        guard !readOnly else { return 0 }
         ensureLoaded()
         let now = nowProvider()
         var totalPurged = 0
@@ -1881,6 +2122,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         }
         pendingDynamicRenewalFlushTask = nil
 
+        guard !readOnly else {
+            dirtyDynamicPersistKeys.removeAll()
+            return
+        }
         guard !dirtyDynamicPersistKeys.isEmpty else { return }
         let pendingKeys = dirtyDynamicPersistKeys
         dirtyDynamicPersistKeys.removeAll()
@@ -2059,12 +2304,22 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         newCandidates: [BufferedCandidateFrame]
     ) {
         let windowSec = max(1.0, evolutionPolicy.confirmationWindowSeconds)
-        let expiresAt = now.addingTimeInterval(windowSec)
+        guard let monoNow = currentMonotonicSeconds() else {
+            var dropped = newCandidates
+            for idx in dropped.indices {
+                dropped[idx].zeroOutEmbedding()
+            }
+            discardPendingConfirmationWindowInternal(reason: "monotonic_clock_unavailable")
+            return
+        }
+        let expiresAtMono = monoNow + windowSec
         let cap = max(evolutionPolicy.maxConfirmationDownSelectCount, evolutionPolicy.maxBufferedConfirmationFrames)
 
         var combined: [BufferedCandidateFrame]
         if var existing = takePendingConfirmationWindow() {
-            if existing.lockSessionID == currentLockSessionID, now <= existing.expiresAt {
+            if existing.lockSessionID == currentLockSessionID,
+               monoNow >= existing.openedAtMonotonic,
+               monoNow <= existing.expiresAtMonotonic {
                 combined = existing.candidates
                 existing.candidates.removeAll(keepingCapacity: false)
                 combined.append(contentsOf: newCandidates)
@@ -2097,7 +2352,8 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             lockSessionID: sessionToken,
             lastOperationID: operationID,
             openedAt: openedAt,
-            expiresAt: expiresAt,
+            openedAtMonotonic: monoNow,
+            expiresAtMonotonic: expiresAtMono,
             candidates: combined,
             timeoutTask: timeoutTask
         )
@@ -2109,8 +2365,11 @@ actor UnlockAdjudicator: UnlockAdjudicating {
               existing.lockSessionID == expectedSessionID else {
             return
         }
-        let now = nowProvider()
-        guard now >= existing.expiresAt else { return }
+        guard let monoNow = currentMonotonicSeconds() else {
+            discardPendingConfirmationWindowInternal(reason: "confirmation_window_timeout")
+            return
+        }
+        guard monoNow < existing.openedAtMonotonic || monoNow >= existing.expiresAtMonotonic else { return }
         discardPendingConfirmationWindowInternal(reason: "confirmation_window_timeout")
     }
 
@@ -2153,7 +2412,14 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         frames: [BufferedCandidateFrame]
     ) {
         let windowSec = max(1.0, evolutionPolicy.donationCommitWindowSeconds)
-        let expiresAt = openedAt.addingTimeInterval(windowSec)
+        guard let monoNow = currentMonotonicSeconds() else {
+            var dropped = frames
+            for idx in dropped.indices {
+                dropped[idx].zeroOutEmbedding()
+            }
+            return
+        }
+        let expiresAtMono = monoNow + windowSec
 
         if var existing = pendingDonationSessions.removeValue(forKey: operationID) {
             existing.zeroAndDestroy()
@@ -2171,7 +2437,8 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             lockSessionID: lockSessionID,
             userID: userID,
             openedAt: openedAt,
-            expiresAt: expiresAt,
+            openedAtMonotonic: monoNow,
+            expiresAtMonotonic: expiresAtMono,
             adjudicatorConfidence: confidence,
             antiSpoofAllFramesPassed: antiSpoofPassed,
             hadMultipleFaces: hadMultipleFaces,

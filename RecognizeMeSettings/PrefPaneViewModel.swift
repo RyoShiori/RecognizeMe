@@ -892,8 +892,11 @@ final class PrefPaneViewModel {
                 proc.standardError = FileHandle.nullDevice
                 do {
                     try proc.run()
-                    let deadline = Date().addingTimeInterval(timeoutSeconds)
-                    while proc.isRunning && Date() < deadline {
+                    let deadlineMono = RecognizeMeMonotonicClock.continuousSeconds().map { $0 + timeoutSeconds }
+                    while proc.isRunning,
+                          let deadline = deadlineMono,
+                          let nowMono = RecognizeMeMonotonicClock.continuousSeconds(),
+                          nowMono < deadline {
                         Thread.sleep(forTimeInterval: 0.05)
                     }
                     if proc.isRunning {

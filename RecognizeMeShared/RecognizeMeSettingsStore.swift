@@ -49,6 +49,7 @@ nonisolated enum RecognizeMeSharedPaths {
     static let templateEvolutionAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
     static let antiSpoofAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("anti-spoof-audit.jsonl")
     static let updateAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("update-audit.jsonl")
+    static let keychainLegacyMigrationMarkerFileURL: URL = applicationSupportDirectory.appendingPathComponent("keychain-dp-migration-v1.json")
 }
 
 // MARK: - Shared Vault Filename Parser

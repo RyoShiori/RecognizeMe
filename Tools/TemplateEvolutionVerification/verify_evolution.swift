@@ -30,21 +30,38 @@ import Foundation
 private nonisolated final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var current: Date
+    private var monotonic: TimeInterval
 
-    init(start: Date = Date(timeIntervalSince1970: 1_796_000_000)) {
+    init(start: Date = Date(timeIntervalSince1970: 1_796_000_000), monotonicStart: TimeInterval = 1_000_000.0) {
         self.current = start
+        self.monotonic = monotonicStart
     }
 
     func now() -> Date {
         lock.withLock { current }
     }
 
+    func monotonicNow() -> TimeInterval {
+        lock.withLock { monotonic }
+    }
+
     func advance(by seconds: TimeInterval) {
-        lock.withLock { current = current.addingTimeInterval(seconds) }
+        lock.withLock {
+            current = current.addingTimeInterval(seconds)
+            if seconds > 0.0 {
+                monotonic += seconds
+            }
+        }
     }
 
     func set(_ date: Date) {
-        lock.withLock { current = date }
+        lock.withLock {
+            let delta = date.timeIntervalSince(current)
+            if delta > 0.0 {
+                monotonic += delta
+            }
+            current = date
+        }
     }
 }
 
@@ -313,7 +330,9 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 agentEventsCollector.record(event: event, detail: detail)
             },
             persistLockoutState: false,
-            nowProvider: { clock.now() }
+            reauthPolicy: .disabled,
+            nowProvider: { clock.now() },
+            monotonicNowProvider: { clock.monotonicNow() }
         )
 
         // Enroll static baseline template (5 core pose buckets around Lighting A anchor `e0`).
@@ -493,7 +512,9 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 evolutionPolicy: policy,
                 auditLog: evolutionAuditLog,
                 persistLockoutState: false,
-                nowProvider: { clock.now() }
+                reauthPolicy: .disabled,
+                nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() }
             )
             let lightBRetry = await runAttempt(
                 on: reloadedAdj,
@@ -643,7 +664,8 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 evolutionPolicy: shortPolicy,
                 auditLog: evolutionAuditLog,
                 auditEventSink: { ev, det in timerEvents.record(event: ev, detail: det) },
-                persistLockoutState: false
+                persistLockoutState: false,
+                reauthPolicy: .disabled
             )
             _ = try? await timerAdj.registerEnrolledTemplate(
                 userID: userID,

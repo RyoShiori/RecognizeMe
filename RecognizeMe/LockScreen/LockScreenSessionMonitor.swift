@@ -48,7 +48,7 @@ final class LockScreenSessionMonitor {
     private(set) var snapshot: LockScreenSessionSnapshot
     var onChange: Handler?
 
-    private var isMonitoring = false
+    private(set) var isMonitoring = false
     private var isDisplayAsleep = false
     nonisolated(unsafe) private var distributedObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []

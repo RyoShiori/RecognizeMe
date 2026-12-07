@@ -23,9 +23,11 @@
 import CoreGraphics
 import CoreML
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import QuartzCore
+import Security
 
 // MARK: - Minimal Test Mocks for Password Injector Verification
 
@@ -998,7 +1000,8 @@ private struct UnlockGateVerificationRunner {
                 escrowVault: eVault,
                 calibrator: cal,
                 maxConsecutiveFailures: 3,
-                persistLockoutState: false
+                persistLockoutState: false,
+                reauthPolicy: .disabled
             )
             var enrolledVec = [Float](repeating: 0, count: FacePrintOutput.embeddingDimension)
             enrolledVec[0] = 1.0
@@ -1156,19 +1159,65 @@ private struct UnlockGateVerificationRunner {
             nonisolated final class FakeClock: @unchecked Sendable {
                 private let lock = NSLock()
                 private var current: Date
-                init(_ start: Date) { self.current = start }
+                private var monotonic: TimeInterval
+
+                init(_ start: Date, monotonicStart: TimeInterval = 1_000.0) {
+                    self.current = start
+                    self.monotonic = monotonicStart
+                }
+
                 func now() -> Date { lock.withLock { current } }
-                func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
-                func set(_ date: Date) { lock.withLock { current = date } }
+                func monotonicNow() -> TimeInterval { lock.withLock { monotonic } }
+
+                func advance(by seconds: TimeInterval) {
+                    lock.withLock {
+                        current = current.addingTimeInterval(seconds)
+                        monotonic += max(0.0, seconds)
+                    }
+                }
+
+                func set(_ date: Date) {
+                    lock.withLock {
+                        let delta = date.timeIntervalSince(current)
+                        if delta > 0.0 {
+                            monotonic += delta
+                        }
+                        current = date
+                    }
+                }
             }
 
             nonisolated final class InMemoryLockoutStore: LockoutStateStoring, @unchecked Sendable {
                 private let lock = NSLock()
                 private var stored: PersistedLockoutState?
+                private var _loadCount: Int = 0
+                private var _saveCount: Int = 0
+                private var _clearCount: Int = 0
+
                 init(initial: PersistedLockoutState? = nil) { self.stored = initial }
-                func load() -> PersistedLockoutState? { lock.withLock { stored } }
-                func save(_ state: PersistedLockoutState) { lock.withLock { stored = state } }
-                func clear() { lock.withLock { stored = nil } }
+
+                var loadCount: Int { lock.withLock { _loadCount } }
+                var saveCount: Int { lock.withLock { _saveCount } }
+                var clearCount: Int { lock.withLock { _clearCount } }
+
+                func load() -> PersistedLockoutState? {
+                    lock.withLock {
+                        _loadCount += 1
+                        return stored
+                    }
+                }
+                func save(_ state: PersistedLockoutState) {
+                    lock.withLock {
+                        _saveCount += 1
+                        stored = state
+                    }
+                }
+                func clear() {
+                    lock.withLock {
+                        _clearCount += 1
+                        stored = nil
+                    }
+                }
             }
 
             let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
@@ -1182,6 +1231,7 @@ private struct UnlockGateVerificationRunner {
                 lockoutStore: memLockoutStore,
                 reauthTimeoutSeconds: 0.0,
                 nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() },
                 loginSessionTokenProvider: { "boot:BOOT-A|audit:1001" }
             )
 
@@ -1340,10 +1390,13 @@ private struct UnlockGateVerificationRunner {
                 lockoutStore: persistStore,
                 reauthTimeoutSeconds: 2700.0,
                 nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() },
                 loginSessionTokenProvider: { "boot:BOOT-1|audit:500" }
             )
             let stateWithoutAuthRecord = await adjRun1.syncState()
             let remainingWithoutAuthRecord = await adjRun1.reauthWindowRemainingSeconds()
+            let beginWithoutAuthRecord = await runGenuineFaceAttempt(on: adjRun1)
+            let noStartupWriteMissingRecord = (persistStore.saveCount == 0 && persistStore.load() == nil)
             await adjRun1.resetLockoutAfterPasscodeAuth()
 
             // Advance 46 min and simulate agent relaunch in the SAME macOS login session -> MUST stay locked out!
@@ -1356,6 +1409,7 @@ private struct UnlockGateVerificationRunner {
                 lockoutStore: persistStore,
                 reauthTimeoutSeconds: 2700.0,
                 nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() },
                 loginSessionTokenProvider: { "boot:BOOT-1|audit:500" }
             )
             let stateSameSessionRestart = await adjRun2SameSession.syncState()
@@ -1369,6 +1423,7 @@ private struct UnlockGateVerificationRunner {
                 lockoutStore: persistStore,
                 reauthTimeoutSeconds: 2700.0,
                 nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() },
                 loginSessionTokenProvider: { "boot:BOOT-2|audit:501" }
             )
             let stateNewLoginSession = await adjRun3NewBoot.syncState()
@@ -1390,24 +1445,1453 @@ private struct UnlockGateVerificationRunner {
                 lockoutStore: legacyStore,
                 reauthTimeoutSeconds: 2700.0,
                 nowProvider: { clock.now() },
+                monotonicNowProvider: { clock.monotonicNow() },
                 loginSessionTokenProvider: { "boot:BOOT-2|audit:501" }
             )
             let stateWithMissingTimestamp = await adjLegacy.syncState()
+            let beginWithMissingTimestamp = await runGenuineFaceAttempt(on: adjLegacy)
+            let noStartupWriteMissingTimestamp = (legacyStore.saveCount == 0 && legacyStore.load()?.lastManualAuthAtEpochSeconds == nil)
 
             check(
-                "T19 Persistence (Missing Auth Record Blocks Unlock, New Login Session Resets, Legacy Decode)",
+                "T19 Persistence (Missing Auth Record Blocks Unlock + Zero Startup Writes + Begin Rejection + New Login Session Resets + Legacy Decode)",
                 stateWithoutAuthRecord == .lockedOut(reason: .reauthTimeout)
                     && remainingWithoutAuthRecord == 0.0
+                    && beginWithoutAuthRecord.beginError == .lockedOut(.reauthTimeout)
+                    && noStartupWriteMissingRecord
                     && stateWithMissingTimestamp == .lockedOut(reason: .reauthTimeout)
+                    && beginWithMissingTimestamp.beginError == .lockedOut(.reauthTimeout)
+                    && noStartupWriteMissingTimestamp
                     && stateSameSessionRestart == .lockedOut(reason: .reauthTimeout)
                     && stateNewLoginSession == .ready(enrolledUserCount: 1)
                     && remNewLoginSession == 2700.0
                     && decodedLegacyLockout?.consecutiveFailures == 2
                     && decodedLegacyLockout?.lockoutReason == .consecutiveFailures
                     && decodedLegacyLockout?.lastManualAuthAtEpochSeconds == nil
+                    && decodedLegacyLockout?.lastManualAuthMonotonicSeconds == nil
                     && decodedLegacyLockout?.loginSessionToken == nil,
-                "missingRecord=\(stateWithoutAuthRecord) missingTimestamp=\(stateWithMissingTimestamp) sameSession=\(stateSameSessionRestart) newBoot=\(stateNewLoginSession) remNew=\(String(describing: remNewLoginSession))"
+                "missingRecord=\(stateWithoutAuthRecord) beginMissing=\(String(describing: beginWithoutAuthRecord.beginError)) noStartupWrite=\(noStartupWriteMissingRecord && noStartupWriteMissingTimestamp) missingTs=\(stateWithMissingTimestamp) beginMissingTs=\(String(describing: beginWithMissingTimestamp.beginError)) sameSession=\(stateSameSessionRestart) newBoot=\(stateNewLoginSession)"
             )
+
+            // ---------------------------------------------------------------------
+            // T20: Monotonic Reauth Clock (Wall Rollback / Forward Jump / Dual-Anchor Restart / Related Windows)
+            // ---------------------------------------------------------------------
+            nonisolated final class DualFakeClock: @unchecked Sendable {
+                private let lock = NSLock()
+                private var wall: Date
+                private var mono: TimeInterval?
+
+                init(wall: Date, monotonic: TimeInterval) {
+                    self.wall = wall
+                    self.mono = monotonic
+                }
+
+                func wallNow() -> Date { lock.withLock { wall } }
+                func monotonicNow() -> TimeInterval? { lock.withLock { mono } }
+
+                func advanceBoth(by seconds: TimeInterval) {
+                    lock.withLock {
+                        wall = wall.addingTimeInterval(seconds)
+                        if let m = mono { mono = m + seconds }
+                    }
+                }
+
+                func setWallOnly(_ newWall: Date) {
+                    lock.withLock { wall = newWall }
+                }
+
+                func shiftWallOnly(by seconds: TimeInterval) {
+                    lock.withLock { wall = wall.addingTimeInterval(seconds) }
+                }
+
+                func setMonotonicOnly(_ newMono: TimeInterval?) {
+                    lock.withLock { mono = newMono }
+                }
+            }
+
+            // T20a: Expired window + wall rollback into `[lastManualAuthAt - 60s, lastManualAuthAt + timeout)` MUST fail closed!
+            do {
+                let authWall = Date(timeIntervalSince1970: 1_850_000_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 10_000.0)
+                let store = InMemoryLockoutStore()
+                let adj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: store,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-M1|audit:700" }
+                )
+                await adj.resetLockoutAfterPasscodeAuth()
+
+                // Advance 50 min (3000s > 2700s): window expires.
+                dualClock.advanceBoth(by: 3000.0)
+                let expiredBeforeRollback = await adj.syncState()
+
+                // Roll wall clock back across the entire former bypass interval `[W0 - 60s, W0 + 2700s)`.
+                let probeOffsets: [TimeInterval] = [-59.0, -30.0, 0.0, 100.0, 1200.0, 2699.0]
+                var allBlocked = true
+                for offset in probeOffsets {
+                    dualClock.setWallOnly(authWall.addingTimeInterval(offset))
+                    let st = await adj.syncState()
+                    let rem = await adj.reauthWindowRemainingSeconds()
+                    let attempt = await runGenuineFaceAttempt(on: adj)
+                    if st != .lockedOut(reason: .reauthTimeout)
+                        || rem != 0.0
+                        || attempt.beginError != .lockedOut(.reauthTimeout) {
+                        allBlocked = false
+                        break
+                    }
+                }
+
+                check(
+                    "T20a Expired Reauth Window Cannot Be Resurrected by Wall-Clock Rollback Into [W0-60s, W0+timeout)",
+                    expiredBeforeRollback == .lockedOut(reason: .reauthTimeout) && allBlocked,
+                    "expiredBefore=\(expiredBeforeRollback) allOffsetsBlocked=\(allBlocked)"
+                )
+            }
+
+            // T20b: Same-session wall rollback (inside window) & wall forward jump NEVER alter monotonic remaining duration!
+            do {
+                let authWall = Date(timeIntervalSince1970: 1_850_100_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 20_000.0)
+                let store = InMemoryLockoutStore()
+                let adj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: store,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-M2|audit:701" }
+                )
+                await adj.resetLockoutAfterPasscodeAuth()
+
+                // 20 min elapsed -> 1500s left.
+                dualClock.advanceBoth(by: 1200.0)
+                let remBeforeSkew = await adj.reauthWindowRemainingSeconds()
+
+                // Roll wall clock back 10 min into `[W0, W0 + timeout)` -> remaining stays exact 1500s (cannot extend!).
+                dualClock.setWallOnly(authWall.addingTimeInterval(600.0))
+                let stateAfterMidRollback = await adj.syncState()
+                let remAfterMidRollback = await adj.reauthWindowRemainingSeconds()
+
+                // Jump wall clock forward +2 hours (way past W0 + 2700s) -> remaining stays exact 1500s!
+                dualClock.setWallOnly(authWall.addingTimeInterval(8400.0))
+                let stateAfterForwardJump = await adj.syncState()
+                let remAfterForwardJump = await adj.reauthWindowRemainingSeconds()
+
+                // Advance monotonic by 1499s (total 2699s) -> still 1s left; +1s (2700s) -> expires strictly on monotonic!
+                dualClock.advanceBoth(by: 1499.0)
+                let stateAt2699 = await adj.syncState()
+                let remAt2699 = await adj.reauthWindowRemainingSeconds()
+                dualClock.advanceBoth(by: 1.0)
+                let stateAt2700 = await adj.syncState()
+                let remAt2700 = await adj.reauthWindowRemainingSeconds()
+                let beginAt2700 = await runGenuineFaceAttempt(on: adj)
+
+                check(
+                    "T20b Monotonic Duration Immune to Wall Rollback & Forward Jump (Expires Strictly on Monotonic Elapsed)",
+                    remBeforeSkew == 1500.0
+                        && stateAfterMidRollback == .ready(enrolledUserCount: 1)
+                        && remAfterMidRollback == 1500.0
+                        && stateAfterForwardJump == .ready(enrolledUserCount: 1)
+                        && remAfterForwardJump == 1500.0
+                        && stateAt2699 == .ready(enrolledUserCount: 1)
+                        && remAt2699 == 1.0
+                        && stateAt2700 == .lockedOut(reason: .reauthTimeout)
+                        && remAt2700 == 0.0
+                        && beginAt2700.beginError == .lockedOut(.reauthTimeout),
+                    "remSkew=\(String(describing: remAfterMidRollback)) remFwd=\(String(describing: remAfterForwardJump)) st2699=\(stateAt2699) st2700=\(stateAt2700)"
+                )
+            }
+
+            // T20c: Cross-restart dual-anchor verification (aligned passes; wall earlier / drift > 60s / missing mono / regressed mono all fail closed).
+            do {
+                let authWall = Date(timeIntervalSince1970: 1_850_200_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 30_000.0)
+                let store = InMemoryLockoutStore()
+                let adj1 = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: store,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-M3|audit:702" }
+                )
+                await adj1.resetLockoutAfterPasscodeAuth()
+
+                func reloadAndCheck() async -> (AdjudicatorReadinessState, TimeInterval?) {
+                    let reloaded = UnlockAdjudicator(
+                        templateVault: tVault,
+                        escrowVault: eVault,
+                        calibrator: cal,
+                        lockoutStore: store,
+                        reauthTimeoutSeconds: 2700.0,
+                        nowProvider: { dualClock.wallNow() },
+                        monotonicNowProvider: { dualClock.monotonicNow() },
+                        loginSessionTokenProvider: { "boot:BOOT-M3|audit:702" }
+                    )
+                    return (await reloaded.syncState(), await reloaded.reauthWindowRemainingSeconds())
+                }
+
+                // 1. Aligned restart (+20m with minor +15s NTP drift) -> restores anchor, rem == 1500s.
+                dualClock.advanceBoth(by: 1200.0)
+                dualClock.shiftWallOnly(by: 15.0)
+                let aligned = await reloadAndCheck()
+
+                // 2. Restart with wall clock earlier than recorded auth time (even -10s) -> fail closed!
+                dualClock.setWallOnly(authWall.addingTimeInterval(-10.0))
+                let wallEarlier = await reloadAndCheck()
+
+                // 3. Restart with rollback drift > 60s (mono=+1200s, wall=+600s -> drift=-600s) -> fail closed!
+                dualClock.setWallOnly(authWall.addingTimeInterval(600.0))
+                let rollbackDrift = await reloadAndCheck()
+
+                // 4. Restart with forward jump drift > 60s (mono=+1200s, wall=+2000s -> drift=+800s) -> fail closed!
+                dualClock.setWallOnly(authWall.addingTimeInterval(2000.0))
+                let forwardDrift = await reloadAndCheck()
+
+                // 5. Restart with regressed monotonic clock (mono < recorded mono) -> fail closed!
+                dualClock.setWallOnly(authWall.addingTimeInterval(100.0))
+                dualClock.setMonotonicOnly(29_900.0)
+                let regressedMono = await reloadAndCheck()
+
+                // 6. Restart with wall-only legacy record lacking monotonic anchor -> fail closed!
+                let wallOnlyStore = InMemoryLockoutStore(initial: PersistedLockoutState(
+                    consecutiveFailures: 0,
+                    lockoutReason: nil,
+                    lastManualAuthAtEpochSeconds: authWall.timeIntervalSince1970,
+                    lastManualAuthMonotonicSeconds: nil,
+                    loginSessionToken: "boot:BOOT-M3|audit:702"
+                ))
+                dualClock.setWallOnly(authWall.addingTimeInterval(100.0))
+                dualClock.setMonotonicOnly(30_100.0)
+                let wallOnlyAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: wallOnlyStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-M3|audit:702" }
+                )
+                let wallOnlyState = await wallOnlyAdj.syncState()
+
+                check(
+                    "T20c Cross-Restart Dual-Anchor Validation (Aligned Restores; Earlier Wall / Drift / Missing or Regressed Monotonic Fail Closed)",
+                    aligned.0 == .ready(enrolledUserCount: 1)
+                        && aligned.1 == 1500.0
+                        && wallEarlier.0 == .lockedOut(reason: .reauthTimeout)
+                        && rollbackDrift.0 == .lockedOut(reason: .reauthTimeout)
+                        && forwardDrift.0 == .lockedOut(reason: .reauthTimeout)
+                        && regressedMono.0 == .lockedOut(reason: .reauthTimeout)
+                        && wallOnlyState == .lockedOut(reason: .reauthTimeout),
+                    "aligned=\(aligned) wallEarlier=\(wallEarlier.0) rollbackDrift=\(rollbackDrift.0) fwdDrift=\(forwardDrift.0) regressedMono=\(regressedMono.0) wallOnly=\(wallOnlyState)"
+                )
+            }
+
+            // T20d: Related security windows hardened with monotonic clock (PasswordInjector receipt freshness + 30s ConfirmationWindow).
+            do {
+                let authWall = Date(timeIntervalSince1970: 1_850_300_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 40_000.0)
+
+                // 1. Receipt freshness uses monotonic time: advancing monotonic by 6s (>5s limit) while rolling wall back -10s MUST expire receipt!
+                let receiptAdj = MockUnlockAdjudicator()
+                let receipt = UnlockAuthorizationReceipt(
+                    receiptID: UUID(),
+                    operationID: UUID(),
+                    userID: uid,
+                    issuedAt: authWall,
+                    issuedAtMonotonicSeconds: dualClock.monotonicNow(),
+                    escrowKeyTag: eVault.escrowKeyTag
+                )
+                await receiptAdj.recordUnlocked(receipt)
+                let missingMonoReceipt = UnlockAuthorizationReceipt(
+                    receiptID: UUID(),
+                    operationID: UUID(),
+                    userID: uid,
+                    issuedAt: authWall,
+                    issuedAtMonotonicSeconds: nil,
+                    escrowKeyTag: eVault.escrowKeyTag
+                )
+                await receiptAdj.recordUnlocked(missingMonoReceipt)
+
+                let focus = MockPasswordFocusChecker()
+                let poster = RecordingKeystrokePoster()
+                let injector = LockScreenPasswordInjector(
+                    escrowVault: eVault,
+                    focusChecker: focus,
+                    eventPoster: poster,
+                    interCharacterDelayMilliseconds: 0,
+                    preReturnDelayMilliseconds: 0,
+                    postWakeSettleMilliseconds: 0,
+                    initialLockUISettleMilliseconds: 0,
+                    revealPasswordFieldBeforeTyping: false,
+                    maxReceiptAgeSeconds: 5.0,
+                    monotonicNowProvider: { dualClock.monotonicNow() }
+                )
+
+                // Advance monotonic 6s (> 5s maxReceiptAge) while rolling wall clock backward -> MUST abort `.receiptExpired`!
+                dualClock.setMonotonicOnly(40_006.0)
+                dualClock.setWallOnly(authWall.addingTimeInterval(-10.0))
+                let expiredOutcome = await injector.redeemAndInject(receipt: receipt, adjudicator: receiptAdj)
+                let missingMonoOutcome = await injector.redeemAndInject(receipt: missingMonoReceipt, adjudicator: receiptAdj)
+
+                // 2. 30 s ConfirmationWindow uses monotonic time: advancing monotonic 31s while rolling wall clock back -20s MUST expire!
+                let confClock = DualFakeClock(wall: authWall, monotonic: 50_000.0)
+                let confAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    maxConsecutiveFailures: 10,
+                    persistLockoutState: false,
+                    reauthPolicy: .disabled,
+                    nowProvider: { confClock.wallNow() },
+                    monotonicNowProvider: { confClock.monotonicNow() }
+                )
+                // Construct a gray-zone near-miss vector (`cos ~ 0.44` against `enrolledVec`).
+                var nearMissVec = [Float](repeating: 0, count: FacePrintOutput.embeddingDimension)
+                nearMissVec[0] = 0.44
+                nearMissVec[2] = sqrtf(1.0 - 0.44 * 0.44)
+                let nearOp = UUID()
+                try? await confAdj.beginAuthenticationOperation(operationID: nearOp)
+                for i in 0..<3 {
+                    _ = try? await confAdj.submitProbeFrame(AdjudicationProbeFrame(
+                        operationID: nearOp,
+                        frameIndex: i,
+                        timestamp: Double(i) * 0.1,
+                        embedding: nearMissVec,
+                        rawQualityScore: 0.90,
+                        poseDirection: .center,
+                        antiSpoofingFramePassed: true,
+                        detectionConfidence: 0.95,
+                        captureQuality: 0.85,
+                        isExtremePose: false,
+                        detectedFaceCount: 1,
+                        perFrameLivenessPassed: true
+                    ))
+                }
+                _ = await confAdj.finalizeOperation(operationID: nearOp, antiSpoofingVerified: true, spoofSuspected: false)
+                let hadPending = await confAdj.hasPendingConfirmationWindowForVerification()
+
+                // Advance monotonic by 31s (> 30s) while keeping wall clock only +5s ahead!
+                confClock.setMonotonicOnly(50_031.0)
+                confClock.setWallOnly(authWall.addingTimeInterval(5.0))
+                let confirmOutcome = await confAdj.confirmPendingUpdateWindow()
+
+                // 3. Monotonic clock failure (`nil`) during `finalizeOperation` even with `reauthPolicy == .disabled`
+                //    MUST fail closed (`.unlockBlocked(.vaultError)`) without incrementing `totalUnlocked`!
+                let brokenClockAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    maxConsecutiveFailures: 5,
+                    persistLockoutState: false,
+                    reauthPolicy: .disabled,
+                    nowProvider: { authWall },
+                    monotonicNowProvider: { nil }
+                )
+                let brokenClockAttempt = await runGenuineFaceAttempt(on: brokenClockAdj)
+                let brokenClockCounters = await brokenClockAdj.counters()
+                let brokenClockBlocked: Bool
+                if case .unlockBlocked(reason: .vaultError)? = brokenClockAttempt.outcome {
+                    brokenClockBlocked = true
+                } else {
+                    brokenClockBlocked = false
+                }
+
+                check(
+                    "T20d Related Security Windows Hardened With Monotonic Clock (Receipt Freshness + 30s Confirmation + Nil-Clock Finalize)",
+                    expiredOutcome == .aborted(.receiptExpired)
+                        && missingMonoOutcome == .aborted(.receiptExpired)
+                        && hadPending
+                        && confirmOutcome == .discarded(reason: "confirmation_window_expired")
+                        && brokenClockBlocked
+                        && brokenClockCounters.totalUnlocked == 0,
+                    "receiptExpired=\(expiredOutcome) missingMono=\(missingMonoOutcome) confirmOutcome=\(confirmOutcome) brokenClockBlocked=\(brokenClockBlocked) unlocked=\(brokenClockCounters.totalUnlocked)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T21: Startup Policy-Before-Listeners Race & Explicit `.uninitialized` Policy State
+            // ---------------------------------------------------------------------
+            nonisolated final class MockFacePrintProvider: FacePrintModelProvider, Sendable {
+                let kind: FacePrintProviderKind = .coreMLArcFace
+                let providerIdentifier: String = "mock-provider"
+                let inputSideLength: Int = 112
+                let isAvailable: Bool = true
+                func extractFacePrint(from crop: GrayscaleFaceCrop) throws -> FacePrintOutput {
+                    FacePrintOutput(
+                        embedding: [Float](repeating: 0, count: FacePrintOutput.embeddingDimension),
+                        confidence: 0.9,
+                        inferenceMilliseconds: 1.0,
+                        providerID: providerIdentifier
+                    )
+                }
+            }
+
+            // T21a: Uninitialized `UnlockAdjudicator` fails closed everywhere until `updateRuntimePolicy` runs.
+            do {
+                let uninitStore = InMemoryLockoutStore()
+                let uninitAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: uninitStore,
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-P1|audit:800" }
+                )
+                // Even if manual auth already occurred, uninitialized policy MUST fail closed!
+                await uninitAdj.resetLockoutAfterPasscodeAuth()
+
+                let policyBefore = await uninitAdj.currentReauthPolicy()
+                let stateBefore = await uninitAdj.syncState()
+                let summaryBefore = await uninitAdj.readinessSummary()
+                let remBefore = await uninitAdj.reauthWindowRemainingSeconds()
+                let beginBefore = await runGenuineFaceAttempt(on: uninitAdj)
+                let countersBefore = await uninitAdj.counters()
+
+                nonisolated final class PrecheckCaptureBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value: AdjudicatorReadinessState? = nil
+                    func set(_ v: AdjudicatorReadinessState) { lock.withLock { value = v } }
+                    func get() -> AdjudicatorReadinessState? { lock.withLock { value } }
+                }
+                let precheckBox = PrecheckCaptureBox()
+                let session = AuthenticationSession(
+                    provider: MockFacePrintProvider(),
+                    adjudicator: uninitAdj
+                )
+                let sessionStarted = await session.start(operationID: UUID()) { result in
+                    if case .precheckFailure(let readiness) = result {
+                        precheckBox.set(readiness)
+                    }
+                }
+                let capturedPrecheck = precheckBox.get()
+
+                // Applying policy transitions explicitly from `.uninitialized` -> `.disabled` / `.enabled`.
+                await uninitAdj.updateRuntimePolicy(
+                    maxConsecutiveFailures: 5,
+                    templateEvolutionEnabled: true,
+                    reauthTimeoutSeconds: 0.0
+                )
+                let policyDisabled = await uninitAdj.currentReauthPolicy()
+                let stateDisabled = await uninitAdj.syncState()
+                let remDisabled = await uninitAdj.reauthWindowRemainingSeconds()
+
+                await uninitAdj.updateRuntimePolicy(
+                    maxConsecutiveFailures: 5,
+                    templateEvolutionEnabled: true,
+                    reauthTimeoutSeconds: 2700.0
+                )
+                let policyEnabled = await uninitAdj.currentReauthPolicy()
+                let stateEnabled = await uninitAdj.syncState()
+                let remEnabled = await uninitAdj.reauthWindowRemainingSeconds()
+
+                check(
+                    "T21a Uninitialized Reauth Policy Explicitly Fail-Closed Until updateRuntimePolicy Completes",
+                    policyBefore == .uninitialized
+                        && stateBefore == .lockedOut(reason: .system)
+                        && summaryBefore.readinessState == .lockedOut(reason: .system)
+                        && summaryBefore.reauthRemainingSeconds == 0.0
+                        && remBefore == 0.0
+                        && beginBefore.beginError == .lockedOut(.system)
+                        && countersBefore.lockoutReauthTimeout == 0
+                        && !sessionStarted
+                        && capturedPrecheck == .lockedOut(reason: .system)
+                        && policyDisabled == .disabled
+                        && stateDisabled == .ready(enrolledUserCount: 1)
+                        && remDisabled == nil
+                        && policyEnabled == .enabled(seconds: 2700.0)
+                        && stateEnabled == .ready(enrolledUserCount: 1)
+                        && remEnabled == 2700.0,
+                    "before=\(stateBefore) begin=\(String(describing: beginBefore.beginError)) session=\(sessionStarted) disabled=\(stateDisabled) enabled=\(stateEnabled)"
+                )
+            }
+
+            // T21b: Real `LockScreenUnlockAgent.start()` applies policy BEFORE starting lock/wake listeners!
+            do {
+                let agentTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-agent-startup-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: agentTmp) }
+
+                nonisolated final class MigrationGateBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var _calls = 0
+                    private var entered = false
+                    private var enteredCont: CheckedContinuation<Bool, Never>? = nil
+                    private let releaseSem = DispatchSemaphore(value: 0)
+
+                    var calls: Int { lock.withLock { _calls } }
+
+                    func markEnteredAndBlock() {
+                        let contToResume: CheckedContinuation<Bool, Never>? = lock.withLock {
+                            _calls += 1
+                            entered = true
+                            let c = enteredCont
+                            enteredCont = nil
+                            return c
+                        }
+                        contToResume?.resume(returning: true)
+                        _ = releaseSem.wait(timeout: .now() + 5.0)
+                    }
+
+                    func waitUntilEntered() async -> Bool {
+                        await withCheckedContinuation { cont in
+                            let alreadyEntered: Bool = lock.withLock {
+                                if entered {
+                                    return true
+                                }
+                                enteredCont = cont
+                                return false
+                            }
+                            if alreadyEntered {
+                                cont.resume(returning: true)
+                            }
+                        }
+                    }
+
+                    func release() {
+                        releaseSem.signal()
+                    }
+                }
+                let migrationGate = MigrationGateBox()
+
+                let agentStore = InMemoryLockoutStore()
+                let agentAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: agentStore,
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-P2|audit:801" }
+                )
+                let runtime = RecognitionPipelineRuntime(adjudicator: agentAdj)
+                let fakeMonitor = LockScreenSessionMonitor(
+                    deferInitialQuery: true,
+                    sessionLockedProvider: { false },
+                    lockUIShowingProvider: { false },
+                    screenSaverRunningProvider: { false }
+                )
+                let cfg = LockScreenUnlockAgentConfiguration(
+                    attachToCGSSpace: false,
+                    startIslandController: false,
+                    publishSystemStatusSnapshots: false,
+                    muteAudio: true,
+                    maxFailedAttempts: 5,
+                    attemptTimeoutSeconds: 120.0,
+                    reauthTimeoutSeconds: 2700.0,
+                    eventLogURL: agentTmp.appendingPathComponent("agent-events.jsonl")
+                )
+                let agent = LockScreenUnlockAgent(
+                    configuration: cfg,
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 2700.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: runtime,
+                    sessionMonitor: fakeMonitor,
+                    legacyKeychainMigrationHandler: {
+                        migrationGate.markEnteredAndBlock()
+                        return .alreadyCompleted
+                    }
+                )
+
+                agent.start()
+                // Wait until `policyReadyTask` is actively mid-flight before `updateRuntimePolicy`.
+                let enteredInTime = await migrationGate.waitUntilEntered()
+                let policyMidStartup = agent.startupPolicyState
+                let monitorActiveMidStartup = agent.sessionMonitor.isMonitoring
+                let workspaceObsMidStartup = agent.hasInstalledWorkspaceObservers
+                let adjPolicyMidStartup = await agentAdj.currentReauthPolicy()
+                let adjStateMidStartup = await agentAdj.syncState()
+
+                // Allow startup policy application to complete and await full startup ordering.
+                migrationGate.release()
+                await agent.waitForStartupReady()
+
+                let policyAfterStartup = agent.startupPolicyState
+                let monitorActiveAfterStartup = agent.sessionMonitor.isMonitoring
+                let workspaceObsAfterStartup = agent.hasInstalledWorkspaceObservers
+                let adjPolicyAfterStartup = await agentAdj.currentReauthPolicy()
+                let adjStateAfterStartup = await agentAdj.syncState()
+                let totalMigrationCalls = migrationGate.calls
+
+                agent.stop()
+                let stoppedCleanly = (!agent.isRunning
+                    && agent.startupPolicyState == .uninitialized
+                    && !agent.sessionMonitor.isMonitoring
+                    && !agent.hasInstalledWorkspaceObservers)
+
+                check(
+                    "T21b LockScreenUnlockAgent.start() Completes Policy Application Before Enabling Lock/Wake Listeners",
+                    enteredInTime
+                        && policyMidStartup == .uninitialized
+                        && !monitorActiveMidStartup
+                        && !workspaceObsMidStartup
+                        && adjPolicyMidStartup == .uninitialized
+                        && adjStateMidStartup == .lockedOut(reason: .system)
+                        && policyAfterStartup == .ready(reauthPolicy: .enabled(seconds: 2700.0))
+                        && monitorActiveAfterStartup
+                        && workspaceObsAfterStartup
+                        && adjPolicyAfterStartup == .enabled(seconds: 2700.0)
+                        && adjStateAfterStartup == .lockedOut(reason: .reauthTimeout)
+                        && totalMigrationCalls == 1
+                        && stoppedCleanly,
+                    "mid=(policy:\(policyMidStartup),mon:\(monitorActiveMidStartup),ws:\(workspaceObsMidStartup),adj:\(adjStateMidStartup)) after=(policy:\(policyAfterStartup),mon:\(monitorActiveAfterStartup),ws:\(workspaceObsAfterStartup),adj:\(adjStateAfterStartup))"
+                )
+            }
+
+            // T21c: Migration failure stays fail-closed even when reauthTimeout == 0s, AND rapid start->stop->start
+            //       never lets a stale generation's `defer` clobber the active generation's `policyReadyTask`!
+            do {
+                let raceTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-agent-race-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: raceTmp) }
+
+                // 1. Failed migration with `reauthTimeoutSeconds == 0.0` (disabled) MUST stay fail-closed!
+                let failMigStore = InMemoryLockoutStore()
+                let failMigAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: failMigStore,
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-P3|audit:802" }
+                )
+                let failMigAgent = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        maxFailedAttempts: 5,
+                        attemptTimeoutSeconds: 120.0,
+                        reauthTimeoutSeconds: 0.0,
+                        eventLogURL: raceTmp.appendingPathComponent("fail-mig-events.jsonl")
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: failMigAdj),
+                    sessionMonitor: LockScreenSessionMonitor(
+                        deferInitialQuery: true,
+                        sessionLockedProvider: { false },
+                        lockUIShowingProvider: { false },
+                        screenSaverRunningProvider: { false }
+                    ),
+                    legacyKeychainMigrationHandler: { .failed(failedItemCount: 1) }
+                )
+                failMigAgent.start()
+                await failMigAgent.waitForStartupReady()
+                let stateAfterMigFail = failMigAgent.startupPolicyState
+                let monitorAfterMigFail = failMigAgent.sessionMonitor.isMonitoring
+                let wsAfterMigFail = failMigAgent.hasInstalledWorkspaceObservers
+                let adjAfterMigFail = await failMigAdj.syncState()
+
+                // Settings reload MUST NOT unlock a migration failure!
+                await failMigAgent.applySettings(RecognizeMeSettings(reauthTimeoutSeconds: 0.0))
+                let stateAfterSettingsEdit = failMigAgent.startupPolicyState
+                let adjAfterSettingsEdit = await failMigAdj.syncState()
+                failMigAgent.stop()
+
+                // 2. Rapid `start() -> stop() -> start()` generation isolation!
+                nonisolated final class TwoStageGateBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var count = 0
+                    private var entered1 = false
+                    private var entered2 = false
+                    private var cont1: CheckedContinuation<Void, Never>? = nil
+                    private var cont2: CheckedContinuation<Void, Never>? = nil
+                    private let sem1 = DispatchSemaphore(value: 0)
+                    private let sem2 = DispatchSemaphore(value: 0)
+
+                    func enterAndBlock() {
+                        let (idx, cont): (Int, CheckedContinuation<Void, Never>?) = lock.withLock {
+                            count += 1
+                            let current = count
+                            if current == 1 {
+                                entered1 = true
+                                let c = cont1; cont1 = nil
+                                return (1, c)
+                            } else {
+                                entered2 = true
+                                let c = cont2; cont2 = nil
+                                return (2, c)
+                            }
+                        }
+                        cont?.resume()
+                        if idx == 1 {
+                            _ = sem1.wait(timeout: .now() + 5.0)
+                        } else {
+                            _ = sem2.wait(timeout: .now() + 5.0)
+                        }
+                    }
+
+                    func waitFirst() async {
+                        await withCheckedContinuation { cont in
+                            let already = lock.withLock {
+                                if entered1 { return true }
+                                cont1 = cont
+                                return false
+                            }
+                            if already { cont.resume() }
+                        }
+                    }
+
+                    func waitSecond() async {
+                        await withCheckedContinuation { cont in
+                            let already = lock.withLock {
+                                if entered2 { return true }
+                                cont2 = cont
+                                return false
+                            }
+                            if already { cont.resume() }
+                        }
+                    }
+
+                    func releaseFirst() { sem1.signal() }
+                    func releaseSecond() { sem2.signal() }
+                }
+
+                let twoGate = TwoStageGateBox()
+                let restartAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: InMemoryLockoutStore(),
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-P4|audit:803" }
+                )
+                let restartAgent = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        maxFailedAttempts: 5,
+                        attemptTimeoutSeconds: 120.0,
+                        reauthTimeoutSeconds: 2700.0,
+                        eventLogURL: raceTmp.appendingPathComponent("restart-events.jsonl")
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 2700.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: restartAdj),
+                    sessionMonitor: LockScreenSessionMonitor(
+                        deferInitialQuery: true,
+                        sessionLockedProvider: { false },
+                        lockUIShowingProvider: { false },
+                        screenSaverRunningProvider: { false }
+                    ),
+                    legacyKeychainMigrationHandler: {
+                        twoGate.enterAndBlock()
+                        return .alreadyCompleted
+                    }
+                )
+
+                // Generation 1 starts and blocks inside migration; stop() + start() begins Generation 2.
+                restartAgent.start()
+                await twoGate.waitFirst()
+                restartAgent.stop()
+                restartAgent.start()
+                await twoGate.waitSecond()
+
+                // Release stale Generation 1 while Generation 2 is still in flight; yield so Gen 1's `defer` executes!
+                twoGate.releaseFirst()
+                try? await Task.sleep(for: .milliseconds(30))
+
+                // Generation 2's `policyReadyTask` MUST still be live (not clobbered by Gen 1's defer)!
+                var policyWaitFinishedEarly = false
+                let waitTask = Task { @MainActor in
+                    await restartAgent.waitForPolicyReady()
+                    return restartAgent.startupPolicyState
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+                if restartAgent.startupPolicyState.isReady {
+                    policyWaitFinishedEarly = true
+                }
+                let midGen2Uninit = (restartAgent.startupPolicyState == .uninitialized && !restartAgent.sessionMonitor.isMonitoring)
+
+                twoGate.releaseSecond()
+                let waitedState = await waitTask.value
+                await restartAgent.waitForStartupReady()
+                let finalGen2Ready = (restartAgent.startupPolicyState == .ready(reauthPolicy: .enabled(seconds: 2700.0))
+                    && restartAgent.sessionMonitor.isMonitoring
+                    && restartAgent.hasInstalledWorkspaceObservers)
+                restartAgent.stop()
+
+                check(
+                    "T21c Migration Failure Fail-Closed Even At reauthTimeout=0s + Rapid start->stop->start Generation Isolation",
+                    stateAfterMigFail == .migrationFailed(failedItemCount: 1)
+                        && !monitorAfterMigFail
+                        && !wsAfterMigFail
+                        && adjAfterMigFail == .lockedOut(reason: .system)
+                        && stateAfterSettingsEdit == .migrationFailed(failedItemCount: 1)
+                        && adjAfterSettingsEdit == .lockedOut(reason: .system)
+                        && !policyWaitFinishedEarly
+                        && midGen2Uninit
+                        && waitedState == .ready(reauthPolicy: .enabled(seconds: 2700.0))
+                        && finalGen2Ready,
+                    "migFail=(\(stateAfterMigFail),mon:\(monitorAfterMigFail),adj:\(adjAfterMigFail)) afterEdit=(\(stateAfterSettingsEdit),\(adjAfterSettingsEdit)) gen2=(early:\(policyWaitFinishedEarly),mid:\(midGen2Uninit),waited:\(waitedState),final:\(finalGen2Ready))"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T22 & T23: Explicit One-Time Legacy Keychain Migration & Pure Read-Only `--status` Path
+            // ---------------------------------------------------------------------
+            nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @unchecked Sendable {
+                struct Key: Hashable, Equatable {
+                    let service: String
+                    let account: String
+                }
+                struct StoredItem: Equatable {
+                    let data: Data
+                    let label: String
+                }
+                struct Snapshot: Equatable {
+                    let dpItems: [Key: StoredItem]
+                    let legacyItems: [Key: StoredItem]
+                }
+
+                private let lock = NSLock()
+                private var dpItems: [Key: StoredItem] = [:]
+                private var legacyItems: [Key: StoredItem] = [:]
+
+                var simulateMissingEntitlement: Bool = false
+                var failDPUpsert: Bool = false
+                var failDPLoad: Bool = false
+                var corruptDPVerifyRead: Bool = false
+                var failLegacyDelete: Bool = false
+
+                private var _dpLoadCount = 0
+                private var _legacyLoadCount = 0
+                private var _dpExistsCount = 0
+                private var _legacyExistsCount = 0
+                private var _dpUpsertCount = 0
+                private var _legacyUpsertCount = 0
+                private var _dpDeleteCount = 0
+                private var _legacyDeleteCount = 0
+                private var _listAccountsCount = 0
+
+                var totalWriteOps: Int {
+                    lock.withLock { _dpUpsertCount + _legacyUpsertCount + _dpDeleteCount + _legacyDeleteCount }
+                }
+                var totalReadOps: Int {
+                    lock.withLock { _dpLoadCount + _legacyLoadCount + _dpExistsCount + _legacyExistsCount + _listAccountsCount }
+                }
+                var totalOps: Int {
+                    totalWriteOps + totalReadOps
+                }
+
+                func seed(service: String, account: String, data: Data, label: String, dataProtection: Bool) {
+                    lock.withLock {
+                        let key = Key(service: service, account: account)
+                        if dataProtection {
+                            dpItems[key] = StoredItem(data: data, label: label)
+                        } else {
+                            legacyItems[key] = StoredItem(data: data, label: label)
+                        }
+                    }
+                }
+
+                func snapshot() -> Snapshot {
+                    lock.withLock { Snapshot(dpItems: dpItems, legacyItems: legacyItems) }
+                }
+
+                func resetCounters() {
+                    lock.withLock {
+                        _dpLoadCount = 0
+                        _legacyLoadCount = 0
+                        _dpExistsCount = 0
+                        _legacyExistsCount = 0
+                        _dpUpsertCount = 0
+                        _legacyUpsertCount = 0
+                        _dpDeleteCount = 0
+                        _legacyDeleteCount = 0
+                        _listAccountsCount = 0
+                    }
+                }
+
+                func loadData(service: String, account: String, dataProtection: Bool) -> (status: OSStatus, data: Data?) {
+                    lock.withLock {
+                        if dataProtection {
+                            _dpLoadCount += 1
+                            if simulateMissingEntitlement { return (errSecMissingEntitlement, nil) }
+                            if failDPLoad { return (errSecAuthFailed, nil) }
+                            guard let item = dpItems[Key(service: service, account: account)] else {
+                                return (errSecItemNotFound, nil)
+                            }
+                            if corruptDPVerifyRead {
+                                return (errSecSuccess, Data("CORRUPTED".utf8))
+                            }
+                            return (errSecSuccess, item.data)
+                        } else {
+                            _legacyLoadCount += 1
+                            guard let item = legacyItems[Key(service: service, account: account)] else {
+                                return (errSecItemNotFound, nil)
+                            }
+                            return (errSecSuccess, item.data)
+                        }
+                    }
+                }
+
+                func exists(service: String, account: String, dataProtection: Bool) -> OSStatus {
+                    lock.withLock {
+                        if dataProtection {
+                            _dpExistsCount += 1
+                            if simulateMissingEntitlement { return errSecMissingEntitlement }
+                            return dpItems[Key(service: service, account: account)] != nil ? errSecSuccess : errSecItemNotFound
+                        } else {
+                            _legacyExistsCount += 1
+                            return legacyItems[Key(service: service, account: account)] != nil ? errSecSuccess : errSecItemNotFound
+                        }
+                    }
+                }
+
+                func upsert(service: String, account: String, data: Data, label: String, dataProtection: Bool) -> OSStatus {
+                    lock.withLock {
+                        if dataProtection {
+                            _dpUpsertCount += 1
+                            if simulateMissingEntitlement { return errSecMissingEntitlement }
+                            if failDPUpsert { return errSecAuthFailed }
+                            dpItems[Key(service: service, account: account)] = StoredItem(data: data, label: label)
+                            return errSecSuccess
+                        } else {
+                            _legacyUpsertCount += 1
+                            legacyItems[Key(service: service, account: account)] = StoredItem(data: data, label: label)
+                            return errSecSuccess
+                        }
+                    }
+                }
+
+                func delete(service: String, account: String, dataProtection: Bool) -> OSStatus {
+                    lock.withLock {
+                        if dataProtection {
+                            _dpDeleteCount += 1
+                            if simulateMissingEntitlement { return errSecMissingEntitlement }
+                            return dpItems.removeValue(forKey: Key(service: service, account: account)) != nil
+                                ? errSecSuccess
+                                : errSecItemNotFound
+                        } else {
+                            _legacyDeleteCount += 1
+                            if failLegacyDelete { return errSecAuthFailed }
+                            return legacyItems.removeValue(forKey: Key(service: service, account: account)) != nil
+                                ? errSecSuccess
+                                : errSecItemNotFound
+                        }
+                    }
+                }
+
+                func listAccounts(service: String, dataProtection: Bool) -> (status: OSStatus, entries: [RecognizeMeKeychainAccountEntry]) {
+                    lock.withLock {
+                        _listAccountsCount += 1
+                        if dataProtection && simulateMissingEntitlement {
+                            return (errSecMissingEntitlement, [])
+                        }
+                        let map = dataProtection ? dpItems : legacyItems
+                        let entries = map
+                            .filter { $0.key.service == service }
+                            .sorted { $0.key.account < $1.key.account }
+                            .map { RecognizeMeKeychainAccountEntry(account: $0.key.account, label: $0.value.label) }
+                        return (errSecSuccess, entries)
+                    }
+                }
+            }
+
+            // T22: Explicit one-time legacy Keychain migration, pure read-only load(), and fail-closed migration rollback.
+            do {
+                let migTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-kc-mig-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: migTmp) }
+                let markerURL = migTmp.appendingPathComponent("keychain-dp-migration-v1.json")
+
+                let kcBackend = InMemoryKeychainBackend()
+                let lockoutService = KeychainLockoutStateStore.defaultService
+                let lockoutAccount = KeychainLockoutStateStore.defaultAccount
+                let escrowService = "ryo.RecognizeMe.test.mig.escrow"
+                let escrowAccount = "escrow.v1"
+
+                let authWall = Date(timeIntervalSince1970: 1_850_400_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 60_000.0)
+                let seededLockout = PersistedLockoutState(
+                    consecutiveFailures: 0,
+                    lockoutReason: nil,
+                    lastManualAuthAtEpochSeconds: authWall.timeIntervalSince1970,
+                    lastManualAuthMonotonicSeconds: 60_000.0,
+                    loginSessionToken: "boot:BOOT-K1|audit:900"
+                )
+                let seededLockoutData = try! JSONEncoder().encode(seededLockout)
+                kcBackend.seed(
+                    service: lockoutService,
+                    account: lockoutAccount,
+                    data: seededLockoutData,
+                    label: "RecognizeMe Lockout State",
+                    dataProtection: false
+                )
+                kcBackend.seed(
+                    service: escrowService,
+                    account: escrowAccount,
+                    data: Data("EscrowSecret123!".utf8),
+                    label: "RecognizeMe Escrow",
+                    dataProtection: false
+                )
+
+                let snapshotBeforeLoads = kcBackend.snapshot()
+                let lockoutItemStore = RecognizeMeKeychainItemStore(
+                    service: lockoutService,
+                    account: lockoutAccount,
+                    backend: kcBackend
+                )
+                let escrowItemStore = RecognizeMeKeychainItemStore(
+                    service: escrowService,
+                    account: escrowAccount,
+                    backend: kcBackend
+                )
+
+                // 1. Plain load()/exists() on entitled DP build MUST NOT migrate or return unmigrated legacy items!
+                let plainLoad = lockoutItemStore.load()
+                let plainExists = lockoutItemStore.exists()
+                let kcLockoutStore = KeychainLockoutStateStore(
+                    service: lockoutService,
+                    account: lockoutAccount,
+                    enabled: true,
+                    readOnly: false,
+                    backend: kcBackend
+                )
+                let adjBeforeMigration = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: EscrowSecretVault(service: escrowService, account: escrowAccount, keychainBackend: kcBackend),
+                    calibrator: cal,
+                    lockoutStore: kcLockoutStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-K1|audit:900" }
+                )
+                let stateBeforeMigration = await adjBeforeMigration.syncState()
+                let zeroWritesOnPlainLoad = (kcBackend.totalWriteOps == 0 && kcBackend.snapshot() == snapshotBeforeLoads)
+
+                // 2. Migration failure modes MUST roll back cleanly -> DP stays empty, marker NOT created, gate fails closed!
+                let targetServices = [lockoutService, escrowService]
+
+                kcBackend.failDPUpsert = true
+                let failUpsertOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: markerURL,
+                    services: targetServices,
+                    backend: kcBackend
+                )
+                let dpEmptyAfterUpsertFail = kcBackend.snapshot().dpItems.isEmpty
+                kcBackend.failDPUpsert = false
+
+                kcBackend.corruptDPVerifyRead = true
+                let failVerifyOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: markerURL,
+                    services: targetServices,
+                    backend: kcBackend
+                )
+                let dpEmptyAfterVerifyFail = kcBackend.snapshot().dpItems.isEmpty
+                kcBackend.corruptDPVerifyRead = false
+
+                kcBackend.failLegacyDelete = true
+                let failDeleteOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: markerURL,
+                    services: targetServices,
+                    backend: kcBackend
+                )
+                let dpEmptyAfterDeleteFail = kcBackend.snapshot().dpItems.isEmpty
+                kcBackend.failLegacyDelete = false
+
+                let markerAbsentAfterFailures = !RecognizeMeKeychainLegacyMigrator.hasCompletedMigration(markerFileURL: markerURL)
+                let adjAfterFailedMig = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: EscrowSecretVault(service: escrowService, account: escrowAccount, keychainBackend: kcBackend),
+                    calibrator: cal,
+                    lockoutStore: kcLockoutStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-K1|audit:900" }
+                )
+                let stateAfterFailedMig = await adjAfterFailedMig.syncState()
+
+                // 3. Explicit migration succeeds ONCE, writes 0600 marker, and moves items into DP Keychain!
+                let successOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: markerURL,
+                    services: targetServices,
+                    backend: kcBackend
+                )
+                var markerStat = stat()
+                let markerMode = (lstat(markerURL.path, &markerStat) == 0) ? (markerStat.st_mode & 0o777) : 0
+                let postMigSnap = kcBackend.snapshot()
+
+                // 4. Subsequent migration call returns `.alreadyCompleted` with ZERO Keychain operations!
+                kcBackend.resetCounters()
+                let repeatOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: markerURL,
+                    services: targetServices,
+                    backend: kcBackend
+                )
+                let zeroOpsOnRepeat = (kcBackend.totalOps == 0)
+
+                // 5. Ordinary load() after migration reads cleanly from DP Keychain with ZERO writes!
+                let loadedLockoutAfterMig = lockoutItemStore.load()
+                let loadedEscrowAfterMig = escrowItemStore.load()
+                let zeroWritesAfterMigLoad = (kcBackend.totalWriteOps == 0)
+
+                let adjAfterMigration = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: EscrowSecretVault(service: escrowService, account: escrowAccount, keychainBackend: kcBackend),
+                    calibrator: cal,
+                    lockoutStore: kcLockoutStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-K1|audit:900" }
+                )
+                let stateAfterMigration = await adjAfterMigration.syncState()
+
+                // 6. Unprofiled (`-34018`) binary skips migration without creating marker and reads legacy read-only!
+                let unprofiledMarker = migTmp.appendingPathComponent("unprofiled-marker.json")
+                let unprofiledBackend = InMemoryKeychainBackend()
+                unprofiledBackend.simulateMissingEntitlement = true
+                unprofiledBackend.seed(service: lockoutService, account: lockoutAccount, data: seededLockoutData, label: "Legacy", dataProtection: false)
+                unprofiledBackend.resetCounters()
+                let unprofiledMigOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: unprofiledMarker,
+                    services: [lockoutService],
+                    backend: unprofiledBackend
+                )
+                let unprofiledLoad = RecognizeMeKeychainItemStore(service: lockoutService, account: lockoutAccount, backend: unprofiledBackend).load()
+                let unprofiledOK = (unprofiledMigOutcome == .skippedDataProtectionUnavailable
+                    && !FileManager.default.fileExists(atPath: unprofiledMarker.path)
+                    && unprofiledBackend.totalWriteOps == 0
+                    && unprofiledLoad.status == errSecSuccess
+                    && unprofiledLoad.data == seededLockoutData)
+
+                // 7. Existing unreadable DP item MUST NOT delete healthy legacy backup!
+                let corruptMarker = migTmp.appendingPathComponent("corrupt-dp-marker.json")
+                let corruptBackend = InMemoryKeychainBackend()
+                corruptBackend.seed(service: lockoutService, account: lockoutAccount, data: Data("corrupt".utf8), label: "DP", dataProtection: true)
+                corruptBackend.seed(service: lockoutService, account: lockoutAccount, data: seededLockoutData, label: "Legacy", dataProtection: false)
+                corruptBackend.failDPLoad = true
+                let unreadableDPOutcome = RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                    markerFileURL: corruptMarker,
+                    services: [lockoutService],
+                    backend: corruptBackend
+                )
+                corruptBackend.failDPLoad = false
+                let legacyPreservedWhenDPUnreadable = (unreadableDPOutcome == .failed(failedItemCount: 1)
+                    && corruptBackend.snapshot().legacyItems.count == 1
+                    && !RecognizeMeKeychainLegacyMigrator.hasCompletedMigration(markerFileURL: corruptMarker))
+
+                // 8. Symlink marker file MUST be rejected by `hasCompletedMigration`!
+                let symlinkMarker = migTmp.appendingPathComponent("symlink-marker.json")
+                try? FileManager.default.createSymbolicLink(at: symlinkMarker, withDestinationURL: markerURL)
+                let symlinkRejected = !RecognizeMeKeychainLegacyMigrator.hasCompletedMigration(markerFileURL: symlinkMarker)
+
+                // 9. Concurrent `migrateOnceIfNeeded` calls serialize cleanly without losing items!
+                let concMarker = migTmp.appendingPathComponent("concurrent-marker.json")
+                let concBackend = InMemoryKeychainBackend()
+                concBackend.seed(service: lockoutService, account: lockoutAccount, data: seededLockoutData, label: "Lockout", dataProtection: false)
+                concBackend.seed(service: escrowService, account: escrowAccount, data: Data("ConcurrentSecret".utf8), label: "Escrow", dataProtection: false)
+                let concOutcomes: [KeychainLegacyMigrationOutcome] = await withTaskGroup(of: KeychainLegacyMigrationOutcome.self) { group in
+                    for _ in 0..<4 {
+                        group.addTask {
+                            RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                                markerFileURL: concMarker,
+                                services: targetServices,
+                                backend: concBackend
+                            )
+                        }
+                    }
+                    var results: [KeychainLegacyMigrationOutcome] = []
+                    for await res in group { results.append(res) }
+                    return results
+                }
+                let completedRuns = concOutcomes.filter { $0 == .completed(migratedItemCount: 2, cleanedStaleLegacyCount: 0) }.count
+                let alreadyDoneRuns = concOutcomes.filter { $0 == .alreadyCompleted }.count
+                let concurrentSerializationOK = (completedRuns == 1
+                    && alreadyDoneRuns == 3
+                    && concBackend.snapshot().dpItems.count == 2
+                    && concBackend.snapshot().legacyItems.isEmpty)
+
+                check(
+                    "T22 Explicit One-Time Legacy Keychain Migration (Pure Read load(), Fail-Closed Rollback, Marker Idempotency, Symlink & Concurrency Safe)",
+                    plainLoad.status == errSecItemNotFound
+                        && plainLoad.data == nil
+                        && !plainExists
+                        && stateBeforeMigration == .lockedOut(reason: .reauthTimeout)
+                        && zeroWritesOnPlainLoad
+                        && failUpsertOutcome == .failed(failedItemCount: 2)
+                        && dpEmptyAfterUpsertFail
+                        && failVerifyOutcome == .failed(failedItemCount: 2)
+                        && dpEmptyAfterVerifyFail
+                        && failDeleteOutcome == .failed(failedItemCount: 2)
+                        && dpEmptyAfterDeleteFail
+                        && markerAbsentAfterFailures
+                        && stateAfterFailedMig == .lockedOut(reason: .reauthTimeout)
+                        && successOutcome == .completed(migratedItemCount: 2, cleanedStaleLegacyCount: 0)
+                        && markerMode == 0o600
+                        && postMigSnap.dpItems.count == 2
+                        && postMigSnap.legacyItems.isEmpty
+                        && repeatOutcome == .alreadyCompleted
+                        && zeroOpsOnRepeat
+                        && loadedLockoutAfterMig.status == errSecSuccess
+                        && loadedEscrowAfterMig.status == errSecSuccess
+                        && zeroWritesAfterMigLoad
+                        && stateAfterMigration == .ready(enrolledUserCount: 1)
+                        && unprofiledOK
+                        && legacyPreservedWhenDPUnreadable
+                        && symlinkRejected
+                        && concurrentSerializationOK,
+                    "plainLoad=\(plainLoad.status) failRollbacks=\(dpEmptyAfterUpsertFail && dpEmptyAfterVerifyFail && dpEmptyAfterDeleteFail) mig=\(successOutcome) repeat=\(repeatOutcome) zeroRepeatOps=\(zeroOpsOnRepeat) postState=\(stateAfterMigration) unprofiled=\(unprofiledOK) unreadableDP=\(legacyPreservedWhenDPUnreadable) symlink=\(symlinkRejected) conc=\(concurrentSerializationOK)"
+                )
+            }
+
+            // T23: Pure read-only `--status` / audit path performs ZERO Keychain writes & ZERO disk writes even across differing SSH/audit sessions.
+            do {
+                let statusTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-status-ro-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: statusTmp) }
+
+                let roBackend = InMemoryKeychainBackend()
+                let lockoutService = KeychainLockoutStateStore.defaultService
+                let lockoutAccount = KeychainLockoutStateStore.defaultAccount
+                let escrowService = "ryo.RecognizeMe.test.ro.escrow"
+                let escrowAccount = "escrow.v1"
+                let templateKeyService = "ryo.RecognizeMe.test.ro.template-key"
+
+                let roVault = TemplateVault(
+                    vaultDirectoryURL: statusTmp,
+                    keychainService: templateKeyService,
+                    keyStore: KeychainEnrollmentKeyStore(backend: roBackend)
+                )
+                let roEscrow = EscrowSecretVault(
+                    service: escrowService,
+                    account: escrowAccount,
+                    keychainBackend: roBackend
+                )
+                try? roEscrow.storeSecret(Data("StatusTestSecret".utf8), label: "RO Test Escrow")
+
+                // Enroll one static template + seed an unmigrated legacy v1.1 `_original.enc` file for a 2nd user
+                // AND seed an unmigrated legacy file-Keychain item!
+                let authWall = Date(timeIntervalSince1970: 1_850_500_000)
+                let dualClock = DualFakeClock(wall: authWall, monotonic: 70_000.0)
+                let guiStore = KeychainLockoutStateStore(
+                    service: lockoutService,
+                    account: lockoutAccount,
+                    enabled: true,
+                    readOnly: false,
+                    backend: roBackend
+                )
+                let guiAdj = UnlockAdjudicator(
+                    templateVault: roVault,
+                    escrowVault: roEscrow,
+                    calibrator: cal,
+                    lockoutStore: guiStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-GUI|audit:100022" }
+                )
+                _ = try? await guiAdj.registerEnrolledTemplate(
+                    userID: uid,
+                    samples: [
+                        EnrollmentFeatureSample(
+                            direction: .center,
+                            embedding: enrolledVec,
+                            rawQualityScore: 0.9,
+                            captureQuality: 0.9,
+                            detectionConfidence: 0.98
+                        )
+                    ],
+                    providerID: "test",
+                    usedFewerAngles: true,
+                    faceRole: .primary
+                )
+                await guiAdj.resetLockoutAfterPasscodeAuth()
+
+                // Plant an unmigrated legacy file-Keychain item + an unmigrated legacy v1.1 template file.
+                let unmigratedUserID = UUID()
+                roBackend.seed(
+                    service: "ryo.RecognizeMe.adjudicator.lockout",
+                    account: "stale.legacy.item",
+                    data: Data("stale".utf8),
+                    label: "Stale",
+                    dataProtection: false
+                )
+                let legacyFileURL = statusTmp.appendingPathComponent("template_\(unmigratedUserID.uuidString)_original.enc")
+                try? Data("dummy-legacy-ciphertext".utf8).write(to: legacyFileURL)
+
+                // Advance 10 min (600s -> 2100s remaining in GUI session).
+                dualClock.advanceBoth(by: 600.0)
+
+                // Snapshot EVERYTHING before running read-only `--status` inspections!
+                let snapshotBefore = roBackend.snapshot()
+                let filesBefore = Set((try? FileManager.default.contentsOfDirectory(atPath: statusTmp.path)) ?? [])
+                roBackend.resetCounters()
+
+                // 1. Read-only `--status` in SAME GUI session.
+                let statusSameGUI = UnlockAdjudicator(
+                    templateVault: roVault,
+                    escrowVault: roEscrow,
+                    calibrator: cal,
+                    lockoutStore: KeychainLockoutStateStore(
+                        service: lockoutService,
+                        account: lockoutAccount,
+                        enabled: true,
+                        readOnly: true,
+                        backend: roBackend
+                    ),
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-GUI|audit:100022" },
+                    readOnly: true
+                )
+                await statusSameGUI.updateRuntimePolicy(
+                    maxConsecutiveFailures: 5,
+                    templateEvolutionEnabled: true,
+                    reauthTimeoutSeconds: 2700.0
+                )
+                let summarySameGUI = await statusSameGUI.readinessSummary()
+
+                // 2. Read-only `--status` in SSH session (`loginSessionToken == nil`).
+                let statusSSHTokenNil = UnlockAdjudicator(
+                    templateVault: roVault,
+                    escrowVault: roEscrow,
+                    calibrator: cal,
+                    lockoutStore: KeychainLockoutStateStore(
+                        service: lockoutService,
+                        account: lockoutAccount,
+                        enabled: true,
+                        readOnly: true,
+                        backend: roBackend
+                    ),
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { nil },
+                    readOnly: true
+                )
+                await statusSSHTokenNil.updateRuntimePolicy(
+                    maxConsecutiveFailures: 5,
+                    templateEvolutionEnabled: true,
+                    reauthTimeoutSeconds: 2700.0
+                )
+                let summarySSHTokenNil = await statusSSHTokenNil.readinessSummary()
+
+                // 3. Read-only `--status` in a DIFFERENT audit session (`audit:999999`) — must NOT overwrite watermark!
+                let statusDifferentAudit = UnlockAdjudicator(
+                    templateVault: roVault,
+                    escrowVault: roEscrow,
+                    calibrator: cal,
+                    lockoutStore: KeychainLockoutStateStore(
+                        service: lockoutService,
+                        account: lockoutAccount,
+                        enabled: true,
+                        readOnly: true,
+                        backend: roBackend
+                    ),
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-GUI|audit:999999" },
+                    readOnly: true
+                )
+                await statusDifferentAudit.updateRuntimePolicy(
+                    maxConsecutiveFailures: 5,
+                    templateEvolutionEnabled: true,
+                    reauthTimeoutSeconds: 2700.0
+                )
+                let summaryDiffAudit = await statusDifferentAudit.readinessSummary()
+                // Even if ANY mutator is called on a read-only adjudicator, ZERO writes may occur!
+                await statusDifferentAudit.recordManualAuthWatermark()
+                await statusDifferentAudit.resetLockoutAfterPasscodeAuth()
+                await statusDifferentAudit.clearPersistedLockoutState()
+                _ = await statusDifferentAudit.purgeExpiredDynamicObservations()
+                await statusDifferentAudit.clearEscrowedSecret()
+                await statusDifferentAudit.removeEnrolledTemplate(userID: uid)
+
+                var roStoreThrew = false
+                do { try await statusDifferentAudit.storeEscrowedSecret(Data("Bad".utf8)) }
+                catch AdjudicatorError.readOnlyMode { roStoreThrew = true }
+                catch {}
+
+                var roEnrollThrew = false
+                do {
+                    _ = try await statusDifferentAudit.registerEnrolledTemplate(
+                        userID: UUID(),
+                        samples: [EnrollmentFeatureSample(direction: .center, embedding: enrolledVec, rawQualityScore: 0.9, captureQuality: 0.9, detectionConfidence: 0.98)],
+                        providerID: "test",
+                        usedFewerAngles: true
+                    )
+                } catch AdjudicatorError.readOnlyMode { roEnrollThrew = true }
+                catch {}
+
+                var roResetDynThrew = false
+                do { _ = try await statusDifferentAudit.resetDynamicObservations(userID: uid) }
+                catch AdjudicatorError.readOnlyMode { roResetDynThrew = true }
+                catch {}
+
+                var roBeginThrew = false
+                do { try await statusDifferentAudit.beginAuthenticationOperation(operationID: UUID()) }
+                catch AdjudicatorError.readOnlyMode { roBeginThrew = true }
+                catch {}
+
+                let roConfirm = await statusDifferentAudit.confirmPendingUpdateWindow()
+                let roCommit = await statusDifferentAudit.commitTemplateEvolutionUpdate(
+                    operationID: UUID(),
+                    receipt: UnlockAuthorizationReceipt(receiptID: UUID(), operationID: UUID(), userID: uid, issuedAt: authWall, issuedAtMonotonicSeconds: 70_600.0, escrowKeyTag: roEscrow.escrowKeyTag),
+                    dualVerdictAgreed: true,
+                    discreteConfidence: .certain,
+                    antiSpoofingVerified: true
+                )
+                let allROMutatorsBlocked = (roStoreThrew
+                    && roEnrollThrew
+                    && roResetDynThrew
+                    && roBeginThrew
+                    && roConfirm == .discarded(reason: "read_only_mode")
+                    && roCommit == .skipped(reason: "read_only_mode"))
+
+                let snapshotAfter = roBackend.snapshot()
+                let filesAfter = Set((try? FileManager.default.contentsOfDirectory(atPath: statusTmp.path)) ?? [])
+                let writeOpsDuringStatus = roBackend.totalWriteOps
+
+                // Confirm real GUI agent reloading after all `--status` calls still sees intact original watermark!
+                let guiReloaded = UnlockAdjudicator(
+                    templateVault: roVault,
+                    escrowVault: roEscrow,
+                    calibrator: cal,
+                    lockoutStore: guiStore,
+                    reauthTimeoutSeconds: 2700.0,
+                    nowProvider: { dualClock.wallNow() },
+                    monotonicNowProvider: { dualClock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-GUI|audit:100022" }
+                )
+                let guiStateAfterStatus = await guiReloaded.syncState()
+                let guiRemAfterStatus = await guiReloaded.reauthWindowRemainingSeconds()
+
+                check(
+                    "T23 Pure Read-Only --status / Audit Path Performs ZERO Keychain Writes & ZERO Vault Writes Across All Sessions",
+                    writeOpsDuringStatus == 0
+                        && snapshotAfter == snapshotBefore
+                        && filesAfter == filesBefore
+                        && allROMutatorsBlocked
+                        && summarySameGUI.readinessState == .ready(enrolledUserCount: 1)
+                        && summarySameGUI.reauthRemainingSeconds == 2100.0
+                        && summarySSHTokenNil.readinessState == .ready(enrolledUserCount: 1)
+                        && summarySSHTokenNil.reauthRemainingSeconds == 2100.0
+                        && summaryDiffAudit.readinessState == .lockedOut(reason: .reauthTimeout)
+                        && guiStateAfterStatus == .ready(enrolledUserCount: 1)
+                        && guiRemAfterStatus == 2100.0,
+                    "writes=\(writeOpsDuringStatus) snapEq=\(snapshotAfter == snapshotBefore) filesEq=\(filesAfter == filesBefore) roBlocked=\(allROMutatorsBlocked) sameGUI=\(summarySameGUI.readinessState) ssh=\(summarySSHTokenNil.readinessState) diffAudit=\(summaryDiffAudit.readinessState) guiAfter=\(guiStateAfterStatus)"
+                )
+            }
         }
 
         print("=== Summary: \(passCount) passed, \(failures.count) failed ===")

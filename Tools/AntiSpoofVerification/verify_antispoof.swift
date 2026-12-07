@@ -356,7 +356,8 @@ struct AntiSpoofVerificationMain {
             calibrator: calibrator,
             maxConsecutiveFailures: 5,
             auditLog: evolutionAuditLog,
-            persistLockoutState: false
+            persistLockoutState: false,
+            reauthPolicy: .disabled
         )
         try? await adjudicator.storeEscrowedSecret(Data("test-pass".utf8))
         defer {

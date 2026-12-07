@@ -26,16 +26,19 @@ nonisolated enum EscrowVaultError: Error, Equatable, Sendable {
 nonisolated struct EscrowSecretVault: Sendable {
     let service: String
     let account: String
+    private let keychainBackend: any RecognizeMeKeychainBackend
 
     static let defaultService = "ryo.RecognizeMe.adjudicator.escrow"
     static let defaultAccount = "unlock.convenience.escrow.v1"
 
     init(
         service: String = defaultService,
-        account: String = defaultAccount
+        account: String = defaultAccount,
+        keychainBackend: any RecognizeMeKeychainBackend = SystemRecognizeMeKeychainBackend.shared
     ) {
         self.service = service
         self.account = account
+        self.keychainBackend = keychainBackend
     }
 
     var escrowKeyTag: String {
@@ -43,7 +46,7 @@ nonisolated struct EscrowSecretVault: Sendable {
     }
 
     private var itemStore: RecognizeMeKeychainItemStore {
-        RecognizeMeKeychainItemStore(service: service, account: account)
+        RecognizeMeKeychainItemStore(service: service, account: account, backend: keychainBackend)
     }
 
     func storeSecret(_ secretData: Data, label: String = "RecognizeMe Unlock Escrow Secret") throws {

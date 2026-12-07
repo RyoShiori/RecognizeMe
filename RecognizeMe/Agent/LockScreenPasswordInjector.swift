@@ -664,8 +664,9 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
     private let screenSaverWakeTimeoutMilliseconds: Double
     private let modifierReleaseTimeoutMilliseconds: Double
     private let maxReceiptAgeSeconds: TimeInterval
+    private let monotonicNowProvider: @Sendable () -> TimeInterval?
 
-    private let consumedReceiptTimestamps = Mutex<[UUID: Date]>([:])
+    private let consumedReceiptTimestamps = Mutex<[UUID: TimeInterval]>([:])
     private static let injectionQueue = DispatchQueue(
         label: "ryo.RecognizeMe.passwordInjector",
         qos: .userInteractive
@@ -687,7 +688,8 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         postDeleteSettleMilliseconds: Double = 35.0,
         screenSaverWakeTimeoutMilliseconds: Double = 1_200.0,
         modifierReleaseTimeoutMilliseconds: Double = 600.0,
-        maxReceiptAgeSeconds: TimeInterval = 5.0
+        maxReceiptAgeSeconds: TimeInterval = 5.0,
+        monotonicNowProvider: @escaping @Sendable () -> TimeInterval? = { RecognizeMeMonotonicClock.continuousSeconds() }
     ) {
         self.escrowVault = escrowVault
         self.focusChecker = focusChecker
@@ -702,6 +704,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         self.screenSaverWakeTimeoutMilliseconds = max(100.0, screenSaverWakeTimeoutMilliseconds)
         self.modifierReleaseTimeoutMilliseconds = max(50.0, modifierReleaseTimeoutMilliseconds)
         self.maxReceiptAgeSeconds = max(0.5, maxReceiptAgeSeconds)
+        self.monotonicNowProvider = monotonicNowProvider
     }
 
     /// Pre-checks Accessibility permission & password field focus without touching Keychain.
@@ -746,10 +749,15 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         intentTriggerKeyDownAt: CFTimeInterval? = nil,
         isWakePassthrough: Bool = false
     ) async -> PasswordInjectionOutcome {
-        // 1. Validate receipt freshness & key tag before any Keychain or UI work.
-        let now = Date()
-        let age = now.timeIntervalSince(receipt.issuedAt)
-        guard age >= -1.0 && age <= maxReceiptAgeSeconds else {
+        // 1. Validate receipt freshness via continuous monotonic clock & key tag before any Keychain or UI work.
+        guard let monoNow = monotonicNowProvider(),
+              monoNow.isFinite,
+              let issuedMono = receipt.issuedAtMonotonicSeconds,
+              issuedMono.isFinite else {
+            return .aborted(.receiptExpired)
+        }
+        let age = monoNow - issuedMono
+        guard age >= 0.0 && age <= maxReceiptAgeSeconds else {
             return .aborted(.receiptExpired)
         }
         guard receipt.escrowKeyTag == escrowVault.escrowKeyTag else {
@@ -768,7 +776,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
             Self.injectionQueue.async { [self] in
                 let outcome = self.executeInjectionOnDedicatedQueue(
                     receipt: receipt,
-                    validationNow: now,
+                    validationMonotonicNow: monoNow,
                     lockUIShownAt: lockUIShownAt,
                     intentTriggerKeyDownAt: intentTriggerKeyDownAt,
                     isWakePassthrough: isWakePassthrough
@@ -780,7 +788,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
 
     private func executeInjectionOnDedicatedQueue(
         receipt: UnlockAuthorizationReceipt,
-        validationNow now: Date,
+        validationMonotonicNow monoNow: TimeInterval,
         lockUIShownAt: CFTimeInterval?,
         intentTriggerKeyDownAt: CFTimeInterval?,
         isWakePassthrough: Bool
@@ -926,10 +934,11 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
             }
             if seen.count >= Self.maxConsumedReceiptRetentionCount {
                 seen = seen.filter { _, seenAt in
-                    now.timeIntervalSince(seenAt) <= pruneHorizon
+                    let elapsed = monoNow - seenAt
+                    return elapsed < 0.0 || elapsed <= pruneHorizon
                 }
             }
-            seen[receipt.receiptID] = now
+            seen[receipt.receiptID] = monoNow
             return true
         }
         guard reserved else {

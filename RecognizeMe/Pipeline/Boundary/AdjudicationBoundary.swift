@@ -155,6 +155,42 @@ nonisolated enum AdjudicatorLockoutReason: String, Codable, Equatable, Hashable,
     case passcode
 }
 
+/// Explicit periodic-reauthentication policy state.
+/// Distinguishes `.uninitialized` (startup policy not yet applied -> strictly fail-closed)
+/// from `.disabled` (explicitly configured Off / `0`) and `.enabled(seconds:)`.
+nonisolated enum ReauthTimeoutPolicy: Equatable, Sendable {
+    case uninitialized
+    case disabled
+    case enabled(seconds: TimeInterval)
+
+    static func fromConfiguredSeconds(_ raw: TimeInterval) -> ReauthTimeoutPolicy {
+        if raw.isFinite && raw > 0.0 {
+            return .enabled(seconds: raw)
+        }
+        return .disabled
+    }
+
+    var isInitialized: Bool {
+        self != .uninitialized
+    }
+
+    var isEnabled: Bool {
+        if case .enabled = self { return true }
+        return false
+    }
+
+    var configuredTimeoutSeconds: TimeInterval? {
+        switch self {
+        case .uninitialized:
+            return nil
+        case .disabled:
+            return 0.0
+        case .enabled(let seconds):
+            return seconds
+        }
+    }
+}
+
 /// Opaque single-use unlock authorization receipt issued ONLY when Adjudicator grants unlock.
 /// Does not leak the raw escrowed master secret unless explicitly redeemed by an authorized unlock consumer.
 nonisolated struct UnlockAuthorizationReceipt: Equatable, Sendable {
@@ -162,7 +198,24 @@ nonisolated struct UnlockAuthorizationReceipt: Equatable, Sendable {
     let operationID: UUID
     let userID: UUID
     let issuedAt: Date
+    let issuedAtMonotonicSeconds: TimeInterval?
     let escrowKeyTag: String
+
+    init(
+        receiptID: UUID,
+        operationID: UUID,
+        userID: UUID,
+        issuedAt: Date,
+        issuedAtMonotonicSeconds: TimeInterval? = RecognizeMeMonotonicClock.continuousSeconds(),
+        escrowKeyTag: String
+    ) {
+        self.receiptID = receiptID
+        self.operationID = operationID
+        self.userID = userID
+        self.issuedAt = issuedAt
+        self.issuedAtMonotonicSeconds = issuedAtMonotonicSeconds
+        self.escrowKeyTag = escrowKeyTag
+    }
 }
 
 /// Independent unlock verdict recorded inside `UnlockAdjudicator`.

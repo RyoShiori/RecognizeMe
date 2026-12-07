@@ -63,10 +63,14 @@ nonisolated protocol EnrollmentKeyStore: Sendable {
 /// Updates existing items in place (`SecItemUpdate`) before falling back to `SecItemAdd` so transient
 /// Keychain errors never delete a working key.
 nonisolated struct KeychainEnrollmentKeyStore: EnrollmentKeyStore {
-    init() {}
+    private let backend: any RecognizeMeKeychainBackend
+
+    init(backend: any RecognizeMeKeychainBackend = SystemRecognizeMeKeychainBackend.shared) {
+        self.backend = backend
+    }
 
     private func itemStore(for reference: EnrollmentKeyReference) -> RecognizeMeKeychainItemStore {
-        RecognizeMeKeychainItemStore(service: reference.service, account: reference.account)
+        RecognizeMeKeychainItemStore(service: reference.service, account: reference.account, backend: backend)
     }
 
     func storeKey(_ key: SymmetricKey, for reference: EnrollmentKeyReference) throws {
@@ -435,9 +439,10 @@ nonisolated struct TemplateVault: Sendable {
 
     // MARK: - Loading & One-Time Legacy Migration
 
-    /// Loads all enrolled user records (`static` + `confirmedDynamic` + `inferredDynamic`),
-    /// transparently migrating any legacy v1/v1.1 vaults into frozen `static` on first load.
-    func loadAllUserRecords() -> [UserTemplateVaultRecord] {
+    /// Loads all enrolled user records (`static` + `confirmedDynamic` + `inferredDynamic`).
+    /// Pass `allowLegacyMigration: false` on strictly read-only / audit paths (`--status`) so
+    /// unmigrated legacy v1/v1.1 files never trigger disk or Keychain writes.
+    func loadAllUserRecords(allowLegacyMigration: Bool = true) -> [UserTemplateVaultRecord] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: vaultDirectoryURL, includingPropertiesForKeys: nil) else {
             return []
@@ -452,16 +457,19 @@ nonisolated struct TemplateVault: Sendable {
 
         var loaded: [UserTemplateVaultRecord] = []
         for uid in userIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-            if let record = try? loadUserRecord(userID: uid) {
+            if let record = try? loadUserRecord(userID: uid, allowLegacyMigration: allowLegacyMigration) {
                 loaded.append(record)
             }
         }
         return loaded
     }
 
-    /// Loads a single user's three-category vault record, migrating legacy templates to frozen `static` once if needed.
-    func loadUserRecord(userID: UUID) throws -> UserTemplateVaultRecord {
-        let (staticTemplate, migrated) = try loadOrMigrateStaticTemplate(userID: userID)
+    /// Loads a single user's three-category vault record, migrating legacy templates to frozen `static` once if allowed.
+    func loadUserRecord(userID: UUID, allowLegacyMigration: Bool = true) throws -> UserTemplateVaultRecord {
+        let (staticTemplate, migrated) = try loadOrMigrateStaticTemplate(
+            userID: userID,
+            allowLegacyMigration: allowLegacyMigration
+        )
         let confirmed = (try? loadDynamicCategory(.confirmedDynamic, userID: userID)) ?? []
         let inferred = (try? loadDynamicCategory(.inferredDynamic, userID: userID)) ?? []
         return UserTemplateVaultRecord(
@@ -472,9 +480,9 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    /// Read-only loader for `static` template (runs one-time legacy migration only when `_static.enc` does not exist).
-    func loadStaticTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        try loadOrMigrateStaticTemplate(userID: userID).template
+    /// Read-only loader for `static` template (runs one-time legacy migration only when allowed and `_static.enc` does not exist).
+    func loadStaticTemplate(userID: UUID, allowLegacyMigration: Bool = true) throws -> SealedIdentityTemplate {
+        try loadOrMigrateStaticTemplate(userID: userID, allowLegacyMigration: allowLegacyMigration).template
     }
 
     /// Compatibility helper returning every enrolled user's read-only `static` template.
@@ -565,7 +573,8 @@ nonisolated struct TemplateVault: Sendable {
     // MARK: - One-Time Legacy Migration (`v1 / v1.1` -> Frozen `static`)
 
     private func loadOrMigrateStaticTemplate(
-        userID: UUID
+        userID: UUID,
+        allowLegacyMigration: Bool
     ) throws -> (template: SealedIdentityTemplate, migratedFromLegacy: Bool) {
         let staticURL = staticTemplateFileURL(for: userID)
         if FileManager.default.fileExists(atPath: staticURL.path) {
@@ -576,6 +585,10 @@ nonisolated struct TemplateVault: Sendable {
                 aad: staticTemplateAAD(userID: userID)
             )
             return (tpl, false)
+        }
+
+        guard allowLegacyMigration else {
+            throw TemplateVaultError.templateNotFound
         }
 
         // Legacy migration: historical EMA updates merged into the active mean cannot be separated

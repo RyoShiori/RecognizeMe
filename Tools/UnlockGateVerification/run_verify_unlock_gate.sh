@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Compiles and executes the standalone lock-screen unlock-gate & password-injector verification suite (T1-T19).
+# Compiles and executes the standalone lock-screen unlock-gate, reauth-clock, startup-policy & keychain verification suite (T1-T23).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -72,11 +72,15 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Pipeline/Matching/DualVerdictCoordinator.swift" \
     "$ROOT/RecognizeMe/Pipeline/Sessions/AuthenticationSession.swift" \
     "$ROOT/RecognizeMe/Pipeline/Sessions/EnrollmentSession.swift" \
+    "$ROOT/RecognizeMe/Pipeline/RecognitionPipelineRuntime.swift" \
+    "$ROOT/RecognizeMe/Agent/AgentPermissionsAndLoginItem.swift" \
+    "$ROOT/RecognizeMe/Agent/LockScreenCameraFeed.swift" \
     "$ROOT/RecognizeMe/Agent/LockScreenUnlockGate.swift" \
     "$ROOT/RecognizeMe/Agent/LockScreenPasswordInjector.swift" \
+    "$ROOT/RecognizeMe/Agent/LockScreenUnlockAgent.swift" \
     "$ROOT/Tools/SharedTestSupport/InMemoryTestKeyStore.swift" \
     "$ROOT/Tools/UnlockGateVerification/verify_unlock_gate.swift" \
     -o "$BIN"
 
-echo "==> Running T1-T19 unlock-gate & password-injector verification suite..."
+echo "==> Running T1-T23 unlock-gate, reauth-clock, startup-policy & keychain verification suite..."
 "$BIN"
