@@ -13,23 +13,11 @@
   </p>
 </div>
 
+<div align="center">
+<h2>
 RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
-
-## Screenshots
-
-![RecognizeMe face enrollment overview on macOS](docs/screenshots/enrollment-desktop.jpg)
-
-| Notch Enrollment HUD | Setup Window |
-| :---: | :---: |
-| <img src="docs/screenshots/notch-enrollment-hud.png" alt="Notch enrollment HUD" width="356"> | <img src="docs/screenshots/setup-window.png" alt="Setup window" width="300"> |
-
-![RecognizeMe preference pane in System Settings](docs/screenshots/system-settings.png)
-
-## System Requirements
-
-RecognizeMe requires an Apple Silicon Mac running macOS 15 or later. A built-in camera is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
-
-macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; macOS 15 uses a matching translucent fallback.
+</h2>
+</div>
 
 ## Installation
 
@@ -47,6 +35,31 @@ After installing a signed release, you can verify the signature and notarization
 ```bash
 spctl -a -vv /Applications/RecognizeMe.app
 ```
+
+
+See [How to use it](#how-to-use-it)
+
+## System Requirements
+
+RecognizeMe requires an Apple Silicon Mac running <b>macOS 15 or later</b>. A built-in camera is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
+
+## Screenshots
+
+![](docs/screenshots/enrollment-desktop.jpg)
+
+| Notch Enrollment HUD | Setup Window |
+| :---: | :---: |
+| <img src="docs/screenshots/notch-enrollment-hud.png" alt="Notch enrollment HUD" width="330"> | <img src="docs/screenshots/setup-window.png" alt="Setup window" width="300"> |
+
+
+<div align="center">
+
+
+| RecognizeMe preference panel in System Settings |
+| :---: |
+| <img src="docs/screenshots/system-settings.png" alt="Settings pane"> |
+</div>
+
 
 ## How to use it
 
