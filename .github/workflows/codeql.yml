@@ -244,6 +244,17 @@ jobs:
           xcodebuild -version
           xcrun swiftc --version
 
+      - name: Resolve SwiftPM packages before CodeQL tracing
+        run: |
+          set -euo pipefail
+          # Pre-resolve Sparkle before CodeQL injects DYLD_INSERT_LIBRARIES so SwiftPM's
+          # manifest sandbox-exec succeeds cleanly on macOS 27 arm64 and populates the cache.
+          xcodebuild \
+            -project RecognizeMe.xcodeproj \
+            -scheme RecognizeMe \
+            -resolvePackageDependencies \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages"
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
@@ -251,13 +262,36 @@ jobs:
           build-mode: manual
 
       - name: Build Release app & prefPane (manual build for CodeQL)
-        env:
-          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
         run: |
           set -euo pipefail
-          bash Packaging/build_pkg.sh \
-            --stage build \
-            --no-xcode-signing
+          # Avoid spawning /usr/bin/sandbox-exec under CodeQL's DYLD_INSERT_LIBRARIES tracer
+          # on macOS 27 arm64 (which fails with posix_spawn Bad CPU type in executable).
+          defaults write com.apple.dt.Xcode IDEPackageSupportDisableManifestSandbox -bool YES
+          defaults write com.apple.dt.Xcode IDEPackageSupportDisablePluginExecutionSandbox -bool YES
+
+          BUILD_NUM="$(date -u +%Y%m%d%H%M)"
+          DERIVED_DATA="$RUNNER_TEMP/codeql-build/DerivedData"
+
+          # Same project, schemes, Release configuration, destination, and unsigned build
+          # flags as Packaging/build_pkg.sh (--stage build --no-xcode-signing) in release-pkg.yml.
+          for scheme in RecognizeMe RecognizeMeSettings; do
+            echo "==> Building Release scheme '$scheme' for CodeQL Swift extraction..."
+            xcodebuild \
+              -project RecognizeMe.xcodeproj \
+              -scheme "$scheme" \
+              -configuration Release \
+              -destination "generic/platform=macOS" \
+              -derivedDataPath "$DERIVED_DATA" \
+              -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages" \
+              -disableAutomaticPackageResolution \
+              ARCHS=arm64 \
+              "CURRENT_PROJECT_VERSION=$BUILD_NUM" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY= \
+              ENABLE_USER_SCRIPT_SANDBOXING=NO \
+              build
+          done
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
@@ -319,4 +353,4 @@ jobs:
 
       - name: Cleanup build workspace
         if: always()
-        run: rm -rf "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/codeql-sarif"
+        run: rm -rf "$RUNNER_TEMP/codeql-build" "$RUNNER_TEMP/spm-packages" "$RUNNER_TEMP/codeql-sarif"
