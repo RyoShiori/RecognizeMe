@@ -212,10 +212,14 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
                 "[ALS] Connected: source=als_hid service=\(desc, privacy: .public) initialLux=\(luxFormatted, privacy: .public) level=\(reading.levelLux, privacy: .public)"
             )
         } else {
-            let reasonText = reason?.rawValue ?? ALSFallbackReason.sensorServiceNotFound.rawValue
-            Self.logger.notice(
-                "[ALS] Unavailable on startup: source=exif_fallback reason=\(reasonText, privacy: .public)"
-            )
+            let unavailableReason = reason ?? .sensorServiceNotFound
+            if unavailableReason == .sensorServiceNotFound {
+                Self.logger.info("[ALS] No hardware sensor detected; using exif_fallback")
+            } else {
+                Self.logger.notice(
+                    "[ALS] Unavailable on startup: source=exif_fallback reason=\(unavailableReason.rawValue, privacy: .public)"
+                )
+            }
         }
     }
 
