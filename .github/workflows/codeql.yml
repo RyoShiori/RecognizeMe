@@ -13,6 +13,7 @@ on:
   schedule:
     # Weekly full scan on Tuesday at 04:27 UTC (avoids top-of-hour and Monday queue spikes).
     - cron: '27 4 * * 2'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -185,6 +186,10 @@ jobs:
 
   analyze-swift:
     name: CodeQL (swift)
+    # Temporarily restricted to manual workflow_dispatch until GitHub ships its cross-platform
+    # Swift 6.4 / Xcode 27 CodeQL scanner (github/codeql#22742, GitHub Changelog 2026-10-19).
+    # Remove this `if:` line to re-enable automatic Swift scanning on PR/push/schedule.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     # Official GitHub-hosted macOS 27 (arm64) runner image; required to build
     # RecognizeMe.xcodeproj/project.xcproj (Xcode 27 JSON project format).
     runs-on: xcode-27
