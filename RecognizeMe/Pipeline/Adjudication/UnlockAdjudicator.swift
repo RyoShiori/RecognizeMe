@@ -68,7 +68,6 @@ nonisolated struct PersistedLockoutState: Codable, Equatable, Sendable {
 }
 
 nonisolated protocol LockoutStateStoring: Sendable {
-    var isPersistenceEnabled: Bool { get }
     func load() -> PersistedLockoutState?
     func save(_ state: PersistedLockoutState)
     func clear()
@@ -81,8 +80,6 @@ private nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Senda
     let service: String
     let account: String
     let enabled: Bool
-
-    var isPersistenceEnabled: Bool { enabled }
 
     init(
         service: String = defaultService,
@@ -452,6 +449,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
 
         let now = nowProvider()
         let currentToken = loginSessionTokenProvider()
+        // Missing state leaves lastManualAuthAt unset until a verified authentication.
         if let persisted = lockoutStore.load() {
             self.consecutiveFailures = max(0, persisted.consecutiveFailures)
             self.lockoutReason = persisted.lockoutReason
@@ -471,17 +469,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
                 self.loginSessionToken = currentToken ?? persisted.loginSessionToken
                 if let epoch = persisted.lastManualAuthAtEpochSeconds, epoch.isFinite {
                     self.lastManualAuthAt = Date(timeIntervalSince1970: epoch)
-                } else {
-                    self.lastManualAuthAt = now
-                    persistLockoutState()
                 }
             }
         } else {
-            self.lastManualAuthAt = now
             self.loginSessionToken = currentToken
-            if lockoutStore.isPersistenceEnabled {
-                persistLockoutState()
-            }
         }
 
         var staticMap: [UUID: SealedIdentityTemplate] = [:]
