@@ -1,0 +1,257 @@
+name: CI
+
+# PR and main-branch verification workflow for RecognizeMe.
+# Uses zero repository secrets so external fork pull requests run cleanly end-to-end.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: verify
+    # Official GitHub-hosted macOS 27 (arm64) runner image; supersedes macos-26 and provides Xcode 27+.
+    runs-on: xcode-27
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          lfs: false
+
+      - name: Select latest available Xcode
+        id: select_xcode
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "Installed Xcode bundles:"
+          ls -ld /Applications/Xcode*.app || true
+
+          LATEST_XCODE="$(python3 - <<'PY'
+          import glob, os, plistlib, re
+
+          def ver_key(v: str):
+              parts = [int(x) for x in re.findall(r"\d+", v)]
+              return tuple((parts + [0, 0, 0])[:3])
+
+          candidates = {}
+          for path in glob.glob("/Applications/Xcode*.app"):
+              real = os.path.realpath(path)
+              plist_path = os.path.join(real, "Contents", "Info.plist")
+              xcodebuild = os.path.join(real, "Contents", "Developer", "usr", "bin", "xcodebuild")
+              if not (os.path.isfile(plist_path) and os.path.isfile(xcodebuild)):
+                  continue
+              with open(plist_path, "rb") as f:
+                  info = plistlib.load(f)
+              short_ver = str(info.get("CFBundleShortVersionString", "0"))
+              build_ver = str(info.get("CFBundleVersion", "0"))
+              candidates[real] = (ver_key(short_ver), ver_key(build_ver), short_ver, real)
+
+          if not candidates:
+              raise SystemExit("No Xcode installation found under /Applications/Xcode*.app")
+
+          best = max(candidates.values(), key=lambda x: (x[0], x[1]))
+          print(best[3])
+          PY
+          )"
+
+          echo "Selecting latest Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun swiftc --version
+
+          XCODE_VERSION="$(xcodebuild -version | paste -sd ' ' -)"
+          echo "xcode_version=$XCODE_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Unlock Gate Verification (run_verify_unlock_gate.sh)
+        id: unlock_gate
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+
+          # Ensure an unlocked user keychain exists for T13 Keychain CRUD verification on headless CI runners.
+          VERIFY_KC=""
+          ORIG_KCS=()
+          ORIG_DEF_KC=""
+          cleanup_verify_kc() {
+            if [ -n "$VERIFY_KC" ]; then
+              if [ "${#ORIG_KCS[@]}" -gt 0 ]; then
+                security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+              fi
+              if [ -n "$ORIG_DEF_KC" ] && [ -f "$ORIG_DEF_KC" ]; then
+                security default-keychain -d user -s "$ORIG_DEF_KC" >/dev/null 2>&1 || true
+              fi
+              security delete-keychain "$VERIFY_KC" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_verify_kc EXIT
+
+          VERIFY_KC="$RUNNER_TEMP/recognizeme-verify.keychain-db"
+          VERIFY_KC_PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$VERIFY_KC_PW"
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [ -n "$kc" ] && [ "$kc" != "$VERIFY_KC" ] && ORIG_KCS+=("$kc")
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          ORIG_DEF_KC="$(security default-keychain -d user 2>/dev/null | sed 's/^[[:space:]]*//; s/^"//; s/"$//' || true)"
+          security delete-keychain "$VERIFY_KC" >/dev/null 2>&1 || true
+          security create-keychain -p "$VERIFY_KC_PW" "$VERIFY_KC"
+          security set-keychain-settings -lut 3600 "$VERIFY_KC"
+          security unlock-keychain -p "$VERIFY_KC_PW" "$VERIFY_KC"
+          security list-keychains -d user -s "$VERIFY_KC" ${ORIG_KCS[@]+"${ORIG_KCS[@]}"}
+          security default-keychain -s "$VERIFY_KC"
+
+          bash Tools/UnlockGateVerification/run_verify_unlock_gate.sh
+
+      - name: Template Evolution Verification (run_verify_evolution.sh)
+        id: evolution
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/TemplateEvolutionVerification/run_verify_evolution.sh
+
+      - name: Anti-Spoof Verification (run_verify_antispoof.sh)
+        id: antispoof
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/AntiSpoofVerification/run_verify_antispoof.sh
+
+      - name: Core Security Verification (run_verify_core_security.sh)
+        id: core_security
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/CoreSecurityVerification/run_verify_core_security.sh
+
+      - name: Edge Light Verification (run_verify_edge_light.sh)
+        id: edge_light
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/EdgeLightVerification/run_verify_edge_light.sh
+
+      - name: Write verification summary
+        if: always()
+        env:
+          XCODE_VERSION: ${{ steps.select_xcode.outputs.xcode_version }}
+          OUTCOME_UNLOCK_GATE: ${{ steps.unlock_gate.outcome }}
+          OUTCOME_EVOLUTION: ${{ steps.evolution.outcome }}
+          OUTCOME_ANTISPOOF: ${{ steps.antispoof.outcome }}
+          OUTCOME_CORE_SECURITY: ${{ steps.core_security.outcome }}
+          OUTCOME_EDGE_LIGHT: ${{ steps.edge_light.outcome }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### Verification Suites (\`${XCODE_VERSION:-unknown}\`)
+
+          | Suite | Script | Result |
+          | :--- | :--- | :--- |
+          | Unlock Gate | \`Tools/UnlockGateVerification/run_verify_unlock_gate.sh\` | \`${OUTCOME_UNLOCK_GATE:-skipped}\` |
+          | Template Evolution | \`Tools/TemplateEvolutionVerification/run_verify_evolution.sh\` | \`${OUTCOME_EVOLUTION:-skipped}\` |
+          | Anti-Spoof | \`Tools/AntiSpoofVerification/run_verify_antispoof.sh\` | \`${OUTCOME_ANTISPOOF:-skipped}\` |
+          | Core Security | \`Tools/CoreSecurityVerification/run_verify_core_security.sh\` | \`${OUTCOME_CORE_SECURITY:-skipped}\` |
+          | Edge Light | \`Tools/EdgeLightVerification/run_verify_edge_light.sh\` | \`${OUTCOME_EDGE_LIGHT:-skipped}\` |
+          EOF
+
+  localization:
+    name: localization
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          lfs: false
+
+      - name: Verify 40-language localization
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 Tools/verify_localization.py
+
+  build:
+    name: build
+    # `RecognizeMe.xcodeproj/project.xcproj` uses Xcode 27 JSON project format.
+    runs-on: xcode-27
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Pull Git LFS assets in submodules
+        run: |
+          set -euo pipefail
+          # actions/checkout pulls LFS for the root repo only; explicitly fetch LFS
+          # weights inside submodules (e.g. Models/AntiSpoofLiveness on Hugging Face).
+          git submodule foreach --recursive 'git lfs pull'
+
+      - name: Select latest available Xcode
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "Installed Xcode bundles:"
+          ls -ld /Applications/Xcode*.app || true
+
+          LATEST_XCODE="$(python3 - <<'PY'
+          import glob, os, plistlib, re
+
+          def ver_key(v: str):
+              parts = [int(x) for x in re.findall(r"\d+", v)]
+              return tuple((parts + [0, 0, 0])[:3])
+
+          candidates = {}
+          for path in glob.glob("/Applications/Xcode*.app"):
+              real = os.path.realpath(path)
+              plist_path = os.path.join(real, "Contents", "Info.plist")
+              xcodebuild = os.path.join(real, "Contents", "Developer", "usr", "bin", "xcodebuild")
+              if not (os.path.isfile(plist_path) and os.path.isfile(xcodebuild)):
+                  continue
+              with open(plist_path, "rb") as f:
+                  info = plistlib.load(f)
+              short_ver = str(info.get("CFBundleShortVersionString", "0"))
+              build_ver = str(info.get("CFBundleVersion", "0"))
+              candidates[real] = (ver_key(short_ver), ver_key(build_ver), short_ver, real)
+
+          if not candidates:
+              raise SystemExit("No Xcode installation found under /Applications/Xcode*.app")
+
+          best = max(candidates.values(), key=lambda x: (x[0], x[1]))
+          print(best[3])
+          PY
+          )"
+
+          echo "Selecting latest Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Build Release app & prefPane and verify metadata
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+        run: |
+          set -euo pipefail
+          bash Packaging/build_pkg.sh \
+            --stage build \
+            --no-xcode-signing
+
+      - name: Cleanup build workspace
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/pkg-build"
