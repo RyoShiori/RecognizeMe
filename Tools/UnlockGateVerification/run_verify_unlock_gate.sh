@@ -66,6 +66,7 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Pipeline/Boundary/AdjudicationBoundary.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/EscrowSecretVault.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateVault.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Adjudication/ExternalCameraApprovalStore.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateEvolutionAlgorithms.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/UnlockAdjudicator.swift" \
     "$ROOT/RecognizeMe/Pipeline/Matching/IdentityMatcher.swift" \
