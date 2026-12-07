@@ -157,6 +157,11 @@ final class LockScreenIslandPanelController {
             companion.alphaValue = 0.0
             applyExactFrame(targetFrame)
             forceLayoutAndFlush(primary: primary, companion: companion)
+            // Attach both permanent lock-screen panels exclusively to the prepared CGS space while
+            // still offscreen so they never inherit user desktop space membership on first orderFront.
+            if attachToCGSSpace {
+                _ = spaceManager.attachIfSpaceExists(windows: [primary, companion])
+            }
         }
 
         CATransaction.commit()
@@ -312,17 +317,16 @@ final class LockScreenIslandPanelController {
         CATransaction.flush()
     }
 
-    /// Immediately orders both panels off screen in <=1 frame and detaches them from the CGS space.
-    /// Keeps prewarmed panel instances alive in memory so subsequent locks remain warm (<=20 ms consistency).
+    /// Immediately hides both panels in <=1 frame (`alphaValue = 0`, ordered out) while keeping them
+    /// permanently and exclusively attached to the lock-screen CGS space across lock/unlock cycles
+    /// (zero CGS space transitions on unlock; detaching a live `.canJoinAllSpaces` window causes
+    /// WindowServer to re-assign it into all user desktop spaces). Full detach runs in `shutdownAndRelease()`.
     func hideImmediately() {
         if let primary = primaryPanel, let companion = companionPanel {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             companion.alphaValue = 0.0
             primary.alphaValue = 0.0
-            if attachToCGSSpace {
-                spaceManager.detach(windows: [primary, companion])
-            }
             companion.orderOut(nil)
             primary.orderOut(nil)
             CATransaction.commit()
@@ -334,6 +338,12 @@ final class LockScreenIslandPanelController {
     /// Releases windows and tears down the underlying CGS space cleanly.
     func shutdownAndRelease() {
         hideImmediately()
+        if attachToCGSSpace {
+            let livePanels = [primaryPanel, companionPanel].compactMap { $0 }
+            if !livePanels.isEmpty {
+                spaceManager.detach(windows: livePanels)
+            }
+        }
         companionPanel?.contentView = nil
         primaryPanel?.contentView = nil
         companionPanel?.close()
@@ -434,6 +444,7 @@ final class LockScreenIslandPanelController {
         panel.hasShadow = hasShadow
         panel.ignoresMouseEvents = true
         panel.acceptsMouseMovedEvents = false
+        panel.isMovable = false
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none

@@ -202,6 +202,50 @@ struct VerifyEdgeLightMain {
         assertCheck(sameSpaceStrict, "E2.3 Shared Single CGS Space", "edgeSpace=\(edgeDiag?.spaceID.map(String.init) ?? "nil") == islandSpace=\(islandDiag?.spaceID.map(String.init) ?? "nil") @ level 401")
         assertCheck(nonInterferingWindow, "E2.4 Non-Activating Mouse-Passthrough Full-Screen Panel", "behavior=0x\(String(edgeDiag?.collectionBehaviorRawValue ?? 0, radix: 16)) key=\(edgeDiag?.canBecomeKey ?? true) mousePass=\(edgeDiag?.ignoresMouseEvents ?? false) frame=\(edgeDiag?.windowFrame ?? .zero)")
 
+        // E2.5: Exclusive CGS Space Isolation — verify WindowServer places primary, companion, and Edge Light
+        // STRICTLY in `[activeSpaceID]` with ZERO user desktop spaces (immune to macOS lock/unlock zoom & Space swipes),
+        // including across hideImmediately() -> second lock show() cycle.
+        pumpRunLoop(0.05)
+        let primarySpaces1 = islandDiag.map { islandCtrl.spaceManager.spacesForWindow($0.primaryWindowNumber) } ?? []
+        let companionSpaces1 = islandDiag.map { islandCtrl.spaceManager.spacesForWindow($0.companionWindowNumber) } ?? []
+        let edgeSpaces1 = edgeDiag.map { islandCtrl.spaceManager.spacesForWindow($0.windowNumber) } ?? []
+        let expectedExclusive = activeSpaceID.map { [$0] } ?? []
+
+        islandCtrl.dismissEdgeLight(animated: false)
+        islandCtrl.panelController.hideImmediately()
+        pumpRunLoop(0.05)
+        let primarySpacesHidden = islandDiag.map { islandCtrl.spaceManager.spacesForWindow($0.primaryWindowNumber) } ?? []
+        let companionSpacesHidden = islandDiag.map { islandCtrl.spaceManager.spacesForWindow($0.companionWindowNumber) } ?? []
+        let edgeOffDiag = islandCtrl.edgeLightController.diagnostics()
+        let edgeHiddenClean = (edgeOffDiag?.isVisible == false) && (edgeOffDiag?.isAttachedToSpace == false)
+
+        islandCtrl.presentAlreadyLockedForWake(targetState: .authenticating)
+        let islandDiag2 = islandCtrl.panelController.diagnostics()
+        let edgeDiag2 = islandCtrl.presentEdgeLight(strength: 0.85, tint: 0.50, animated: false)
+        pumpRunLoop(0.05)
+        let samePanelIdentity = (islandDiag2?.primaryWindowNumber == islandDiag?.primaryWindowNumber)
+            && (islandDiag2?.companionWindowNumber == islandDiag?.companionWindowNumber)
+        let primarySpaces2 = islandDiag2.map { islandCtrl.spaceManager.spacesForWindow($0.primaryWindowNumber) } ?? []
+        let companionSpaces2 = islandDiag2.map { islandCtrl.spaceManager.spacesForWindow($0.companionWindowNumber) } ?? []
+        let edgeSpaces2 = edgeDiag2.map { islandCtrl.spaceManager.spacesForWindow($0.windowNumber) } ?? []
+
+        let exclusiveIsolationOK = !expectedExclusive.isEmpty
+            && samePanelIdentity
+            && primarySpaces1 == expectedExclusive
+            && companionSpaces1 == expectedExclusive
+            && edgeSpaces1 == expectedExclusive
+            && primarySpacesHidden == expectedExclusive
+            && companionSpacesHidden == expectedExclusive
+            && edgeHiddenClean
+            && primarySpaces2 == expectedExclusive
+            && companionSpaces2 == expectedExclusive
+            && edgeSpaces2 == expectedExclusive
+        assertCheck(
+            exclusiveIsolationOK,
+            "E2.5 Exclusive CGS Space Isolation (Zero User Desktop Space Pollution)",
+            "expected=\(expectedExclusive) reused=\(samePanelIdentity) show1=(p:\(primarySpaces1),c:\(companionSpaces1),e:\(edgeSpaces1)) hidden=(p:\(primarySpacesHidden),c:\(companionSpacesHidden),edgeClean:\(edgeHiddenClean)) show2=(p:\(primarySpaces2),c:\(companionSpaces2),e:\(edgeSpaces2))"
+        )
+
         // E3: 20 consecutive ON/OFF cycles -> verify 0 space growth and 0 residual attached/visible window on OFF.
         var maxSpacesSeen = baselineSpaceCount
         var allCyclesClean = true

@@ -329,7 +329,7 @@ final class LockScreenEdgeLightPanelController {
         CATransaction.flush()
     }
 
-    /// Extinguishes Edge Light smoothly (or immediately) and strictly detaches + orders out the window
+    /// Extinguishes Edge Light smoothly (or immediately) and strictly orders out + detaches the window
     /// so zero residual window occupies the CGS space while off.
     func hide(animated: Bool) {
         guard animated && isVisible && isLit else {
@@ -369,16 +369,16 @@ final class LockScreenEdgeLightPanelController {
         hostView.edgeLightLayer.add(fadeOut, forKey: Self.opacityAnimationKey)
         CATransaction.commit()
 
-        // Single lightweight completion timer to detach from space 401 and orderOut once the GPU fade finishes.
+        // Single lightweight completion timer to orderOut and detach from space 401 once the GPU fade finishes.
         dismissCleanupTask = Task { @MainActor [weak self] in
             let waitMs = max(16, Int((fadeSec * 1000.0).rounded()) + 20)
             try? await Task.sleep(for: .milliseconds(waitMs))
             guard !Task.isCancelled, let self, self.transitionGeneration == gen, !self.isLit else { return }
-            self.detachAndOrderOutNow(restoreBrightnessImmediately: false)
+            self.orderOutAndDetachNow(restoreBrightnessImmediately: false)
         }
     }
 
-    /// Synchronously sets opacity/alpha to 0, detaches from CGS space 401, and orders the panel out in <=1 frame.
+    /// Synchronously sets opacity/alpha to 0, orders the panel out, and detaches from CGS space 401 in <=1 frame.
     /// When `smoothBrightnessRestore` is true, lets display backlight glide gently back to saved brightness
     /// instead of snapping harshly on unlock.
     func hideImmediately(smoothBrightnessRestore: Bool = false) {
@@ -389,9 +389,9 @@ final class LockScreenEdgeLightPanelController {
         currentStrength = 0.0
         if smoothBrightnessRestore {
             _ = brightnessController?.restoreIfNeeded(animated: true)
-            detachAndOrderOutNow(restoreBrightnessImmediately: false)
+            orderOutAndDetachNow(restoreBrightnessImmediately: false)
         } else {
-            detachAndOrderOutNow(restoreBrightnessImmediately: true)
+            orderOutAndDetachNow(restoreBrightnessImmediately: true)
         }
     }
 
@@ -437,7 +437,7 @@ final class LockScreenEdgeLightPanelController {
 
     // MARK: - Private Construction & Cleanup
 
-    private func detachAndOrderOutNow(restoreBrightnessImmediately: Bool) {
+    private func orderOutAndDetachNow(restoreBrightnessImmediately: Bool) {
         if restoreBrightnessImmediately {
             _ = brightnessController?.restoreIfNeeded(animated: false)
         }
@@ -450,11 +450,13 @@ final class LockScreenEdgeLightPanelController {
         hostView?.edgeLightLayer.removeAnimation(forKey: Self.opacityAnimationKey)
         hostView?.edgeLightLayer.opacity = 0.0
         panel.alphaValue = 0.0
+        // Order out strictly BEFORE detaching from space 401 so WindowServer never re-homes an
+        // onscreen `.canJoinAllSpaces` panel into user desktop spaces mid-transition.
+        panel.orderOut(nil)
         if attachToCGSSpace {
             spaceManager.detach(windows: [panel])
         }
         isAttachedToSpace = false
-        panel.orderOut(nil)
         CATransaction.commit()
     }
 
@@ -473,6 +475,7 @@ final class LockScreenEdgeLightPanelController {
         p.hasShadow = false
         p.ignoresMouseEvents = true
         p.acceptsMouseMovedEvents = false
+        p.isMovable = false
         p.hidesOnDeactivate = false
         p.isReleasedWhenClosed = false
         p.animationBehavior = .none

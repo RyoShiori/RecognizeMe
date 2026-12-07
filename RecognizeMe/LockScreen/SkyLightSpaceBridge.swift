@@ -37,6 +37,7 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
     private typealias CGSAddWindowsToSpacesFn = @convention(c) (UInt32, CFArray, CFArray) -> Void
     private typealias CGSRemoveWindowsFromSpacesFn = @convention(c) (UInt32, CFArray, CFArray) -> Void
     private typealias CGSCopySpacesFn = @convention(c) (UInt32, Int32) -> Unmanaged<CFArray>?
+    private typealias CGSCopySpacesForWindowsFn = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
 
     private let handle: UnsafeMutableRawPointer?
     private let fnMainConnectionID: CGSMainConnectionIDFn?
@@ -50,6 +51,7 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
     private let fnAddWindowsToSpaces: CGSAddWindowsToSpacesFn?
     private let fnRemoveWindowsFromSpaces: CGSRemoveWindowsFromSpacesFn?
     private let fnCopySpaces: CGSCopySpacesFn?
+    private let fnCopySpacesForWindows: CGSCopySpacesForWindowsFn?
 
     /// `true` when all required SkyLight symbols resolved cleanly.
     let isAvailable: Bool
@@ -76,6 +78,7 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
         let addWin = load("CGSAddWindowsToSpaces", as: CGSAddWindowsToSpacesFn.self)
         let remWin = load("CGSRemoveWindowsFromSpaces", as: CGSRemoveWindowsFromSpacesFn.self)
         let copySpaces = load("CGSCopySpaces", as: CGSCopySpacesFn.self)
+        let copySpacesForWindows = load("CGSCopySpacesForWindows", as: CGSCopySpacesForWindowsFn.self)
 
         self.fnMainConnectionID = mainCID
         self.fnSpaceCreate = create
@@ -88,6 +91,7 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
         self.fnAddWindowsToSpaces = addWin
         self.fnRemoveWindowsFromSpaces = remWin
         self.fnCopySpaces = copySpaces
+        self.fnCopySpacesForWindows = copySpacesForWindows
 
         self.isAvailable = (
             mainCID != nil &&
@@ -149,20 +153,60 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
         return info(for: spaceID) == nil
     }
 
-    /// Attaches one or more `NSWindow.windowNumber` IDs to `spaceID` (remove-then-add for idempotency).
+    /// Attaches one or more `NSWindow.windowNumber` IDs exclusively to `spaceID`.
+    ///
+    /// WindowServer invariant:
+    ///   NEVER call `CGSRemoveWindowsFromSpaces(..., [spaceID])` before `CGSAddWindowsToSpaces`:
+    ///   removing an onscreen `.canJoinAllSpaces` window from its only custom space leaves its space set
+    ///   transiently empty, causing WindowServer to immediately assign it to every user desktop space
+    ///   (`type = 0 / 4`, `absoluteLevel = 0`) — which subjects the panel to macOS's `0.90x` lock/unlock
+    ///   space zoom transform and horizontal Space-swipe translations.
+    ///
+    ///   Instead, add `spaceID` first (idempotent) so membership is never empty, then strip any
+    ///   non-target spaces reported by `CGSCopySpacesForWindows` so membership stays strictly `[spaceID]`.
     func attachWindows(_ windowNumbers: [Int], to spaceID: UInt64) {
         let valid = windowNumbers.filter { $0 > 0 }
         guard !valid.isEmpty,
               spaceID != 0,
               let cid = mainConnectionID(),
-              let fnRemoveWindowsFromSpaces,
               let fnAddWindowsToSpaces else {
             return
         }
         let winArr = valid.map { NSNumber(value: $0) } as CFArray
         let spaceArr = [NSNumber(value: spaceID)] as CFArray
-        fnRemoveWindowsFromSpaces(cid, winArr, spaceArr)
         fnAddWindowsToSpaces(cid, winArr, spaceArr)
+
+        guard let fnRemoveWindowsFromSpaces else { return }
+        for winNum in valid {
+            let extraneousSpaces = spacesForWindow(winNum).filter { $0 != spaceID }
+            guard !extraneousSpaces.isEmpty else { continue }
+            let singleWinArr = [NSNumber(value: winNum)] as CFArray
+            let removeSpaceArr = extraneousSpaces.map { NSNumber(value: $0) } as CFArray
+            fnRemoveWindowsFromSpaces(cid, singleWinArr, removeSpaceArr)
+        }
+    }
+
+    /// Returns all WindowServer spaces currently containing `windowNumber` via `CGSCopySpacesForWindows`.
+    func spacesForWindow(_ windowNumber: Int, mask: Int32 = 0xff) -> [UInt64] {
+        guard windowNumber > 0,
+              let cid = mainConnectionID(),
+              let fnCopySpacesForWindows else {
+            return []
+        }
+        let winArr = [NSNumber(value: windowNumber)] as CFArray
+        guard let cfArray = fnCopySpacesForWindows(cid, mask, winArr)?.takeRetainedValue() as? [NSNumber] else {
+            return []
+        }
+        var seen = Set<UInt64>()
+        var result: [UInt64] = []
+        result.reserveCapacity(cfArray.count)
+        for num in cfArray {
+            let sid = num.uint64Value
+            if sid != 0, seen.insert(sid).inserted {
+                result.append(sid)
+            }
+        }
+        return result
     }
 
     /// Detaches one or more `NSWindow.windowNumber` IDs from `spaceID`.

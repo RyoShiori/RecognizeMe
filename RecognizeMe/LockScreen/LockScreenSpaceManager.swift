@@ -441,6 +441,11 @@ final class LockScreenSpaceManager {
         bridge.enumerateAllSpaces()
     }
 
+    /// Returns all live WindowServer spaces currently containing `windowNumber`.
+    func spacesForWindow(_ windowNumber: Int) -> [UInt64] {
+        bridge.spacesForWindow(windowNumber)
+    }
+
     // MARK: - Private Lifecycle & Signal Handling
 
     private func installLifecycleObservers() {
