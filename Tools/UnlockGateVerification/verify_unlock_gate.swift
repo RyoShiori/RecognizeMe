@@ -1165,7 +1165,6 @@ private struct UnlockGateVerificationRunner {
             nonisolated final class InMemoryLockoutStore: LockoutStateStoring, @unchecked Sendable {
                 private let lock = NSLock()
                 private var stored: PersistedLockoutState?
-                let isPersistenceEnabled: Bool = true
                 init(initial: PersistedLockoutState? = nil) { self.stored = initial }
                 func load() -> PersistedLockoutState? { lock.withLock { stored } }
                 func save(_ state: PersistedLockoutState) { lock.withLock { stored = state } }
@@ -1343,7 +1342,9 @@ private struct UnlockGateVerificationRunner {
                 nowProvider: { clock.now() },
                 loginSessionTokenProvider: { "boot:BOOT-1|audit:500" }
             )
-            _ = await adjRun1.syncState()
+            let stateWithoutAuthRecord = await adjRun1.syncState()
+            let remainingWithoutAuthRecord = await adjRun1.reauthWindowRemainingSeconds()
+            await adjRun1.resetLockoutAfterPasscodeAuth()
 
             // Advance 46 min and simulate agent relaunch in the SAME macOS login session -> MUST stay locked out!
             clock.advance(by: 2760)
@@ -1376,17 +1377,36 @@ private struct UnlockGateVerificationRunner {
             // Legacy PersistedLockoutState JSON lacking the two new keys decodes cleanly.
             let legacyPersistedJSON = #"{"consecutiveFailures":2,"lockoutReason":"consecutiveFailures"}"#
             let decodedLegacyLockout = try? JSONDecoder().decode(PersistedLockoutState.self, from: Data(legacyPersistedJSON.utf8))
+            let legacyStore = InMemoryLockoutStore(initial: PersistedLockoutState(
+                consecutiveFailures: 0,
+                lockoutReason: nil,
+                lastManualAuthAtEpochSeconds: nil,
+                loginSessionToken: "boot:BOOT-2|audit:501"
+            ))
+            let adjLegacy = UnlockAdjudicator(
+                templateVault: tVault,
+                escrowVault: eVault,
+                calibrator: cal,
+                lockoutStore: legacyStore,
+                reauthTimeoutSeconds: 2700.0,
+                nowProvider: { clock.now() },
+                loginSessionTokenProvider: { "boot:BOOT-2|audit:501" }
+            )
+            let stateWithMissingTimestamp = await adjLegacy.syncState()
 
             check(
-                "T19 Persistence (Same-Session Restart Blocks Bypass, New Login Session Resets, Legacy Decode)",
-                stateSameSessionRestart == .lockedOut(reason: .reauthTimeout)
+                "T19 Persistence (Missing Auth Record Blocks Unlock, New Login Session Resets, Legacy Decode)",
+                stateWithoutAuthRecord == .lockedOut(reason: .reauthTimeout)
+                    && remainingWithoutAuthRecord == 0.0
+                    && stateWithMissingTimestamp == .lockedOut(reason: .reauthTimeout)
+                    && stateSameSessionRestart == .lockedOut(reason: .reauthTimeout)
                     && stateNewLoginSession == .ready(enrolledUserCount: 1)
                     && remNewLoginSession == 2700.0
                     && decodedLegacyLockout?.consecutiveFailures == 2
                     && decodedLegacyLockout?.lockoutReason == .consecutiveFailures
                     && decodedLegacyLockout?.lastManualAuthAtEpochSeconds == nil
                     && decodedLegacyLockout?.loginSessionToken == nil,
-                "sameSession=\(stateSameSessionRestart) newBoot=\(stateNewLoginSession) remNew=\(String(describing: remNewLoginSession))"
+                "missingRecord=\(stateWithoutAuthRecord) missingTimestamp=\(stateWithMissingTimestamp) sameSession=\(stateSameSessionRestart) newBoot=\(stateNewLoginSession) remNew=\(String(describing: remNewLoginSession))"
             )
         }
 
