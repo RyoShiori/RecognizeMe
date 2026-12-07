@@ -618,6 +618,60 @@ final class PrefPaneViewModel {
         )
     }
 
+    func revokeExternalCameraApproval() {
+        statusBannerMessage = nil
+        let command = RecognizeMeIPC.Command.revokeExternalCameraApproval
+
+        if RecognizeMeSettingsStore.isMainAppRunning() {
+            runCameraApprovalRevocation(command)
+            return
+        }
+
+        RecognizeMeSettingsStore.launchMainApp(
+            arguments: ["--background"],
+            lastReportedPath: status?.appBundlePath
+        ) { [weak self] launched in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                guard launched else {
+                    self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+                    return
+                }
+                self.runCameraApprovalRevocation(command, retryUntilConnected: true)
+            }
+        }
+    }
+
+    private func runCameraApprovalRevocation(
+        _ command: RecognizeMeIPC.Command,
+        retryUntilConnected: Bool = false
+    ) {
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let attempts = retryUntilConnected ? 15 : 1
+            for attempt in 0..<attempts {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                guard !Task.isCancelled else { return }
+                let delivered = await RecognizeMeIPC.sendCommandAndWait(
+                    command,
+                    timeoutSeconds: retryUntilConnected ? 0.6 : 2.0
+                )
+                if delivered {
+                    guard self.isActive else { return }
+                    self.statusBannerMessage = nil
+                    self.refreshNow()
+                    return
+                }
+            }
+            if self.isActive {
+                self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+            }
+        }
+        trackFollowUpTask(task)
+    }
+
     func rollbackEvolution(for userID: UUID? = nil) {
         let extra: [String: String] = userID.map { ["userID": $0.uuidString] } ?? [:]
         sendOrLaunchAgentCommand(

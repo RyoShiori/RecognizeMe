@@ -375,6 +375,7 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
         "ryo.RecognizeMe.adjudicator.template-key",
         "ryo.RecognizeMe.capture.sample-key",
         "ryo.RecognizeMe.enrollment-crop-key",
+        "ryo.RecognizeMe.camera.external-approval",
     ]
 
     /// Purges all items across every `RecognizeMe` Keychain service namespace from both the Data Protection

@@ -119,9 +119,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// (`0` = disabled by default; presets `900`, `1800`, `2700` [45 min], `3600`, `14400`).
     /// Face unlocks never reset this timer; once elapsed, Touch ID or login password is required again.
     var reauthTimeoutSeconds: TimeInterval = 0.0
-    /// External camera explicitly approved in the interactive enrollment flow. The lock-screen
-    /// agent will only use this exact device when no built-in camera is available.
-    var approvedExternalCameraID: String? = nil
     /// Last app version string (`MARKETING_VERSION (CFBundleVersion)`) seen at startup for one-shot upgrade finalization.
     var lastSeenAppVersion: String? = nil
     /// ISO-8601 timestamp of last modification.
@@ -139,7 +136,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled: Bool = true,
         idleTimeoutSeconds: TimeInterval = 120.0,
         reauthTimeoutSeconds: TimeInterval = 0.0,
-        approvedExternalCameraID: String? = nil,
         lastSeenAppVersion: String? = nil,
         updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
     ) {
@@ -151,7 +147,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.templateEvolutionEnabled = templateEvolutionEnabled
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.reauthTimeoutSeconds = reauthTimeoutSeconds
-        self.approvedExternalCameraID = approvedExternalCameraID
         self.lastSeenAppVersion = lastSeenAppVersion
         self.updatedAtISO8601 = updatedAtISO8601
     }
@@ -159,7 +154,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, agentEnabled, delayUnlockAfterLock, edgeLightEnabled, maxFailedAttempts
         case templateEvolutionEnabled, idleTimeoutSeconds
-        case reauthTimeoutSeconds, approvedExternalCameraID, lastSeenAppVersion, updatedAtISO8601
+        case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
     }
 
     init(from decoder: Decoder) throws {
@@ -172,7 +167,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
         idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
         reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
-        approvedExternalCameraID = try c.decodeIfPresent(String.self, forKey: .approvedExternalCameraID)
         lastSeenAppVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenAppVersion)
         updatedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? RecognizeMeDateFormatting.iso8601String()
     }
@@ -266,6 +260,14 @@ nonisolated struct EnrolledFaceSlotSnapshot: Codable, Equatable, Hashable, Ident
     }
 }
 
+/// Non-secret camera identity shown in Settings; the unique device identifier stays in Keychain.
+nonisolated struct ExternalCameraApprovalSummary: Codable, Equatable, Sendable {
+    let localizedName: String
+    let manufacturer: String?
+    let modelID: String
+    let approvedAtISO8601: String
+}
+
 // MARK: - Non-Secret Runtime Status Snapshot (Agent Writes, Panel Reads)
 
 nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable {
@@ -281,6 +283,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var cameraAuthorized: Bool = false
     var accessibilityTrusted: Bool = false
     var loginItemState: String = "notRegistered"
+    var approvedExternalCamera: ExternalCameraApprovalSummary? = nil
 
     var enrolledUserCount: Int = 0
     /// Ordered per-face status snapshots (`primary` first, optional `alternate` second).
@@ -315,6 +318,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraAuthorized: Bool = false,
         accessibilityTrusted: Bool = false,
         loginItemState: String = "notRegistered",
+        approvedExternalCamera: ExternalCameraApprovalSummary? = nil,
         enrolledUserCount: Int = 0,
         enrolledFaces: [EnrolledFaceSlotSnapshot] = [],
         hasEscrowedSecret: Bool = false,
@@ -340,6 +344,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         self.cameraAuthorized = cameraAuthorized
         self.accessibilityTrusted = accessibilityTrusted
         self.loginItemState = loginItemState
+        self.approvedExternalCamera = approvedExternalCamera
         self.enrolledUserCount = enrolledUserCount
         self.enrolledFaces = enrolledFaces
         self.hasEscrowedSecret = hasEscrowedSecret
@@ -357,7 +362,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
 
     private enum CodingKeys: String, CodingKey {
         case updatedAtISO8601, appVersion, appBundlePath, agentPID, isAgentRunning, agentEnabled, phase
-        case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState
+        case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState, approvedExternalCamera
         case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
         case hasDynamicObservations, confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
         case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
@@ -376,6 +381,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraAuthorized = try c.decodeIfPresent(Bool.self, forKey: .cameraAuthorized) ?? false
         accessibilityTrusted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityTrusted) ?? false
         loginItemState = try c.decodeIfPresent(String.self, forKey: .loginItemState) ?? "notRegistered"
+        approvedExternalCamera = try c.decodeIfPresent(ExternalCameraApprovalSummary.self, forKey: .approvedExternalCamera)
         enrolledUserCount = try c.decodeIfPresent(Int.self, forKey: .enrolledUserCount) ?? 0
         enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
         hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
@@ -438,6 +444,7 @@ nonisolated enum RecognizeMeIPC {
         case openReenroll = "openReenroll"
         case openAddAlternateFace = "openAddAlternateFace"
         case deleteTemplate = "deleteTemplate"
+        case revokeExternalCameraApproval = "revokeExternalCameraApproval"
         /// Triggers `resetDynamic` (wipes `confirmedDynamic` + `inferredDynamic` without touching `static`).
         case rollbackEvolution = "rollbackEvolution"
         case clearEscrowSecret = "clearEscrowSecret"
@@ -491,11 +498,18 @@ nonisolated enum RecognizeMeIPC {
 nonisolated enum RecognizeMeSettingsStore {
     static func loadSettings() -> RecognizeMeSettings {
         let url = RecognizeMeSharedPaths.settingsFileURL
-        guard let data = try? Data(contentsOf: url),
-              var decoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: data) else {
+        guard let data = try? Data(contentsOf: url) else {
+            return RecognizeMeSettings()
+        }
+        let legacyApprovalPresent = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?
+            .keys.contains("approvedExternalCameraID") == true
+        guard var decoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: data) else {
             return RecognizeMeSettings()
         }
         decoded.sanitize()
+        if legacyApprovalPresent, !saveSettings(decoded, notify: false) {
+            NSLog("RecognizeMe: failed to remove legacy external camera approval from settings.json")
+        }
         return decoded
     }
 

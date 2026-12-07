@@ -36,6 +36,7 @@ nonisolated struct LockScreenCameraFrame: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer?
     let timestamp: TimeInterval
     let frameIndex: Int
+    let cameraSource: CameraSourceKind
     /// Monotonic `CACurrentMediaTime()` captured when the sample buffer arrived,
     /// matching `LockScreenUnlockAgent`'s lock-cycle timestamp clock directly.
     let mediaTimestamp: CFTimeInterval
@@ -45,12 +46,14 @@ nonisolated struct LockScreenCameraFrame: @unchecked Sendable {
         pixelBuffer: CVPixelBuffer? = nil,
         timestamp: TimeInterval,
         frameIndex: Int,
+        cameraSource: CameraSourceKind,
         mediaTimestamp: CFTimeInterval = CACurrentMediaTime()
     ) {
         self.image = image
         self.pixelBuffer = pixelBuffer
         self.timestamp = timestamp
         self.frameIndex = frameIndex
+        self.cameraSource = cameraSource
         self.mediaTimestamp = mediaTimestamp
     }
 }
@@ -81,6 +84,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     private struct FeedState: @unchecked Sendable {
         var session: AVCaptureSession?
         var activeDevice: AVCaptureDevice?
+        var activeCameraSource: CameraSourceKind?
         var isActive = false
         var isFrameConsumerBusy = false
         var shouldRasterizeCGImage = true
@@ -91,6 +95,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         var generation: UInt64 = 0
         var onFrame: (@Sendable (LockScreenCameraFrame) -> Void)?
         var onError: (@Sendable (LockScreenCameraFeedError) -> Void)?
+        var onCameraSelected: (@Sendable (CameraSourceKind) -> Void)?
         var runtimeErrorObserver: NSObjectProtocol?
         var interruptedObserver: NSObjectProtocol?
     }
@@ -128,6 +133,10 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         state.withLock { $0.isActive }
     }
 
+    var activeCameraSource: CameraSourceKind? {
+        state.withLock { $0.activeCameraSource }
+    }
+
     /// Marks whether the downstream consumer is currently busy processing a frame.
     /// While busy, incoming camera frames are discarded immediately without rasterizing `CGImage`.
     func setConsumerBusy(_ busy: Bool) {
@@ -145,6 +154,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     func start(
         approvedExternalCameraID: String? = nil,
         onFrame: @escaping @Sendable (LockScreenCameraFrame) -> Void,
+        onCameraSelected: @escaping @Sendable (CameraSourceKind) -> Void = { _ in },
         onError: @escaping @Sendable (LockScreenCameraFeedError) -> Void
     ) {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
@@ -161,7 +171,9 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             s.firstFrameMediaTime = 0
             s.lastEmittedTime = 0
             s.activeDevice = nil
+            s.activeCameraSource = nil
             s.onFrame = onFrame
+            s.onCameraSelected = onCameraSelected
             s.onError = onError
             return s.generation
         }
@@ -181,6 +193,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             s.isActive = false
             s.isFrameConsumerBusy = false
             s.onFrame = nil
+            s.onCameraSelected = nil
             s.onError = nil
             let snap = StopSnapshot(
                 session: s.session,
@@ -189,6 +202,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             )
             s.session = nil
             s.activeDevice = nil
+            s.activeCameraSource = nil
             s.firstFrameMediaTime = 0
             s.runtimeErrorObserver = nil
             s.interruptedObserver = nil
@@ -262,10 +276,14 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         newSession.addOutput(videoOutput)
         newSession.commitConfiguration()
 
-        let installed = state.withLock { s -> Bool in
-            guard s.generation == expectedGen && s.isActive else { return false }
+        let selectedSource: CameraSourceKind = device.deviceType == .builtInWideAngleCamera
+            ? .builtIn
+            : .external
+        let installation = state.withLock { s -> (Bool, (@Sendable (CameraSourceKind) -> Void)?) in
+            guard s.generation == expectedGen && s.isActive else { return (false, nil) }
             s.session = newSession
             s.activeDevice = device
+            s.activeCameraSource = selectedSource
             s.runtimeErrorObserver = NotificationCenter.default.addObserver(
                 forName: AVCaptureSession.runtimeErrorNotification,
                 object: newSession,
@@ -280,10 +298,11 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             ) { [weak self] _ in
                 self?.emitErrorAndStop(.sessionInterrupted, expectedGen: expectedGen)
             }
-            return true
+            return (true, s.onCameraSelected)
         }
 
-        guard installed else { return }
+        guard installation.0 else { return }
+        installation.1?(selectedSource)
         newSession.startRunning()
 
         // If `stop()` ran while `startRunning()` was executing, ensure hardware shuts back down.
@@ -323,10 +342,11 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
             shouldEmit: Bool,
             frameIndex: Int,
             rasterizeCGImage: Bool,
+            cameraSource: CameraSourceKind?,
             callback: (@Sendable (LockScreenCameraFrame) -> Void)?
         ) = state.withLock { s in
             guard s.isActive, let cb = s.onFrame else {
-                return (false, 0, false, nil)
+                return (false, 0, false, nil, nil)
             }
             s.receivedFrameCount += 1
             if s.firstFrameMediaTime == 0 {
@@ -334,16 +354,19 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             let warmupElapsed = mediaNow - s.firstFrameMediaTime
             if s.receivedFrameCount <= warmupFramesToSkip || warmupElapsed < minWarmupDurationSeconds {
-                return (false, 0, false, nil)
+                return (false, 0, false, nil, nil)
             }
             if isISPAdjusting && warmupElapsed < maxExposureSettleDurationSeconds {
-                return (false, 0, false, nil)
+                return (false, 0, false, nil, nil)
             }
             guard !s.isFrameConsumerBusy else {
-                return (false, 0, false, nil)
+                return (false, 0, false, nil, nil)
+            }
+            guard let source = s.activeCameraSource else {
+                return (false, 0, false, nil, nil)
             }
             if s.lastEmittedTime > 0 && (now - s.lastEmittedTime) < minFrameIntervalSeconds {
-                return (false, 0, false, nil)
+                return (false, 0, false, nil, nil)
             }
             // Atomically latch busy state before releasing lock so a back-to-back camera frame
             // never races ahead of downstream `setConsumerBusy(true)`.
@@ -351,10 +374,10 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
             s.lastEmittedTime = now
             let idx = s.emittedFrameCount
             s.emittedFrameCount += 1
-            return (true, idx, s.shouldRasterizeCGImage, cb)
+            return (true, idx, s.shouldRasterizeCGImage, source, cb)
         }
 
-        guard action.shouldEmit, let callback = action.callback else { return }
+        guard action.shouldEmit, let source = action.cameraSource, let callback = action.callback else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             setConsumerBusy(false)
             return
@@ -371,6 +394,7 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
                 pixelBuffer: pixelBuffer,
                 timestamp: now,
                 frameIndex: action.frameIndex,
+                cameraSource: source,
                 mediaTimestamp: mediaNow
             ))
             return
@@ -393,6 +417,7 @@ extension LockScreenCameraFeed: AVCaptureVideoDataOutputSampleBufferDelegate {
             pixelBuffer: pixelBuffer,
             timestamp: now,
             frameIndex: action.frameIndex,
+            cameraSource: source,
             mediaTimestamp: mediaNow
         ))
     }

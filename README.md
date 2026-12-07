@@ -27,7 +27,7 @@ RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
 
 ## System Requirements
 
-RecognizeMe requires an Apple Silicon Mac with a camera running macOS 15 or later.
+RecognizeMe requires an Apple Silicon Mac running macOS 15 or later. A built-in camera is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
 
 macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; macOS 15 uses a matching translucent fallback.
 
@@ -76,6 +76,7 @@ All day-to-day options live in **System Settings** > **RecognizeMe**:
 | **Use RecognizeMe to unlock your Mac** | Master switch for the lock-screen agent |
 | **Delay unlock after locking screen** | Enabled by default. After manually locking your Mac, waits until you step away (≥ 1.5 s with no face) and return, or press a key / click the mouse, before unlocking; waking from sleep still unlocks immediately |
 | **Primary Face / Alternate Face** | Click a face to re-enroll it, or hover and click `×` to remove it. Removing the primary face automatically promotes the alternate face to primary. |
+| **Approved external camera** | Shows the external camera approved during enrollment. Use **Remove** to revoke approval. |
 | **Password** | Update or remove the login password stored in Keychain |
 | **Failed attempts before lockout** | Consecutive non-matching attempts (`1`–`10`, default `5`) before RecognizeMe locks out and yields to manual password entry |
 | **Require Touch ID or password after** | Optional reauthentication window (`Off`, `15` / `30` / `45` minutes, `1` hour, or `4` hours; default `Off`). When enabled, face unlock pauses once this time has elapsed since your last manual Touch ID or password unlock (including login) — face unlocks do not reset the timer, and the lock-screen notch shows the fingerprint icon without turning on the camera until you authenticate with Touch ID or your password again |
@@ -88,7 +89,7 @@ When gradual template evolution is enabled, your original enrolled template is n
 
 All face recognition, anti-spoofing, template encryption, and Keychain operations run locally on your Mac. RecognizeMe never uploads biometrics, logs, crash reports, or usage telemetry. The only outbound network request is checking the EdDSA-signed Sparkle 2 update feed (`appcast.xml`) on GitHub Releases (on agent launch, every 24 hours, or when clicking **Check for Updates…** at the bottom of **System Settings** > **RecognizeMe**, with system profiling disabled). Raw face crops stay in memory during enrollment and are never written to disk; only AES-256-GCM encrypted templates are saved.
 
-RecognizeMe uses standard 2D RGB camera video (strictly restricted on the lock screen to built-in Mac or Apple display camera hardware, rejecting virtual cameras) combined with a bundled CoreML neural presentation-attack detection model (`AntiSpoofLiveness`), multi-frame consistency, and frozen-frame checks; because standard Mac cameras lack depth/infrared sensors, borderless high-definition monitor replays or 3D masks can still pose a presentation risk. When signed with a provisioned App ID, RecognizeMe stores keys and your escrowed login password in the SEP-backed Data Protection Keychain (`ThisDeviceOnly`, never synced via iCloud), falling back to code-signature-scoped items in the local login Keychain on unprofiled local builds. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
+RecognizeMe uses standard 2D RGB camera video combined with a bundled CoreML neural presentation-attack detection model (`AntiSpoofLiveness`), multi-frame consistency, and frozen-frame checks; because standard cameras lack depth/infrared sensors, borderless high-definition monitor replays or 3D masks can still pose a presentation risk. Built-in cameras are preferred. A supported physical external camera is used only when no usable built-in camera is available and the user confirms its use during enrollment. External cameras go through the same matching, anti-spoofing, login-password, and template-evolution paths as a built-in camera. USB camera identifiers are not cryptographic hardware identities and can be cloned; the in-app confirmation warns about this limitation, and approval can be revoked in System Settings. See [the external-camera security policy](docs/external-camera-security.md) for the trust boundary and device allowlist. Virtual cameras, Continuity Camera, screen-capture sources, unsupported transports, and suspended or disconnected devices are rejected. When signed with a provisioned App ID, RecognizeMe stores keys and your escrowed login password in the SEP-backed Data Protection Keychain (`ThisDeviceOnly`, never synced via iCloud), falling back to code-signature-scoped items in the local login Keychain on unprofiled local builds. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
 
 ## Common Known Issues
 

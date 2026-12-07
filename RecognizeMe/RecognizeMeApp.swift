@@ -475,6 +475,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 Task { await agent.removeEnrolledTemplate(userID: uid) }
             }
 
+        case .revokeExternalCameraApproval:
+            return await agent.revokeExternalCameraApproval()
+
         case .rollbackEvolution:
             if let rawUserID, let uid = UUID(uuidString: rawUserID) {
                 Task { await agent.rollbackEvolvedTemplateToOriginal(userID: uid) }

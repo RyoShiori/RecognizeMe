@@ -279,6 +279,40 @@ private struct FaceRecognitionSectionView: View {
                 isOn: $model.templateEvolutionEnabledSetting
             )
 
+            LabeledContent {
+                if model.status?.approvedExternalCamera != nil {
+                    Button(L10n.string("pane.password.removeButton"), role: .destructive) {
+                        model.revokeExternalCameraApproval()
+                    }
+                    .fixedSize()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.string("pane.face.externalCameraApproval"))
+                    if let approvedCamera = model.status?.approvedExternalCamera {
+                        Text(approvedCamera.localizedName)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let manufacturer = approvedCamera.manufacturer,
+                           manufacturer != approvedCamera.localizedName {
+                            Text(manufacturer)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !approvedCamera.modelID.isEmpty,
+                           approvedCamera.modelID != approvedCamera.localizedName,
+                           approvedCamera.modelID != approvedCamera.manufacturer {
+                            Text(approvedCamera.modelID)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
             if !model.dynamicFaces.isEmpty {
                 ForEach(model.dynamicFaces) { face in
                     LabeledContent {

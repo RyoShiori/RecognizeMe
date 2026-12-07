@@ -115,42 +115,88 @@ final class FaceCaptureEngine {
             return
         }
 
-        let plan = CameraDeviceSelector.selectionPlan(
-            builtInUniqueID: cameraCandidates.builtIn?.uniqueID,
-            externalUniqueID: cameraCandidates.external?.uniqueID,
+        let confirmExternal: (@MainActor @Sendable (EngineCameraDeviceBox) async -> Bool)?
+        if let confirmExternalCamera {
+            confirmExternal = { [weak self] candidate in
+                guard let self else { return false }
+                let disconnectObserver = NotificationCenter.default.addObserver(
+                    forName: AVCaptureDevice.wasDisconnectedNotification,
+                    object: candidate.device,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.generationBox.current() == startGen else { return }
+                        self.emit(.externalCameraDisconnected)
+                    }
+                }
+                let accepted = await confirmExternalCamera(candidate.device)
+                NotificationCenter.default.removeObserver(disconnectObserver)
+                guard self.generationBox.current() == startGen, !Task.isCancelled else {
+                    return false
+                }
+                return accepted
+            }
+        } else {
+            confirmExternal = nil
+        }
+
+        let selectionQueue = sessionQueue
+        let selection = await EnrollmentCameraSelectionFlow.resolve(
+            candidates: EnrollmentCameraCandidates(
+                builtIn: cameraCandidates.builtIn.map { EngineCameraDeviceBox(device: $0) },
+                external: cameraCandidates.external.map { EngineCameraDeviceBox(device: $0) }
+            ),
             approvedExternalUniqueID: approvedExternalCameraID,
-            allowsConfirmation: true
+            uniqueID: { $0.device.uniqueID },
+            confirmExternal: confirmExternal,
+            revalidate: { requestedUniqueID in
+                await withCheckedContinuation { continuation in
+                    selectionQueue.async {
+                        let builtIn = CameraDeviceSelector.selectBuiltInCamera()
+                        let external = builtIn == nil
+                            ? CameraDeviceSelector.selectExternalCamera(preferredUniqueID: requestedUniqueID)
+                            : nil
+                        continuation.resume(
+                            returning: EnrollmentCameraCandidates(
+                                builtIn: builtIn.map { EngineCameraDeviceBox(device: $0) },
+                                external: external.map { EngineCameraDeviceBox(device: $0) }
+                            )
+                        )
+                    }
+                }
+            }
         )
-        let selectedCamera: EngineCameraDeviceBox
-        switch plan {
-        case .builtIn:
-            guard let builtIn = cameraCandidates.builtIn else {
-                emit(.enrollmentFailed(.cameraUnavailable))
-                return
-            }
-            selectedCamera = EngineCameraDeviceBox(device: builtIn)
-        case .approvedExternal(let uniqueID):
-            guard let external = cameraCandidates.external, external.uniqueID == uniqueID else {
-                emit(.enrollmentFailed(.cameraUnavailable))
-                return
-            }
-            selectedCamera = EngineCameraDeviceBox(device: external)
-        case .confirmationRequired(let uniqueID):
-            guard let external = cameraCandidates.external,
-                  external.uniqueID == uniqueID,
-                  let confirmExternalCamera,
-                  await confirmExternalCamera(external),
-                  CameraDeviceSelector.selectedExternalUniqueID(for: plan, userConfirmed: true) == uniqueID,
-                  generationBox.current() == startGen,
-                  !Task.isCancelled else {
-                emit(.enrollmentFailed(.cameraUnavailable))
-                return
-            }
-            selectedCamera = EngineCameraDeviceBox(device: external)
-        case .unavailable:
-            emit(.enrollmentFailed(.noCameraDetected))
+        guard generationBox.current() == startGen, !Task.isCancelled else {
             return
         }
+
+        let selectedCamera: EngineCameraDeviceBox
+        let selectedExternalCameraID: String?
+        switch selection {
+        case .builtIn(let camera):
+            selectedCamera = camera
+            selectedExternalCameraID = nil
+        case .external(let camera, let uniqueID):
+            selectedCamera = camera
+            selectedExternalCameraID = uniqueID
+        case .cancelled:
+            emit(.enrollmentCancelled)
+            return
+        case .noCamera:
+            emit(.enrollmentFailed(.noCameraDetected))
+            return
+        case .unavailable:
+            emit(.enrollmentFailed(.cameraUnavailable))
+            return
+        }
+        emit(
+            .cameraSelected(
+                CameraDeviceIdentity(
+                    device: selectedCamera.device,
+                    source: selectedCamera.device.deviceType == .builtInWideAngleCamera ? .builtIn : .external
+                )
+            )
+        )
 
         // 3. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision.
         let store = PoseBucketStore(configuration: configuration)
@@ -192,6 +238,19 @@ final class FaceCaptureEngine {
                 }
 
                 let device = selectedCamera.device
+                let deviceIsUsable: Bool
+                if device.deviceType == .builtInWideAngleCamera {
+                    deviceIsUsable = CameraDeviceSelector.isUsableBuiltInCamera(device)
+                } else if let selectedExternalCameraID {
+                    deviceIsUsable = CameraDeviceSelector.isUsableExternalCamera(device)
+                        && device.uniqueID == selectedExternalCameraID
+                } else {
+                    deviceIsUsable = false
+                }
+                guard deviceIsUsable else {
+                    continuation.resume(returning: .failure(.cameraUnavailable))
+                    return
+                }
 
                 let newSession = AVCaptureSession()
                 newSession.beginConfiguration()

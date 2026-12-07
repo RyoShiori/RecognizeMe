@@ -10,8 +10,8 @@
 //    S2. RecognizeMeSecureFileIO enforces `0700` on pre-existing `0755` directories, writes `0600`
 //        files atomically without `0644` exposure, rejects symlinked directories, and
 //        RecognizeMeSecureMemory scrubs writable `CFData` + Swift `Data` buffers.
-//    S3. CameraDeviceSelector prioritizes built-in cameras, requires explicit per-device approval
-//        for physical external cameras, and rejects virtual / Continuity cameras.
+//    S3. CameraDeviceSelector enforces the physical-camera allowlist, while the enrollment camera
+//        selection flow covers built-in priority, explicit consent, cancellation, and revalidation.
 //    S4. FeedbackArbiter fails closed (`.lowCaptureQuality`) when Vision `captureQuality` is `nil`.
 //
 
@@ -39,6 +39,34 @@ private nonisolated final class LockedFlagBox: @unchecked Sendable {
     var isLocked = false
     var isUIShown = false
     var isScreenSaver = false
+}
+
+private nonisolated struct TestCameraCandidate: Sendable {
+    let uniqueID: String
+}
+
+private nonisolated final class CameraSelectionFlowProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var confirmationCount = 0
+    private var revalidationCount = 0
+
+    func recordConfirmation() {
+        lock.lock()
+        confirmationCount += 1
+        lock.unlock()
+    }
+
+    func recordRevalidation() {
+        lock.lock()
+        revalidationCount += 1
+        lock.unlock()
+    }
+
+    func counts() -> (confirmations: Int, revalidations: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (confirmationCount, revalidationCount)
+    }
 }
 
 @MainActor
@@ -136,10 +164,6 @@ private nonisolated func testS2SecureFileIOAndMemoryScrubbing(tempRoot: URL) thr
 }
 
 private nonisolated func testS3CameraSelectorAlignment() throws {
-    let lockCam = CameraDeviceSelector.selectLockScreenCamera()
-    let enrollCam = CameraDeviceSelector.selectDefaultCamera()
-    try check(lockCam?.uniqueID == enrollCam?.uniqueID, "Enrollment and lock-screen camera selection diverged")
-
     let builtInPlan = CameraDeviceSelector.selectionPlan(
         builtInUniqueID: "built-in-id",
         externalUniqueID: "uvc-id",
@@ -191,23 +215,83 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         "Lock-screen policy must use the exact previously approved camera"
     )
 
+    let confirmedExternal = CameraDeviceIdentity(
+        uniqueID: "external-uvc-01",
+        localizedName: "USB camera",
+        modelID: "UVC model",
+        source: .external
+    )
+    var consentFlow = ExternalCameraConsentFlow()
+    consentFlow.recordSelection(confirmedExternal)
+    try check(
+        consentFlow.approvalIdentity(enrollmentSucceeded: true) == nil,
+        "External camera selection without explicit consent must not create approval"
+    )
+    consentFlow.confirm(confirmedExternal)
+    try check(
+        consentFlow.approvalIdentity(enrollmentSucceeded: false) == nil,
+        "Cancelled or failed enrollment must not create external camera approval"
+    )
+    try check(
+        consentFlow.approvalIdentity(enrollmentSucceeded: true) == confirmedExternal,
+        "Approval may be committed only after confirmed external enrollment succeeds"
+    )
+    consentFlow.recordSelection(
+        CameraDeviceIdentity(
+            uniqueID: "built-in-id",
+            localizedName: "Built-in camera",
+            modelID: "Mac camera",
+            source: .builtIn
+        )
+    )
+    try check(
+        consentFlow.approvalIdentity(enrollmentSucceeded: true) == nil,
+        "A built-in camera selected after consent must not persist external approval"
+    )
+
     let physicalUVCAllowed = CameraDeviceSelector.isUsableExternalCamera(
         deviceType: .external,
         isConnected: true,
         isSuspended: false,
         transportType: 0x75736220,
-        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        plugInBundleID: "com.apple.cmio.uvcassistantextension",
+        hasValidPluginSignature: true,
         modelID: "UVC Webcam",
         localizedName: "Logitech Webcam"
     )
     try check(physicalUVCAllowed, "Physical third-party UVC camera backed by Apple's CMIO plug-in must be eligible")
+    try check(
+        CameraDeviceSelector.hasValidExternalPlugInSignature(bundleID: "com.apple.cmio.uvcassistantextension"),
+        "The installed Apple UVC Assistant extension must pass its code-signing requirement"
+    )
+    try check(
+        CameraDeviceSelector.isUsableExternalCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            modelID: "Apple Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        ),
+        "Apple external-display UVC cameras must remain eligible after explicit approval"
+    )
+    try check(
+        !CameraDeviceSelector.isAllowedExternalPlugIn(
+            bundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidAppleSignature: false
+        ),
+        "The UVC extension identifier alone is not sufficient without Apple signature validation"
+    )
 
     let virtualCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
         deviceType: .external,
         isConnected: true,
         isSuspended: false,
         transportType: 0x76697274,
-        plugInBundleID: "com.apple.cmio.DAL.VirtualCamera",
+        plugInBundleID: "com.apple.cmio.uvcassistantextension",
+        hasValidPluginSignature: true,
         modelID: "Virtual Camera",
         localizedName: "Virtual Camera"
     )
@@ -219,6 +303,7 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         isSuspended: false,
         transportType: 0,
         plugInBundleID: "com.apple.cmio.ContinuityCaptureAgent",
+        hasValidPluginSignature: false,
         modelID: "Continuity Camera",
         localizedName: "iPhone Camera"
     )
@@ -230,17 +315,19 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         isSuspended: false,
         transportType: 0x75736220,
         plugInBundleID: "com.example.virtualcamera",
+        hasValidPluginSignature: false,
         modelID: "External Camera",
         localizedName: "External Camera"
     )
-    try check(!thirdPartyCMIOAllowed, "Third-party CMIO plug-ins must remain rejected")
+    try check(!thirdPartyCMIOAllowed, "Non-allowlisted third-party CMIO plug-ins must remain rejected")
 
     let suspendedCameraAllowed = CameraDeviceSelector.isUsableExternalCamera(
         deviceType: .external,
         isConnected: true,
         isSuspended: true,
         transportType: 0x75736220,
-        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        plugInBundleID: "com.apple.cmio.uvcassistantextension",
+        hasValidPluginSignature: true,
         modelID: "UVC Webcam",
         localizedName: "USB Webcam"
     )
@@ -251,11 +338,54 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         isConnected: false,
         isSuspended: false,
         transportType: 0x75736220,
-        plugInBundleID: "com.apple.cmio.DAL.UVC",
+        plugInBundleID: "com.apple.cmio.uvcassistantextension",
+        hasValidPluginSignature: true,
         modelID: "UVC Webcam",
         localizedName: "USB Webcam"
     )
     try check(!disconnectedCameraAllowed, "Disconnected external cameras must be rejected")
+
+    for bypassBundleID in [
+        "com.apple.cmio.DAL.iOSScreenCapture",
+        "com.apple.cmio.videodriverkithostextension",
+        "com.apple.cmio.DAL.VDC-4",
+        "com.apple.cmio.ContinuityCaptureAgent",
+    ] {
+        try check(
+            !CameraDeviceSelector.isAllowedExternalPlugIn(
+                bundleID: bypassBundleID,
+                hasValidAppleSignature: true
+            ),
+            "Known virtual/screen-capture CMIO identifier \(bypassBundleID) must not be allowlisted"
+        )
+        try check(
+            !CameraDeviceSelector.isUsableExternalCamera(
+                deviceType: .external,
+                isConnected: true,
+                isSuspended: false,
+                transportType: 0x75736220,
+                plugInBundleID: bypassBundleID,
+                hasValidPluginSignature: true,
+                modelID: "External Camera",
+                localizedName: "External Camera"
+            ),
+            "Known virtual/screen-capture CMIO identifier \(bypassBundleID) must be rejected"
+        )
+    }
+
+    try check(
+        !CameraDeviceSelector.isUsableExternalCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x77696669,
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            modelID: "Wireless Camera",
+            localizedName: "Wireless Camera"
+        ),
+        "Non-physical wireless transport must be rejected"
+    )
 
     let discovery = AVCaptureDevice.DiscoverySession(
         deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
@@ -272,7 +402,163 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
             try check(!CameraDeviceSelector.isUsableExternalCamera(dev), "Continuity Camera device must be rejected")
         }
     }
-    print("[PASS] S3: built-in priority, external consent, UVC eligibility & virtual-camera rejection verified.")
+    print("[PASS] S3: built-in priority, external consent, signed physical UVC allowlist & virtual-camera rejection verified.")
+}
+
+@MainActor
+private func testS3EnrollmentCameraSelectionFlow() async throws {
+    func resolve(
+        initial: EnrollmentCameraCandidates<TestCameraCandidate>,
+        approvedID: String? = nil,
+        userAccepted: Bool = true,
+        revalidated: EnrollmentCameraCandidates<TestCameraCandidate>,
+        probe: CameraSelectionFlowProbe
+    ) async -> EnrollmentCameraSelection<TestCameraCandidate> {
+        await EnrollmentCameraSelectionFlow.resolve(
+            candidates: initial,
+            approvedExternalUniqueID: approvedID,
+            uniqueID: { $0.uniqueID },
+            confirmExternal: { _ in
+                probe.recordConfirmation()
+                return userAccepted
+            },
+            revalidate: { _ in
+                probe.recordRevalidation()
+                return revalidated
+            }
+        )
+    }
+
+    let builtIn = TestCameraCandidate(uniqueID: "built-in-id")
+    let external = TestCameraCandidate(uniqueID: "external-uvc-id")
+
+    let builtInProbe = CameraSelectionFlowProbe()
+    let builtInSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: builtIn, external: external),
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: nil),
+        probe: builtInProbe
+    )
+    guard case .builtIn(let selectedBuiltIn) = builtInSelection else {
+        throw CoreSecurityTestError.failed("Engine selection flow did not prefer the available built-in camera")
+    }
+    try check(selectedBuiltIn.uniqueID == builtIn.uniqueID, "Built-in selection returned the wrong device")
+    let builtInCounts = builtInProbe.counts()
+    try check(
+        builtInCounts.confirmations == 0 && builtInCounts.revalidations == 0,
+        "Built-in camera selection must not prompt or re-enumerate"
+    )
+
+    let acceptedProbe = CameraSelectionFlowProbe()
+    let acceptedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        probe: acceptedProbe
+    )
+    guard case .external(let acceptedCamera, let acceptedID) = acceptedSelection else {
+        throw CoreSecurityTestError.failed("Accepted external camera was not selected by the engine flow")
+    }
+    try check(
+        acceptedCamera.uniqueID == external.uniqueID && acceptedID == external.uniqueID,
+        "Accepted external selection must retain the revalidated camera identity"
+    )
+    let acceptedCounts = acceptedProbe.counts()
+    try check(
+        acceptedCounts.confirmations == 1 && acceptedCounts.revalidations == 1,
+        "External camera must be confirmed once and revalidated after confirmation"
+    )
+
+    let rejectedProbe = CameraSelectionFlowProbe()
+    let rejectedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        userAccepted: false,
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        probe: rejectedProbe
+    )
+    guard case .cancelled = rejectedSelection else {
+        throw CoreSecurityTestError.failed("Declined external-camera consent must cancel enrollment")
+    }
+    let rejectedCounts = rejectedProbe.counts()
+    try check(
+        rejectedCounts.confirmations == 1 && rejectedCounts.revalidations == 0,
+        "Declined consent must not re-enumerate or select an external camera"
+    )
+
+    let noConfirmationSelection = await EnrollmentCameraSelectionFlow.resolve(
+        candidates: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        approvedExternalUniqueID: nil,
+        uniqueID: { $0.uniqueID },
+        confirmExternal: nil,
+        revalidate: { _ in
+            EnrollmentCameraCandidates(builtIn: nil, external: external)
+        }
+    )
+    guard case .unavailable = noConfirmationSelection else {
+        throw CoreSecurityTestError.failed("Unapproved external camera without a consent handler must fail closed")
+    }
+
+    let noCameraProbe = CameraSelectionFlowProbe()
+    let noCameraSelection = await resolve(
+        initial: EnrollmentCameraCandidates<TestCameraCandidate>(builtIn: nil, external: nil),
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: nil),
+        probe: noCameraProbe
+    )
+    guard case .noCamera = noCameraSelection else {
+        throw CoreSecurityTestError.failed("An empty discovery result must report no camera")
+    }
+
+    let removedProbe = CameraSelectionFlowProbe()
+    let removedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: nil),
+        probe: removedProbe
+    )
+    guard case .unavailable = removedSelection else {
+        throw CoreSecurityTestError.failed("An external camera removed during consent must fail unavailable")
+    }
+
+    let replacementCamera = TestCameraCandidate(uniqueID: "different-uvc-id")
+    let replacedProbe = CameraSelectionFlowProbe()
+    let replacedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: replacementCamera),
+        probe: replacedProbe
+    )
+    guard case .unavailable = replacedSelection else {
+        throw CoreSecurityTestError.failed("A different external device after consent must not be selected")
+    }
+
+    let builtInAppearedProbe = CameraSelectionFlowProbe()
+    let builtInAppearedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        revalidated: EnrollmentCameraCandidates(builtIn: builtIn, external: nil),
+        probe: builtInAppearedProbe
+    )
+    guard case .builtIn(let lateBuiltIn) = builtInAppearedSelection else {
+        throw CoreSecurityTestError.failed("A built-in camera appearing during consent must take priority")
+    }
+    try check(lateBuiltIn.uniqueID == builtIn.uniqueID, "Revalidation returned the wrong newly available built-in camera")
+
+    let approvedProbe = CameraSelectionFlowProbe()
+    let approvedSelection = await resolve(
+        initial: EnrollmentCameraCandidates(builtIn: nil, external: external),
+        approvedID: external.uniqueID,
+        revalidated: EnrollmentCameraCandidates(builtIn: nil, external: nil),
+        probe: approvedProbe
+    )
+    guard case .external(let previouslyApprovedCamera, let previouslyApprovedID) = approvedSelection else {
+        throw CoreSecurityTestError.failed("Previously approved external camera was not selected")
+    }
+    try check(
+        previouslyApprovedCamera.uniqueID == external.uniqueID && previouslyApprovedID == external.uniqueID,
+        "Previously approved external selection must preserve its approved identity"
+    )
+    let approvedCounts = approvedProbe.counts()
+    try check(
+        approvedCounts.confirmations == 0 && approvedCounts.revalidations == 0,
+        "Previously approved camera must not prompt during enrollment"
+    )
+
+    print("[PASS] S3b: engine enrollment selection, consent cancellation, and post-consent revalidation verified.")
 }
 
 private nonisolated func testS4FeedbackArbiterFailClosedQuality() throws {
@@ -300,7 +586,8 @@ private nonisolated func testS4FeedbackArbiterFailClosedQuality() throws {
 
 @main
 struct VerifyCoreSecurityMain {
-    static func main() {
+    @MainActor
+    static func main() async {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("recognizeme-core-sec-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -310,6 +597,7 @@ struct VerifyCoreSecurityMain {
             try testS1SessionMonitorSpoofResistance()
             try testS2SecureFileIOAndMemoryScrubbing(tempRoot: tempRoot)
             try testS3CameraSelectorAlignment()
+            try await testS3EnrollmentCameraSelectionFlow()
             try testS4FeedbackArbiterFailClosedQuality()
             print("\nALL CORE SECURITY VERIFICATION CHECKS PASSED (S1-S4).")
         } catch {

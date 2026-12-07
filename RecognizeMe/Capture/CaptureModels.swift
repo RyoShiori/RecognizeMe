@@ -18,6 +18,9 @@ enum EnrollmentFlowStep: Equatable, Sendable {
     /// Page 1 tutorial (`.welcome` or `.howToSetUp`). Notch retracted; camera never initialized.
     case tutorial(TutorialPage)
 
+    /// External-camera consent is in the app window before the camera session or preview is opened.
+    case confirmingExternalCamera
+
     /// Active enrollment in the expanded Notch Black Panel; App window stays open, dimmed & frozen.
     case capturing
 
@@ -581,20 +584,16 @@ enum CaptureStrings {
         L10n.string("camera.external.confirm.message", localeOverride: language)
     }
 
+    static func externalCameraSecurityWarning(language: AppLocaleOverride? = nil) -> String {
+        L10n.string("camera.external.confirm.securityWarning", localeOverride: language)
+    }
+
     static func externalCameraUseButton(language: AppLocaleOverride? = nil) -> String {
         L10n.string("camera.external.confirm.use", localeOverride: language)
     }
 
-    static func externalCameraContinueButton(language: AppLocaleOverride? = nil) -> String {
-        L10n.string("setup.common.continueButton", localeOverride: language)
-    }
-
     static func externalCameraCancelButton(language: AppLocaleOverride? = nil) -> String {
-        L10n.string("camera.external.confirm.cancel", localeOverride: language)
-    }
-
-    static func externalCameraApprovalSaveError(language: AppLocaleOverride? = nil) -> String {
-        L10n.string("camera.external.approval.saveError", localeOverride: language)
+        L10n.string("enroll.action.cancel", localeOverride: language)
     }
 
     static func tryAgainButtonTitle(language: AppLocaleOverride? = nil) -> String {
