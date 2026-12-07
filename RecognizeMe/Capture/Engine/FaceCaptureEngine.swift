@@ -81,7 +81,10 @@ final class FaceCaptureEngine {
     /// Requests camera permission (never called during Page 1 Tutorial), configures the single
     /// shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer` off `@MainActor`, starts
     /// Vision face/pose/quality/bucket ingestion, and starts the 120 s overall enrollment timer.
-    func start() async {
+    func start(
+        approvedExternalCameraID: String? = nil,
+        confirmExternalCamera: (@MainActor (AVCaptureDevice) async -> Bool)? = nil
+    ) async {
         stop(clearRetainedSamples: true)
 
         let startGen = generationBox.current()
@@ -96,8 +99,60 @@ final class FaceCaptureEngine {
             return
         }
 
-        // 2. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision
-        //    on `videoQueue` in parallel with CMIO camera discovery & sensor spin-up.
+        // 2. Prefer the built-in camera. External cameras require an explicit user decision unless
+        //    this exact device was approved previously for lock-screen authentication.
+        let genBox = self.generationBox
+        let cameraCandidates = await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                let builtIn = CameraDeviceSelector.selectBuiltInCamera()
+                let external = builtIn == nil
+                    ? CameraDeviceSelector.selectExternalCamera(preferredUniqueID: approvedExternalCameraID)
+                    : nil
+                continuation.resume(returning: EngineCameraCandidatesBox(builtIn: builtIn, external: external))
+            }
+        }
+        guard generationBox.current() == startGen, !Task.isCancelled else {
+            return
+        }
+
+        let plan = CameraDeviceSelector.selectionPlan(
+            builtInUniqueID: cameraCandidates.builtIn?.uniqueID,
+            externalUniqueID: cameraCandidates.external?.uniqueID,
+            approvedExternalUniqueID: approvedExternalCameraID,
+            allowsConfirmation: true
+        )
+        let selectedCamera: EngineCameraDeviceBox
+        switch plan {
+        case .builtIn:
+            guard let builtIn = cameraCandidates.builtIn else {
+                emit(.enrollmentFailed(.cameraUnavailable))
+                return
+            }
+            selectedCamera = EngineCameraDeviceBox(device: builtIn)
+        case .approvedExternal(let uniqueID):
+            guard let external = cameraCandidates.external, external.uniqueID == uniqueID else {
+                emit(.enrollmentFailed(.cameraUnavailable))
+                return
+            }
+            selectedCamera = EngineCameraDeviceBox(device: external)
+        case .confirmationRequired(let uniqueID):
+            guard let external = cameraCandidates.external,
+                  external.uniqueID == uniqueID,
+                  let confirmExternalCamera,
+                  await confirmExternalCamera(external),
+                  CameraDeviceSelector.selectedExternalUniqueID(for: plan, userConfirmed: true) == uniqueID,
+                  generationBox.current() == startGen,
+                  !Task.isCancelled else {
+                emit(.enrollmentFailed(.cameraUnavailable))
+                return
+            }
+            selectedCamera = EngineCameraDeviceBox(device: external)
+        case .unavailable:
+            emit(.enrollmentFailed(.noCameraDetected))
+            return
+        }
+
+        // 3. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision.
         let store = PoseBucketStore(configuration: configuration)
         self.retainedStore = store
 
@@ -126,9 +181,8 @@ final class FaceCaptureEngine {
             newWorker.warmUpIfNeeded()
         }
 
-        // 3. Configure single shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer`
+        // 4. Configure single shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer`
         //    strictly off `@MainActor` on `sessionQueue`.
-        let genBox = self.generationBox
         let captureVideoQueue = self.videoQueue
         let configResult: Result<EngineConfiguredSessionBox, EnrollmentFailureReason> = await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -137,10 +191,7 @@ final class FaceCaptureEngine {
                     return
                 }
 
-                guard let device = Self.selectCameraDeviceOffMain() else {
-                    continuation.resume(returning: .failure(.cameraUnavailable))
-                    return
-                }
+                let device = selectedCamera.device
 
                 let newSession = AVCaptureSession()
                 newSession.beginConfiguration()
@@ -244,7 +295,7 @@ final class FaceCaptureEngine {
         emit(.previewLayerReady(configured.previewLayer))
         emit(.targetBucketChanged(.center))
 
-        // 4. Observe runtime session errors.
+        // 5. Observe runtime session errors.
         runtimeErrorObserver = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification,
             object: configured.session,
@@ -257,10 +308,10 @@ final class FaceCaptureEngine {
             }
         }
 
-        // 5. Start the 120.0 s overall enrollment timeout.
+        // 6. Start the 120.0 s overall enrollment timeout.
         startOverallTimeoutTimer(generation: startGen)
 
-        // 6. Start `AVCaptureSession` off `@MainActor`.
+        // 7. Start `AVCaptureSession` off `@MainActor`.
         let sessionBox = EngineSessionBox(session: configured.session)
         let started: Bool = await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -471,12 +522,6 @@ final class FaceCaptureEngine {
         }
     }
 
-    /// Runs strictly on `sessionQueue`: prefers the built-in MacBook FaceTime camera directly
-    /// to avoid external/Continuity enumeration latency when a built-in sensor exists.
-    private nonisolated static func selectCameraDeviceOffMain() -> AVCaptureDevice? {
-        CameraDeviceSelector.selectDefaultCamera()
-    }
-
     /// Selects native 1920x1080 `420v` 30 fps format,
     /// with fallback to native 1280x720 `420v` 30 fps on 720p cameras.
     private nonisolated static func selectOptimalFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
@@ -539,6 +584,15 @@ private nonisolated struct EngineSessionBox: @unchecked Sendable {
 
 private nonisolated struct EnginePreviewLayerBox: @unchecked Sendable {
     let layer: AVCaptureVideoPreviewLayer?
+}
+
+private nonisolated struct EngineCameraCandidatesBox: @unchecked Sendable {
+    let builtIn: AVCaptureDevice?
+    let external: AVCaptureDevice?
+}
+
+private nonisolated struct EngineCameraDeviceBox: @unchecked Sendable {
+    let device: AVCaptureDevice
 }
 
 private nonisolated struct EngineConfiguredSessionBox: @unchecked Sendable {

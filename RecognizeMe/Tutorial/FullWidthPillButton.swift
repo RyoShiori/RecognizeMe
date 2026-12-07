@@ -11,6 +11,7 @@ import SwiftUI
 struct FullWidthPillButton: View {
     let title: String
     let isProminent: Bool
+    var prominentColor: Color? = nil
     let action: () -> Void
 
     var body: some View {
@@ -21,6 +22,7 @@ struct FullWidthPillButton: View {
                 }
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.capsule)
+                .tint(prominentColor ?? .accentColor)
             } else {
                 Button(action: action) {
                     labelView
@@ -32,7 +34,12 @@ struct FullWidthPillButton: View {
             Button(action: action) {
                 labelView
             }
-            .buttonStyle(LegacyFullWidthPillButtonStyle(isProminent: isProminent))
+            .buttonStyle(
+                LegacyFullWidthPillButtonStyle(
+                    isProminent: isProminent,
+                    prominentColor: prominentColor ?? .accentColor
+                )
+            )
         }
     }
 
@@ -50,6 +57,7 @@ struct FullWidthPillButton: View {
 
 private struct LegacyFullWidthPillButtonStyle: ButtonStyle {
     let isProminent: Bool
+    let prominentColor: Color
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
@@ -69,7 +77,7 @@ private struct LegacyFullWidthPillButtonStyle: ButtonStyle {
     private func backgroundShape(isPressed: Bool) -> some View {
         if isProminent {
             Capsule()
-                .fill(Color.accentColor)
+                .fill(prominentColor)
                 .overlay(
                     Capsule()
                         .fill(Color.black.opacity(isPressed ? 0.15 : 0.0))

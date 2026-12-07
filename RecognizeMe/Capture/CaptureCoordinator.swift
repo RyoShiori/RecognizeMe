@@ -40,6 +40,9 @@ final class CaptureCoordinator {
     var previewLayer: AVCaptureVideoPreviewLayer? = nil
     var hasLiveCameraFrame: Bool = false
     var notchMetrics: NotchPanelMetrics = .resolve(for: nil)
+    var isExternalCameraConfirmationPresented = false
+    var isSavingExternalCameraApproval = false
+    var externalCameraApprovalSaveFailed = false
 
     /// True only when running an explicit `RECOGNIZEME_DEMO_SCENARIO` without a live camera feed.
     var showsSimulatedCameraBackdrop: Bool = false
@@ -66,6 +69,9 @@ final class CaptureCoordinator {
     @ObservationIgnored var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var keyDownMonitor: Any?
     @ObservationIgnored private var savingStartedAt: CFAbsoluteTime?
+    @ObservationIgnored private var externalCameraConfirmationContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var externalCameraConfirmationRequestID: UUID?
+    @ObservationIgnored private var externalCameraUniqueID: String?
 
     // MARK: - Init
 
@@ -149,8 +155,9 @@ final class CaptureCoordinator {
             ?? NSScreen.screens.first
         notchMetrics = NotchPanelMetrics.resolve(for: targetScreen)
 
-        // Reset capture visual & bucket state before expansion.
+        // Reset capture visual & bucket state before camera startup.
         showsSimulatedCameraBackdrop = false
+        previewLayer = nil
         hasLiveCameraFrame = false
         phase = .initializing
         ringStage = .initial
@@ -163,9 +170,6 @@ final class CaptureCoordinator {
         // Dim & freeze the App window in Waiting State (never hidden or closed).
         step = .capturing
         installCancelKeyMonitor()
-
-        // Show & smoothly expand the Notch Black Panel anchored to the MacBook notch / top bezel.
-        presentAndExpandNotchPanel(runID: runID)
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -181,8 +185,70 @@ final class CaptureCoordinator {
             }
             self.captureEngine = engine
 
-            await engine.start()
+            let approvedExternalCameraID = RecognizeMeSettingsStore.loadSettings().approvedExternalCameraID
+            await engine.start(
+                approvedExternalCameraID: approvedExternalCameraID,
+                confirmExternalCamera: { [weak self] device in
+                    guard let self else { return false }
+                    return await self.confirmExternalCameraUse(device)
+                }
+            )
         }
+    }
+
+    private func confirmExternalCameraUse(_ device: AVCaptureDevice) async -> Bool {
+        guard externalCameraConfirmationContinuation == nil else {
+            return false
+        }
+
+        return await withCheckedContinuation { continuation in
+            externalCameraConfirmationRequestID = UUID()
+            externalCameraUniqueID = device.uniqueID
+            externalCameraApprovalSaveFailed = false
+            externalCameraConfirmationContinuation = continuation
+            isExternalCameraConfirmationPresented = true
+        }
+    }
+
+    func approveExternalCameraUse() {
+        guard externalCameraConfirmationContinuation != nil,
+              !isSavingExternalCameraApproval,
+              let requestID = externalCameraConfirmationRequestID else {
+            return
+        }
+
+        let externalCameraID = externalCameraUniqueID
+        guard let externalCameraID else { return }
+        isSavingExternalCameraApproval = true
+        Task { @MainActor [weak self] in
+            let didSaveApproval = await Task.detached(priority: .utility) {
+                var settings = RecognizeMeSettingsStore.loadSettings()
+                settings.approvedExternalCameraID = externalCameraID
+                return RecognizeMeSettingsStore.saveSettings(settings)
+            }.value
+            guard let self, self.externalCameraConfirmationRequestID == requestID else { return }
+            self.isSavingExternalCameraApproval = false
+            guard didSaveApproval else {
+                self.externalCameraApprovalSaveFailed = true
+                return
+            }
+            self.finishExternalCameraConfirmation(accepted: true)
+        }
+    }
+
+    func rejectExternalCameraUse() {
+        finishExternalCameraConfirmation(accepted: false)
+    }
+
+    private func finishExternalCameraConfirmation(accepted: Bool) {
+        guard let continuation = externalCameraConfirmationContinuation else { return }
+        externalCameraConfirmationContinuation = nil
+        externalCameraConfirmationRequestID = nil
+        externalCameraUniqueID = nil
+        isExternalCameraConfirmationPresented = false
+        isSavingExternalCameraApproval = false
+        externalCameraApprovalSaveFailed = false
+        continuation.resume(returning: accepted)
     }
 
     /// Cancels active enrollment (e.g. via Esc key or `⌘.` during capture): stops camera,
@@ -262,7 +328,9 @@ final class CaptureCoordinator {
 
         switch event {
         case .previewLayerReady(let layer):
+            // External-camera consent is completed before the engine configures and exposes its preview layer.
             previewLayer = layer
+            presentAndExpandNotchPanel(runID: runID)
 
         case .firstFrameRendered:
             hasLiveCameraFrame = true
@@ -532,6 +600,7 @@ final class CaptureCoordinator {
     }
 
     private func cancelTasksAndMonitors() {
+        finishExternalCameraConfirmation(accepted: false)
         lifecycleTask?.cancel()
         lifecycleTask = nil
         removeCancelKeyMonitor()
