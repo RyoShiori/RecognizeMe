@@ -20,6 +20,7 @@
 //    T10. VisionLockScreenFacePresenceDetector smoke test on blank frame
 //
 
+import AppKit
 import CoreGraphics
 import CoreML
 import CryptoKit
@@ -3130,6 +3131,174 @@ private struct UnlockGateVerificationRunner {
                     "T25 CaptureCoordinator Fewer-Angles Approval Persistence, Disconnect (.noCameraDetected, <100ms), Cancellation & Keychain Failure Template Rollback",
                     fewerAnglesOK && disconnectOK && preDisconnectOK && cancelTaskOK && freshRollbackOK && replaceRollbackOK,
                     "fewerAngles=\(fewerAnglesOK) (survivedTimeout=\(consentSurvivedTimeout),refresh=\(refreshCallbacks)) disconnect=\(disconnectOK) (ms=\(String(format: "%.1f", disconnectElapsedMs))) preDisc=\(preDisconnectOK) cancelTask=\(cancelTaskOK) freshRollback=\(freshRollbackOK) replaceRollback=\(replaceRollbackOK)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T26: Non-Immediate "Require Password After Display Off" Lid Close +
+            //      Immediate Lid Open MUST NOT Activate Lock-Screen State or Trigger
+            //      False Manual-Unlock Lockout Reset
+            // ---------------------------------------------------------------------
+            do {
+                nonisolated final class WakeGraceStateBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var _state: CGSessionLockState = .unlocked
+                    private var _uiConfirmed = false
+                    private var _nowEpoch: TimeInterval = 1_750_000_000.80
+
+                    var state: CGSessionLockState {
+                        get { lock.withLock { _state } }
+                        set { lock.withLock { _state = newValue } }
+                    }
+                    var uiConfirmed: Bool {
+                        get { lock.withLock { _uiConfirmed } }
+                        set { lock.withLock { _uiConfirmed = newValue } }
+                    }
+                    var nowEpoch: TimeInterval {
+                        get { lock.withLock { _nowEpoch } }
+                        set { lock.withLock { _nowEpoch = newValue } }
+                    }
+                }
+
+                let graceTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-wake-grace-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: graceTmp) }
+                let graceLogURL = graceTmp.appendingPathComponent("wake-grace-events.jsonl")
+
+                let graceBox = WakeGraceStateBox()
+                let graceMonitor = LockScreenSessionMonitor(
+                    lockDebounce: 0.01,
+                    unlockDebounce: 0.01,
+                    deferInitialQuery: true,
+                    sessionLockStateProvider: { graceBox.state },
+                    lockUIShowingProvider: { graceBox.uiConfirmed },
+                    confirmedLockUIShowingProvider: { graceBox.uiConfirmed },
+                    screenSaverRunningProvider: { false },
+                    wallClockEpochProvider: { graceBox.nowEpoch }
+                )
+
+                // Seed adjudicator into `.lockedOut(.reauthTimeout)` (timeout=2700s with no manual auth yet)
+                // so any spurious `handleScreenUnlocked()` call would falsely clear lockout!
+                let graceAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: InMemoryLockoutStore(),
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-GRACE|audit:950" }
+                )
+                let graceAgent = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        maxFailedAttempts: 5,
+                        attemptTimeoutSeconds: 120.0,
+                        reauthTimeoutSeconds: 2700.0,
+                        eventLogURL: graceLogURL
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 2700.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: graceAdj),
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
+                    sessionMonitor: graceMonitor,
+                    legacyKeychainMigrationHandler: { .alreadyCompleted }
+                )
+                var onUnlockedCallbackCount = 0
+                graceAgent.onScreenUnlocked = {
+                    onUnlockedCallbackCount += 1
+                }
+
+                graceAgent.start()
+                await graceAgent.waitForStartupReady()
+                let lockedOutBeforeLidClose = (await graceAdj.syncState() == .lockedOut(reason: .reauthTimeout))
+
+                // 1. User closes MacBook lid with "Require password after 5 minutes":
+                //    display sleeps, loginwindow sets CGSSessionScreenIsLocked=true & CGSSessionScreenLockedTime=now+300.
+                let wsnc = NSWorkspace.shared.notificationCenter
+                let dnc = DistributedNotificationCenter.default()
+                wsnc.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+                graceBox.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_750_000_300.0)
+                graceBox.uiConfirmed = false
+                dnc.postNotificationName(Notification.Name("com.apple.screenIsLocked"), object: nil, userInfo: nil, deliverImmediately: true)
+                try? await Task.sleep(for: .milliseconds(50))
+
+                let unlockedWhileClosedInGrace = (!graceAgent.isScreenLocked && graceAgent.phase == .standbyUnlocked)
+
+                // 2. User immediately opens MacBook lid 1.5 s later while CGSSessionScreenIsLocked is still true!
+                graceBox.nowEpoch = 1_750_000_002.30
+                wsnc.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+                try? await Task.sleep(for: .milliseconds(50))
+
+                let unlockedAfterImmediateOpen = (!graceAgent.isScreenLocked && graceAgent.phase == .standbyUnlocked)
+
+                // 3. loginwindow finishes `No_Lock_UI_Shown` and clears CGSSessionScreenIsLocked + posts screenIsUnlocked.
+                graceBox.state = .unlocked
+                dnc.postNotificationName(Notification.Name("com.apple.screenIsUnlocked"), object: nil, userInfo: nil, deliverImmediately: true)
+                try? await Task.sleep(for: .milliseconds(60))
+
+                let lockoutPreservedAfterGraceOpen = (await graceAdj.syncState() == .lockedOut(reason: .reauthTimeout))
+                let zeroFalseUnlockCallbacks = (onUnlockedCallbackCount == 0)
+
+                // 4. Now close lid again, wait PAST the 5-minute grace period, and open lid -> MUST activate!
+                graceBox.nowEpoch = 1_750_001_000.80
+                wsnc.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+                graceBox.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_750_001_300.0)
+                graceBox.uiConfirmed = false
+                graceMonitor.recalibrateNow()
+                let stillUnlockedBeforeExpiry = !graceAgent.isScreenLocked
+
+                graceBox.nowEpoch = 1_750_001_310.00 // 10 s past 5-minute grace deadline
+                graceBox.uiConfirmed = true
+                wsnc.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+                try? await Task.sleep(for: .milliseconds(80))
+
+                let lockedAfterGraceExpiredWake = graceAgent.isScreenLocked
+
+                // 5. Post-unlock Lock UI teardown shield hold (`isSessionLocked == false`, `isLockUIShown == true`):
+                //    a wake arriving while Lock UI is still fading out MUST NOT restart a lock cycle!
+                wsnc.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+                graceBox.state = .unlocked
+                graceBox.uiConfirmed = true // Lock UI still briefly tearing down after unlock
+                wsnc.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+                try? await Task.sleep(for: .milliseconds(60))
+                let shieldHoldSnapshotOK = (!graceMonitor.snapshot.isSessionLocked && graceMonitor.snapshot.isLockUIShown)
+
+                graceAgent.stop()
+
+                // Inspect flushed audit log: zero false lock/manual-unlock events during step 1-3,
+                // exactly ONE `wakePassthrough` lock cycle during step 4, and ZERO extra cycle during step 5.
+                var graceLogText = ""
+                for _ in 0..<40 {
+                    if let content = try? String(contentsOf: graceLogURL, encoding: .utf8),
+                       content.contains("lock_cycle_begin") {
+                        graceLogText = content
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let lockCycleBeginCount = graceLogText.components(separatedBy: "\"event\":\"lock_cycle_begin\"").count - 1
+                let noDeferredSleepLock = !graceLogText.contains("\"event\":\"lock_detected_while_display_asleep\"")
+                let noFalseManualUnlock = !graceLogText.contains("\"event\":\"unlocked_manually\"")
+                let expiredWakeUsedPassthrough = graceLogText.contains("gateMode=wakePassthrough")
+
+                check(
+                    "T26 Non-Immediate Password Grace Period & Post-Unlock Shield-Hold Wake Guard",
+                    lockedOutBeforeLidClose
+                        && unlockedWhileClosedInGrace
+                        && unlockedAfterImmediateOpen
+                        && lockoutPreservedAfterGraceOpen
+                        && zeroFalseUnlockCallbacks
+                        && stillUnlockedBeforeExpiry
+                        && lockedAfterGraceExpiredWake
+                        && shieldHoldSnapshotOK
+                        && lockCycleBeginCount == 1
+                        && noDeferredSleepLock
+                        && noFalseManualUnlock
+                        && expiredWakeUsedPassthrough,
+                    "preLockout=\(lockedOutBeforeLidClose) closedGrace=\(unlockedWhileClosedInGrace) openGrace=\(unlockedAfterImmediateOpen) preserved=\(lockoutPreservedAfterGraceOpen) unlockCb=\(onUnlockedCallbackCount) preExp=\(stillUnlockedBeforeExpiry) postExp=\(lockedAfterGraceExpiredWake) shieldHold=\(shieldHoldSnapshotOK) cycles=\(lockCycleBeginCount) noSleepDef=\(noDeferredSleepLock) noFalseManual=\(noFalseManualUnlock) passthrough=\(expiredWakeUsedPassthrough)"
                 )
             }
         }

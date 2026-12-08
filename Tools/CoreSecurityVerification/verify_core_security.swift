@@ -129,6 +129,213 @@ private func testS1SessionMonitorSpoofResistance() throws {
     print("[PASS] S1: LockScreenSessionMonitor spoof resistance & WindowServer anchoring verified.")
 }
 
+private nonisolated final class MutableSessionLockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _state: CGSessionLockState = .unlocked
+    private var _uiConfirmed: Bool = false
+    private var _screenSaver: Bool = false
+    private var _nowEpoch: TimeInterval = 1_700_000_000.0
+
+    var state: CGSessionLockState {
+        get { lock.withLock { _state } }
+        set { lock.withLock { _state = newValue } }
+    }
+
+    var uiConfirmed: Bool {
+        get { lock.withLock { _uiConfirmed } }
+        set { lock.withLock { _uiConfirmed = newValue } }
+    }
+
+    var screenSaver: Bool {
+        get { lock.withLock { _screenSaver } }
+        set { lock.withLock { _screenSaver = newValue } }
+    }
+
+    var nowEpoch: TimeInterval {
+        get { lock.withLock { _nowEpoch } }
+        set { lock.withLock { _nowEpoch = newValue } }
+    }
+}
+
+@MainActor
+private func testS1bSessionMonitorNonImmediateGracePeriod() throws {
+    // 1. Pure `evaluateSessionLocked` truth table.
+    let t0: TimeInterval = 1_700_000_000.90
+    try check(
+        !LockScreenSessionMonitor.evaluateSessionLocked(
+            state: .unlocked,
+            nowEpoch: t0,
+            confirmedLockUIShowing: { false }
+        ),
+        "Unlocked state must evaluate to false"
+    )
+    try check(
+        LockScreenSessionMonitor.evaluateSessionLocked(
+            state: CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: floor(t0)),
+            nowEpoch: t0,
+            confirmedLockUIShowing: { false }
+        ),
+        "Immediate / manual lock (lockedTime <= now) must evaluate to true"
+    )
+    try check(
+        !LockScreenSessionMonitor.evaluateSessionLocked(
+            state: CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: floor(t0) + 5.0),
+            nowEpoch: t0 + 1.0,
+            confirmedLockUIShowing: { false }
+        ),
+        "5-second grace period (now < lockedTime) must evaluate to false"
+    )
+    try check(
+        !LockScreenSessionMonitor.evaluateSessionLocked(
+            state: CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: floor(t0) + Double(Int32.max)),
+            nowEpoch: t0 + 7_200.0,
+            confirmedLockUIShowing: { false }
+        ),
+        "'Never' (INT_MAX) delay must remain false even hours after sleep"
+    )
+    try check(
+        LockScreenSessionMonitor.evaluateSessionLocked(
+            state: CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: floor(t0) + 300.0),
+            nowEpoch: t0 + 1.0,
+            confirmedLockUIShowing: { true }
+        ),
+        "Confirmed Lock UI (screenLockUIIsShowing == 1) must override future lockedTime (NTP skew / manual escalation)"
+    )
+    try check(
+        LockScreenSessionMonitor.evaluateSessionLocked(
+            state: CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: nil),
+            nowEpoch: t0,
+            confirmedLockUIShowing: { false }
+        ),
+        "Missing CGSSessionScreenLockedTime must fall back cleanly to raw CGSSessionScreenIsLocked"
+    )
+
+    // 2. Stateful lid-close + immediate lid-open under non-immediate setting (5 min delay):
+    //    `loginwindow` sets CGSSessionScreenIsLocked=true + future CGSSessionScreenLockedTime + posts screenIsLocked,
+    //    then lid immediately opens before loginwindow clears CGSSessionScreenIsLocked (No_Lock_UI_Shown).
+    let box = MutableSessionLockBox()
+    box.nowEpoch = 1_700_001_000.90
+    let monitor = LockScreenSessionMonitor(
+        lockDebounce: 0.01,
+        unlockDebounce: 0.01,
+        sessionLockStateProvider: { box.state },
+        lockUIShowingProvider: { box.uiConfirmed },
+        confirmedLockUIShowingProvider: { box.uiConfirmed },
+        screenSaverRunningProvider: { box.screenSaver },
+        wallClockEpochProvider: { box.nowEpoch }
+    )
+    var emissions: [LockScreenSessionSnapshot] = []
+    monitor.onChange = { emissions.append($0) }
+    monitor.start()
+    defer { monitor.stop() }
+
+    let dnc = DistributedNotificationCenter.default()
+
+    // Lid closes with 5-minute password delay -> CGSSessionScreenIsLocked=true, lockedTime=now+300, UI=false.
+    box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_700_001_300.0)
+    box.uiConfirmed = false
+    dnc.postNotificationName(Notification.Name("com.apple.screenIsLocked"), object: nil, userInfo: nil, deliverImmediately: true)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Delayed lock at lid close must not present lock state")
+
+    // Lid opens immediately 1.5 s later while CGSSessionScreenIsLocked is still briefly true.
+    box.nowEpoch = 1_700_001_002.40
+    monitor.recalibrateForWake()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Immediate lid open inside grace period must not present lock state")
+
+    // loginwindow finishes `nullKeybagUnlockForScreenLock` -> `No_Lock_UI_Shown` -> clears CGSSessionScreenIsLocked.
+    box.state = .unlocked
+    dnc.postNotificationName(Notification.Name("com.apple.screenIsUnlocked"), object: nil, userInfo: nil, deliverImmediately: true)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    try check(!monitor.snapshot.shouldPresentLockIsland && emissions.isEmpty, "Immediate lid-open in grace period must produce zero lock/unlock transitions: \(emissions)")
+
+    // 3. `tv_usec` 1-second truncation boundary race (5 s setting, closed at .90 -> lockedTime=2005.0, opened at 2005.30 = 4.4 s).
+    box.nowEpoch = 1_700_002_000.90
+    box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_700_002_005.0)
+    box.uiConfirmed = false
+    monitor.recalibrateNow()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "5 s delayed lock must stay unlocked at onset")
+
+    box.nowEpoch = 1_700_002_005.30 // Past truncated 2005.0, still < 2006.0 Keybag deadline!
+    monitor.recalibrateForWake()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Wake inside 1 s tv_usec truncation boundary with Lock UI down must stay unlocked")
+
+    box.state = .unlocked
+    monitor.recalibrateNow()
+    try check(emissions.isEmpty, "Boundary-grace wake that cleared must produce zero transitions: \(emissions)")
+
+    // 4. Fast lid-slam boundary wake where Keybag DID lock -> Lock UI shown flips monitor immediately.
+    box.nowEpoch = 1_700_003_005.20
+    box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_700_003_005.0)
+    box.uiConfirmed = false
+    monitor.recalibrateForWake()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Unseen-before-sleep boundary wake with Lock UI down must defer until Lock UI or slack passes")
+
+    box.uiConfirmed = true
+    monitor.recalibrateNow()
+    try check(
+        monitor.snapshot.isSessionLocked && monitor.snapshot.isLockUIShown,
+        "Confirmed Lock UI must transition immediately to locked even inside boundary window"
+    )
+
+    // Clean unlock reset.
+    box.state = .unlocked
+    box.uiConfirmed = false
+    monitor.recalibrateNow()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Unlock after confirmed lock failed")
+
+    // 5. Wake AFTER grace period expired (`now >= lockedTime + 1.0`) -> activates immediately on wake!
+    box.nowEpoch = 1_700_004_000.90
+    box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: 1_700_004_005.0)
+    box.uiConfirmed = false
+    monitor.recalibrateNow()
+    try check(!monitor.snapshot.shouldPresentLockIsland, "Pre-sleep delayed lock must stay unlocked before grace expires")
+
+    box.nowEpoch = 1_700_004_012.00
+    monitor.recalibrateForWake()
+    try check(
+        monitor.snapshot.isSessionLocked && monitor.snapshot.shouldPresentLockIsland,
+        "Wake after grace period expired must immediately activate lock state"
+    )
+
+    // Clean unlock reset.
+    box.state = .unlocked
+    box.uiConfirmed = false
+    monitor.recalibrateNow()
+
+    // 6. Awake ScreenSaver grace-period expiry timer: transitions automatically once deadline + slack elapses.
+    let realTimeBox = MutableSessionLockBox()
+    realTimeBox.state = .unlocked
+    realTimeBox.uiConfirmed = false
+    realTimeBox.screenSaver = true
+    let timerMonitor = LockScreenSessionMonitor(
+        lockDebounce: 0.01,
+        unlockDebounce: 0.01,
+        deferInitialQuery: true,
+        sessionLockStateProvider: { realTimeBox.state },
+        lockUIShowingProvider: { realTimeBox.uiConfirmed },
+        confirmedLockUIShowingProvider: { realTimeBox.uiConfirmed },
+        screenSaverRunningProvider: { realTimeBox.screenSaver },
+        wallClockEpochProvider: { Date().timeIntervalSince1970 }
+    )
+    timerMonitor.start()
+    defer { timerMonitor.stop() }
+    // ScreenSaver enters non-immediate grace with `CGSSessionScreenLockedTime` in the future (+0.10 s).
+    realTimeBox.state = CGSessionLockState(
+        rawScreenIsLocked: true,
+        screenLockedTimeEpoch: Date().timeIntervalSince1970 + 0.10
+    )
+    timerMonitor.recalibrateNow()
+    try check(!timerMonitor.snapshot.shouldPresentLockIsland, "Awake grace session must stay unlocked before expiry")
+    RunLoop.main.run(until: Date().addingTimeInterval(LockScreenSessionMonitor.delayedLockBoundarySlackSeconds + 0.30))
+    try check(
+        timerMonitor.snapshot.isSessionLocked && timerMonitor.snapshot.isScreenSaverActive,
+        "One-shot grace-expiry timer must transition awake screensaver into locked state once grace elapses"
+    )
+
+    print("[PASS] S1b: LockScreenSessionMonitor non-immediate password grace-period & wake-boundary filtering verified.")
+}
+
 private nonisolated func testS2SecureFileIOAndMemoryScrubbing(tempRoot: URL) throws {
     // 1. Pre-create a directory with loose `0755` permissions and verify `ensurePrivateDirectory` tightens it to `0700`.
     let looseDir = tempRoot.appendingPathComponent("loose_dir", isDirectory: true)
@@ -1523,6 +1730,7 @@ struct VerifyCoreSecurityMain {
 
             let xcstringsPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : nil
             try testS1SessionMonitorSpoofResistance()
+            try testS1bSessionMonitorNonImmediateGracePeriod()
             try testS2SecureFileIOAndMemoryScrubbing(tempRoot: tempRoot)
             try testS3CameraSelectorAlignment()
             try await testS3EnrollmentCameraSelectionFlow()

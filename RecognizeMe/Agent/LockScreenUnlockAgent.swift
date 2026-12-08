@@ -2384,8 +2384,6 @@ final class LockScreenUnlockAgent {
 
     private func handleWakeNotification(isDisplayWake: Bool) {
         guard isRunning, startupPolicyState.isReady else { return }
-        let now = CACurrentMediaTime()
-        lastSleepWakeMediaTime = now
 
         if isDisplayWake {
             isDisplayAsleep = false
@@ -2396,8 +2394,9 @@ final class LockScreenUnlockAgent {
             isDisplayAsleep = false
         }
 
-        let stillLocked = LockScreenSessionMonitor.queryCGSessionIsLocked()
-        guard stillLocked else { return }
+        lastSleepWakeMediaTime = CACurrentMediaTime()
+        sessionMonitor.recalibrateForWake()
+        guard sessionMonitor.snapshot.isSessionLocked else { return }
 
         if displayPausedForSleep {
             displayPausedForSleep = false
@@ -2406,7 +2405,7 @@ final class LockScreenUnlockAgent {
             lastSleepWakeMediaTime = nil
             beginLockScreenUnlockCycle(
                 trigger: isDisplayWake ? "display_wake_while_locked" : "system_wake_while_locked",
-                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowingAssumingLocked(),
+                lockUIShownInitially: sessionMonitor.snapshot.isLockUIShown,
                 alreadyLockedOnWake: true,
                 gateEntryMode: .wakePassthrough
             )
@@ -2417,7 +2416,7 @@ final class LockScreenUnlockAgent {
             lastSleepWakeMediaTime = nil
             beginLockScreenUnlockCycle(
                 trigger: isDisplayWake ? "display_wake_into_lock" : "system_wake_into_lock",
-                lockUIShownInitially: LockScreenSessionMonitor.queryLockUIIsShowingAssumingLocked(),
+                lockUIShownInitially: sessionMonitor.snapshot.isLockUIShown,
                 alreadyLockedOnWake: true,
                 gateEntryMode: .wakePassthrough
             )
