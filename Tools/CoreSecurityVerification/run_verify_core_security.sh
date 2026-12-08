@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Compiles and executes the core security & boundary regression suite (S1-S4).
+# Compiles and executes the core security & boundary regression suite (S1-S7).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,6 +22,9 @@ xcrun swiftc \
     -parse-as-library \
     -target arm64-apple-macos15.0 \
     "$ROOT/RecognizeMeShared/SharedUtilities.swift" \
+    "$ROOT/RecognizeMeShared/AntiSpoofModelManifest.swift" \
+    "$ROOT/RecognizeMeShared/RecognizeMeCommandIPC.swift" \
+    "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \
     "$ROOT/RecognizeMe/Tutorial/TutorialLayoutConstants.swift" \
     "$ROOT/RecognizeMe/Tutorial/TutorialStrings.swift" \
@@ -29,12 +32,17 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Capture/CaptureModels.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/AmbientLightSensorReader.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureTypes.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FaceCropExtractor.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FeedbackArbiter.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/EnrollmentAuditLog.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Models/FacePrintTypes.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Models/FaceAligner.swift" \
+    "$ROOT/RecognizeMe/Agent/DiagnosticLogExporter.swift" \
     "$ROOT/RecognizeMeShared/Localization.swift" \
     "$ROOT/RecognizeMeShared/FaceGlyphPaths.swift" \
     "$ROOT/RecognizeMeShared/UniformCubicBSpline.swift" \
     "$ROOT/Tools/CoreSecurityVerification/verify_core_security.swift" \
     -o "$BIN"
 
-echo "==> Running S1-S4 core security verification suite..."
+echo "==> Running S1-S7 core security & diagnostics verification suite..."
 "$BIN"

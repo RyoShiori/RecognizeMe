@@ -10,7 +10,7 @@
 //    - Circular cutout blur overlay (`VideoPreviewBlurMaskView`-style) + 4-segment circular ring
 //      + completion checkmark inside the ring
 //    - Guidance / feedback text centered directly below the rounded square inside the black panel
-//    - ZERO buttons anywhere inside the black panel (user only turns head; Esc cancels)
+//    - Subtle top-right close button on the preview (hidden on `.saved` & snapshots) alongside Esc/⌘. cancellation
 //
 
 import AppKit
@@ -102,9 +102,21 @@ struct NotchCaptureView: View {
                 }
                 .frame(width: metrics.previewSize, height: metrics.previewSize)
                 .clipShape(RoundedRectangle(cornerRadius: metrics.previewCornerRadius, style: .continuous))
+                .overlay(alignment: .topTrailing) {
+                    if !immediateForSnapshot && contentVisible && coordinator.phase != .saved && !coordinator.isCancellingCapture {
+                        NotchCancelButton(
+                            helpText: CaptureStrings.cancelButtonTitle(language: language),
+                            action: {
+                                coordinator.cancelCapture(source: "notch_close_button")
+                            }
+                        )
+                        .padding(10)
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: metrics.previewCornerRadius, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                        .allowsHitTesting(false)
                 )
 
                 // 2. Guidance / feedback text centered directly below the rounded square inside the black panel.
@@ -139,6 +151,40 @@ struct NotchCaptureView: View {
                 : .easeIn(duration: 0.14),
             value: contentVisible
         )
+    }
+}
+
+// MARK: - Isolated Leaf Cancel Control Inside Notch Preview
+
+private struct NotchCancelButton: View {
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(isHovered ? 0.68 : 0.44))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(isHovered ? 0.34 : 0.18), lineWidth: 0.75)
+                    )
+                    .frame(width: 26, height: 26)
+
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(isHovered ? 0.96 : 0.78))
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 }
 

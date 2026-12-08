@@ -98,8 +98,14 @@ struct ContentView: View {
                 .transition(.opacity)
 
             case .capturing:
-                AppWaitingView(language: coordinator.language)
-                    .transition(.opacity)
+                AppWaitingView(
+                    language: coordinator.language,
+                    canCancel: coordinator.phase != .saved && !coordinator.isCancellingCapture,
+                    onCancel: {
+                        coordinator.cancelCapture(source: "waiting_cancel_button")
+                    }
+                )
+                .transition(.opacity)
 
             case .completed(let usedFewerAngles):
                 EnrollmentCompleteView(

@@ -522,6 +522,22 @@ private struct AboutSectionView: View {
                 onOpen: { model.openAuthorProfile() },
                 onCopyLink: { model.copyLinkToPasteboard(PrefPaneViewModel.authorProfileURL) }
             )
+
+            LabeledContent {
+                Button(L10n.string("pane.about.exportLogsButton")) {
+                    model.exportDiagnosticLogs()
+                }
+                .disabled(model.isPerformingUninstall || model.isExportingDiagnostics)
+                .fixedSize()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.string("pane.about.diagnosticsLabel"))
+                    Text(L10n.string("pane.about.diagnosticsSubtitle"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         } header: {
             Text(L10n.string("pane.about.sectionTitle"))
         } footer: {

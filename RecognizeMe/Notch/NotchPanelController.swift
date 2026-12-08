@@ -3,8 +3,10 @@
 //  NotchPanelController.swift
 //  RecognizeMe
 //
-//  Manages the floating, borderless, non-activating, click-through `NSPanel` anchored flush
-//  under the MacBook physical notch (or screen top-center on non-notch/external displays).
+//  Manages the floating, borderless, non-activating `NSPanel` anchored flush under the
+//  MacBook physical notch (or screen top-center on non-notch/external displays):
+//    - Interactive (with first-mouse click support) while expanded so the top-right close control works even when unfocused
+//    - Automatically switches to mouse-passthrough (`ignoresMouseEvents = true`) while retracted or saving
 //
 
 import AppKit
@@ -18,6 +20,14 @@ private final class NotchFloatingPanel: NSPanel {
     }
 }
 
+/// Ensures single-click button actions inside the non-activating Notch panel fire immediately
+/// even when another application currently owns keyboard focus.
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 @MainActor
 final class NotchPanelController {
     private var panel: NotchFloatingPanel?
@@ -27,14 +37,20 @@ final class NotchPanelController {
         panel?.isVisible ?? false
     }
 
+    func setIgnoresMouseEvents(_ ignored: Bool) {
+        panel?.ignoresMouseEvents = ignored
+    }
+
     func show<Content: View>(
         metrics: NotchPanelMetrics,
+        ignoresMouseEvents: Bool = false,
         @ViewBuilder content: () -> Content
     ) {
         let rootView = content()
 
-        if let existingPanel = panel, let existingHost = hostingView as? NSHostingView<Content> {
+        if let existingPanel = panel, let existingHost = hostingView as? FirstMouseHostingView<Content> {
             existingHost.rootView = rootView
+            existingPanel.ignoresMouseEvents = ignoresMouseEvents
             existingPanel.setFrame(metrics.panelWindowFrame, display: true)
             existingPanel.orderFrontRegardless()
             return
@@ -43,6 +59,7 @@ final class NotchPanelController {
         if let existingPanel = panel {
             let host = makeHostView(rootView: rootView, size: metrics.panelWindowFrame.size)
             existingPanel.contentView = host
+            existingPanel.ignoresMouseEvents = ignoresMouseEvents
             existingPanel.setFrame(metrics.panelWindowFrame, display: true)
             existingPanel.orderFrontRegardless()
             self.hostingView = host
@@ -61,7 +78,7 @@ final class NotchPanelController {
         newPanel.backgroundColor = .clear
         newPanel.isOpaque = false
         newPanel.hasShadow = false
-        newPanel.ignoresMouseEvents = true
+        newPanel.ignoresMouseEvents = ignoresMouseEvents
         newPanel.hidesOnDeactivate = false
         newPanel.isReleasedWhenClosed = false
         newPanel.collectionBehavior = [
@@ -82,8 +99,8 @@ final class NotchPanelController {
         self.hostingView = host
     }
 
-    private func makeHostView<Content: View>(rootView: Content, size: CGSize) -> NSHostingView<Content> {
-        let host = NSHostingView(rootView: rootView)
+    private func makeHostView<Content: View>(rootView: Content, size: CGSize) -> FirstMouseHostingView<Content> {
+        let host = FirstMouseHostingView(rootView: rootView)
         host.sizingOptions = []
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
@@ -93,10 +110,12 @@ final class NotchPanelController {
     }
 
     func orderOut() {
+        panel?.ignoresMouseEvents = true
         panel?.orderOut(nil)
     }
 
     func closeAndRelease() {
+        panel?.ignoresMouseEvents = true
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel?.close()

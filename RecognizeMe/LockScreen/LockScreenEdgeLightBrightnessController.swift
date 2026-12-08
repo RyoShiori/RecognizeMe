@@ -127,6 +127,8 @@ final class LockScreenEdgeLightBrightnessController {
 
     private let driver: any DisplayBrightnessControlling
     private let recoveryLedgerURL: URL?
+    private let monotonicTime: @MainActor () -> TimeInterval
+    private let rampFrameSleep: @MainActor () async -> Void
 
     /// Original pre-boost brightness while Edge Light is actively boosted.
     private var savedBaseline: (displayID: CGDirectDisplayID, brightness: Float)?
@@ -140,16 +142,32 @@ final class LockScreenEdgeLightBrightnessController {
         savedBaseline != nil
     }
 
+    var isRamping: Bool {
+        rampTask != nil
+    }
+
     var savedBrightness: Float? {
         savedBaseline?.brightness
     }
 
+    /// Smoothstep S-curve (`3u^2 - 2u^3`) mapping normalized progress `u` in `[0, 1]` to eased progress.
+    static func smoothstepProgress(_ u: Double) -> Double {
+        let clamped = u.isFinite ? min(1.0, max(0.0, u)) : 1.0
+        return clamped * clamped * (3.0 - 2.0 * clamped)
+    }
+
     init(
         driver: any DisplayBrightnessControlling = SystemDisplayBrightnessDriver(),
-        recoveryLedgerURL: URL? = nil
+        recoveryLedgerURL: URL? = nil,
+        monotonicTime: @escaping @MainActor () -> TimeInterval = { CACurrentMediaTime() },
+        rampFrameSleep: @escaping @MainActor () async -> Void = {
+            try? await Task.sleep(for: .milliseconds(16), tolerance: .milliseconds(1))
+        }
     ) {
         self.driver = driver
         self.recoveryLedgerURL = recoveryLedgerURL
+        self.monotonicTime = monotonicTime
+        self.rampFrameSleep = rampFrameSleep
     }
 
     /// Default production ledger location inside RecognizeMe's private `0700` support directory.
@@ -351,26 +369,39 @@ final class LockScreenEdgeLightBrightnessController {
         let clampedStart = startValue.isFinite ? min(1.0, max(0.0, startValue)) : 0.5
         let clampedEnd = endValue.isFinite ? min(1.0, max(0.0, endValue)) : 0.5
         let totalDuration = max(0.016, duration)
-        let t0 = CACurrentMediaTime()
+        let frameSleep = rampFrameSleep
 
         rampTask = Task { @MainActor [weak self] in
+            var t0: TimeInterval?
             while !Task.isCancelled {
-                guard let self, self.rampGeneration == gen else { return }
-                let elapsed = CACurrentMediaTime() - t0
-                let u = min(1.0, max(0.0, elapsed / totalDuration))
-                // Smoothstep S-curve (`3u^2 - 2u^3`): gentle acceleration and soft landing for dark-adapted eyes.
-                let eased = u * u * (3.0 - 2.0 * u)
-                let value = clampedStart + Float(eased) * (clampedEnd - clampedStart)
-                _ = self.driver.setBrightness(value, for: displayID, smooth: false)
-                if u >= 1.0 {
-                    if clearLedgerOnFinish {
-                        self.pendingRestoreBaseline = nil
-                        self.removeRecoveryLedger()
+                let finished: Bool = {
+                    guard let self, self.rampGeneration == gen else { return true }
+                    let now = self.monotonicTime()
+                    let startTime: TimeInterval
+                    if let existing = t0 {
+                        startTime = existing
+                    } else {
+                        t0 = now
+                        startTime = now
                     }
-                    self.rampTask = nil
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(16))
+                    let elapsed = now - startTime
+                    let u = elapsed.isFinite ? min(1.0, max(0.0, elapsed / totalDuration)) : 1.0
+                    // Smoothstep S-curve (`3u^2 - 2u^3`): gentle acceleration and soft landing for dark-adapted eyes.
+                    let eased = Self.smoothstepProgress(u)
+                    let value = clampedStart + Float(eased) * (clampedEnd - clampedStart)
+                    _ = self.driver.setBrightness(value, for: displayID, smooth: false)
+                    if u >= 1.0 {
+                        if clearLedgerOnFinish {
+                            self.pendingRestoreBaseline = nil
+                            self.removeRecoveryLedger()
+                        }
+                        self.rampTask = nil
+                        return true
+                    }
+                    return false
+                }()
+                if finished { return }
+                await frameSleep()
             }
         }
     }

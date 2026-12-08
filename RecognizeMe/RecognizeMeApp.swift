@@ -16,6 +16,7 @@ import AppKit
 import CoreServices
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - CLI Options & Camera Permission Dispatch Types
 
@@ -51,6 +52,9 @@ private nonisolated struct AgentLaunchOptions: Sendable {
     var openEnrollmentOnLaunch: Bool = false
     var openAddAlternateOnLaunch: Bool = false
     var checkForUpdatesOnLaunch: Bool = false
+    var exportLogsUIOnLaunch: Bool = false
+    var exportLogsCLIOnly: Bool = false
+    var exportLogsOutputPath: String? = nil
     var reenrollUserIDOnLaunch: UUID? = nil
     var reenrollRoleOnLaunch: EnrolledFaceRole? = nil
     var auditSpacesOnly: Bool = false
@@ -102,6 +106,19 @@ private nonisolated struct AgentLaunchOptions: Sendable {
                 opts.openAddAlternateOnLaunch = true
             case "--check-for-updates":
                 opts.checkForUpdatesOnLaunch = true
+            case "--export-logs-ui":
+                opts.exportLogsUIOnLaunch = true
+            case "--export-logs":
+                opts.exportLogsCLIOnly = true
+                if i + 1 < args.count, !args[i + 1].hasPrefix("-") {
+                    opts.exportLogsOutputPath = args[i + 1]
+                    i += 1
+                }
+            case "--output":
+                if i + 1 < args.count, !args[i + 1].hasPrefix("-") {
+                    opts.exportLogsOutputPath = args[i + 1]
+                    i += 1
+                }
             case "--open-reenroll-face":
                 if i + 1 < args.count, let uid = UUID(uuidString: args[i + 1]) {
                     opts.reenrollUserIDOnLaunch = uid
@@ -194,10 +211,13 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private let commandServer = RecognizeMeCommandServer()
     private var distributedObservers: [NSObjectProtocol] = []
+    private var activeExportSavePanel: NSSavePanel?
+    private var isDiagnosticExportRunning: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Accessory (no Dock icon) policy even if launched directly via executable binary.
         NSApp.setActivationPolicy(.accessory)
+        installMinimalMainMenu()
 
         if options.auditSpacesOnly {
             runSpaceAuditCLIAndExit()
@@ -206,6 +226,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         if options.printStatusOnly {
             runStatusCLIAndExit()
+            return
+        }
+
+        if options.exportLogsCLIOnly {
+            runExportLogsCLIAndExit(outputPath: options.exportLogsOutputPath)
             return
         }
 
@@ -274,6 +299,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         let launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
         let hasExplicitLaunchAction = options.checkForUpdatesOnLaunch
+            || options.exportLogsUIOnLaunch
             || options.reenrollUserIDOnLaunch != nil
             || options.openAddAlternateOnLaunch
             || options.openEnrollmentOnLaunch
@@ -283,6 +309,15 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         if options.checkForUpdatesOnLaunch {
             updater.checkForUpdatesFromUser()
+        } else if options.exportLogsUIOnLaunch {
+            // Defer save-panel presentation until initial policy & readiness refresh completes
+            // so `agent-status.json` is never overwritten with an uninitialized cold-start snapshot.
+            Task { @MainActor [weak self] in
+                guard let self, let agent = self.agent else { return }
+                await agent.waitForPolicyReady()
+                await agent.refreshReadinessState()
+                self.presentDiagnosticExportSavePanel()
+            }
         } else if let reenrollUID = options.reenrollUserIDOnLaunch {
             let role = options.reenrollRoleOnLaunch ?? .primary
             openTargetedEnrollmentWindow(target: .replace(userID: reenrollUID, role: role))
@@ -351,11 +386,42 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         sparkleUpdater?.stop()
         commandServer.stop()
         removeDistributedIPCObservers()
-        captureCoordinator?.shutdown()
+        captureCoordinator?.shutdown(reason: "app_terminated")
         #if DEBUG
         step0Controller?.stop()
         #endif
         agent?.stop()
+    }
+
+    /// Installs a minimal invisible menu bar for this `.accessory` app so standard macOS keyboard
+    /// shortcuts (`⌘W` to close the Setup/Enrollment window and `⌘C`/`⌘V`/`⌘A` in password fields)
+    /// always work without exposing `⌘Q` (preventing accidental termination of the resident agent).
+    private func installMinimalMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        appMenuItem.submenu = NSMenu(title: "RecognizeMe")
+        mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     // MARK: - One-Shot Install / Upgrade Version Finalization
@@ -497,6 +563,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         case .checkForUpdates:
             sparkleUpdater?.checkForUpdatesFromUser()
+
+        case .exportDiagnosticLogs:
+            presentDiagnosticExportSavePanel()
 
         case .prepareUninstall:
             setupWindow?.close()
@@ -763,7 +832,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         shakeTask?.cancel()
         shakeTask = nil
         shakeBaseOrigin = nil
-        captureCoordinator?.shutdown()
+        captureCoordinator?.shutdown(reason: "window_closed")
         captureCoordinator = nil
         closingWindow.delegate = nil
         closingWindow.contentViewController = nil
@@ -843,6 +912,142 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         Task { await agent.refreshReadinessState(forcePublish: true) }
+    }
+
+    // MARK: - Diagnostic Log Export (UI Save Panel + Headless CLI)
+
+    private func presentDiagnosticExportSavePanel() {
+        // Never present interactive save dialogs while the screen is locked.
+        if (agent?.isScreenLocked ?? false) || LockScreenSessionMonitor.queryCGSessionIsLocked() {
+            return
+        }
+
+        if let existingPanel = activeExportSavePanel {
+            NSApp.activate(ignoringOtherApps: true)
+            existingPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard !isDiagnosticExportRunning else { return }
+
+        let panel = NSSavePanel()
+        panel.title = L10n.string("export.panel.title")
+        panel.message = L10n.string("export.panel.message")
+        panel.prompt = L10n.string("export.panel.saveButton")
+        panel.nameFieldStringValue = RecognizeMeDiagnosticExporter.defaultArchiveFilename()
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+
+        activeExportSavePanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeExportSavePanel = nil
+                guard response == .OK, let destinationURL = panel.url else { return }
+                await self.performDiagnosticExportToURL(destinationURL, revealInFinder: true)
+            }
+        }
+    }
+
+    private func makeDiagnosticExportOptions(destinationURL: URL) -> DiagnosticExportOptions {
+        let displays = RecognizeMeDiagnosticExporter.captureDisplayDiagnosticsOnMain()
+        let perms = agent?.permissions ?? AgentSystemPermissions()
+        perms.refresh()
+        let permSnapshot = DiagnosticPermissionInfo(
+            cameraAuthorization: perms.cameraState.rawValue,
+            accessibilityTrusted: perms.isAccessibilityTrusted,
+            loginItemState: perms.loginItemState.rawValue
+        )
+        return DiagnosticExportOptions(
+            destinationZipURL: destinationURL,
+            displaysSnapshot: displays,
+            permissionsSnapshot: permSnapshot
+        )
+    }
+
+    private func performDiagnosticExportToURL(_ destinationURL: URL, revealInFinder: Bool) async {
+        guard !isDiagnosticExportRunning else { return }
+        isDiagnosticExportRunning = true
+        defer { isDiagnosticExportRunning = false }
+
+        agent?.publishStatusSnapshot(force: true, synchronous: true)
+        let options = makeDiagnosticExportOptions(destinationURL: destinationURL)
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try RecognizeMeDiagnosticExporter.exportArchive(options: options)
+            }.value
+
+            agent?.recordExternalAuditEvent(
+                event: "diagnostic_logs_exported",
+                detail: "files=\(result.includedFiles.count) bytes=\(result.archiveBytes)"
+            )
+            if revealInFinder,
+               !(agent?.isScreenLocked ?? false),
+               !LockScreenSessionMonitor.queryCGSessionIsLocked() {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.exportedPath)])
+            }
+        } catch {
+            guard !(agent?.isScreenLocked ?? false), !LockScreenSessionMonitor.queryCGSessionIsLocked() else {
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.string("export.error.title")
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: L10n.string("export.error.okButton"))
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    private func runExportLogsCLIAndExit(outputPath: String?) {
+        Task { @MainActor in
+            let destinationURL: URL
+            if let raw = outputPath, !raw.isEmpty {
+                let expanded = NSString(string: raw).expandingTildeInPath
+                var isDir: ObjCBool = false
+                let existsAsDir = FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) && isDir.boolValue
+                if existsAsDir || raw.hasSuffix("/") {
+                    destinationURL = URL(fileURLWithPath: expanded, isDirectory: true)
+                        .appendingPathComponent(RecognizeMeDiagnosticExporter.defaultArchiveFilename())
+                } else {
+                    var url = URL(fileURLWithPath: expanded)
+                    if url.pathExtension.lowercased() != "zip" {
+                        url = url.appendingPathExtension("zip")
+                    }
+                    destinationURL = url
+                }
+            } else {
+                destinationURL = RecognizeMeDiagnosticExporter.defaultDesktopArchiveURL()
+            }
+
+            let exportOptions = makeDiagnosticExportOptions(destinationURL: destinationURL)
+
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try RecognizeMeDiagnosticExporter.exportArchive(options: exportOptions)
+                }.value
+
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                if let data = try? encoder.encode(result),
+                   let json = String(data: data, encoding: .utf8) {
+                    print(json)
+                }
+                fflush(stdout)
+                exit(0)
+            } catch {
+                let payload: [String: String] = ["error": error.localizedDescription]
+                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+                   let json = String(data: data, encoding: .utf8) {
+                    fputs("\(json)\n", stderr)
+                }
+                fflush(stderr)
+                exit(1)
+            }
+        }
     }
 
     // MARK: - CLI Utilities (Zero Secrets)

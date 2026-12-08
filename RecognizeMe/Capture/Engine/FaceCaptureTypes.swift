@@ -557,6 +557,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
     /// Non-nil when `lightingSource == .exifFallback`.
     let alsFallbackReason: ALSFallbackReason?
     let meanLuminance: Double
+    let faceMeanLuminance: Double?
     let activeFeedback: CaptureFeedback?
 
     init(
@@ -574,6 +575,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
         exifEstimatedLux: Double? = nil,
         alsFallbackReason: ALSFallbackReason? = nil,
         meanLuminance: Double,
+        faceMeanLuminance: Double? = nil,
         activeFeedback: CaptureFeedback?
     ) {
         self.timestamp = timestamp
@@ -590,6 +592,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
         self.exifEstimatedLux = exifEstimatedLux
         self.alsFallbackReason = alsFallbackReason
         self.meanLuminance = meanLuminance
+        self.faceMeanLuminance = faceMeanLuminance
         self.activeFeedback = activeFeedback
     }
 }

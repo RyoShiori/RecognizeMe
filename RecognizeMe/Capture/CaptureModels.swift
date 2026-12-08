@@ -41,6 +41,15 @@ nonisolated enum EnrollmentFailureReason: Error, Equatable, Sendable {
     var usesTimeoutTitle: Bool {
         self == .verificationTimeout
     }
+
+    var diagnosticName: String {
+        switch self {
+        case .cameraPermissionDenied: return "cameraPermissionDenied"
+        case .cameraUnavailable: return "cameraUnavailable"
+        case .sessionInterrupted: return "sessionInterrupted"
+        case .verificationTimeout: return "verificationTimeout"
+        }
+    }
 }
 
 // MARK: - Capture Phase & Ring Geometry
@@ -338,6 +347,22 @@ nonisolated enum CaptureFeedback: Int, CaseIterable, Equatable, Hashable, Sendab
     case faceOffCenter = 8
     case faceTooClose = 9
     case faceTooFar = 10
+
+    var diagnosticName: String {
+        switch self {
+        case .lowCaptureQuality: return "lowCaptureQuality"
+        case .eyesClosed: return "eyesClosed"
+        case .extremePose: return "extremePose"
+        case .sceneTooDark: return "sceneTooDark"
+        case .sceneTooBright: return "sceneTooBright"
+        case .noFaceDetected: return "noFaceDetected"
+        case .multipleFacesDetected: return "multipleFacesDetected"
+        case .faceOccluded: return "faceOccluded"
+        case .faceOffCenter: return "faceOffCenter"
+        case .faceTooClose: return "faceTooClose"
+        case .faceTooFar: return "faceTooFar"
+        }
+    }
 }
 
 /// Resolved guidance text rendered below the live preview (`feedback` takes priority over `instruction`).

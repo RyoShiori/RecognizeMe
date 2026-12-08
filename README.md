@@ -129,12 +129,19 @@ You can print a secret-free JSON status snapshot (permissions, enrolled template
 /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --status
 ```
 
-Event, anti-spoofing, template-evolution, and Sparkle update logs are written as JSONL under `~/Library/Application Support/RecognizeMe/`:
+Event, enrollment, anti-spoofing, template-evolution, and Sparkle update logs are written as JSONL under `~/Library/Application Support/RecognizeMe/`:
 
 - `agent-events.jsonl`
+- `enrollment-audit.jsonl`
 - `anti-spoof-audit.jsonl`
 - `template-evolution-audit.jsonl`
 - `update-audit.jsonl`
+
+To bundle all non-sensitive logs, settings, hardware/sensor diagnostics, and recent `ryo.RecognizeMe` unified system logs into a shareable `.zip` archive (excluding `Vault/`, Keychain items, camera images, and home-directory usernames), click **Export Logs…** in **System Settings** > **RecognizeMe**, or run:
+
+```bash
+/Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --export-logs
+```
 
 None of these files record passwords, images, face embeddings, or raw match scores.
 

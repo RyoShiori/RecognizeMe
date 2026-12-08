@@ -110,18 +110,10 @@ struct FirstLaunchSetupWindowView: View {
     @Bindable var setupState: SetupWindowState
     @Bindable var agent: LockScreenUnlockAgent
     @Bindable var coordinator: CaptureCoordinator
-    @Environment(\.colorScheme) private var colorScheme
 
     let onPreferredWindowSizeChange: (NSSize, Bool) -> Void
     let onShakeWindow: () -> Void
     let onCloseWindow: () -> Void
-
-    private var isCapturing: Bool {
-        if case .enrollment = setupState.stage {
-            return coordinator.step == .capturing
-        }
-        return false
-    }
 
     private var stageBackgroundColor: Color {
         switch setupState.stage {
@@ -182,15 +174,6 @@ struct FirstLaunchSetupWindowView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(stageBackgroundColor.ignoresSafeArea())
-        .overlay {
-            if case .enrollment = setupState.stage {
-                Color.black
-                    .opacity(isCapturing ? (colorScheme == .dark ? 0.24 : 0.08) : 0.0)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .animation(.easeInOut(duration: 0.30), value: isCapturing)
-            }
-        }
         .onChange(of: setupState.stage) { _, newStage in
             onPreferredWindowSizeChange(newStage.defaultContentSize, true)
         }
