@@ -300,14 +300,6 @@ private struct FaceRecognitionSectionView: View {
                                 .foregroundStyle(.tertiary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if !approvedCamera.modelID.isEmpty,
-                           approvedCamera.modelID != approvedCamera.localizedName,
-                           approvedCamera.modelID != approvedCamera.manufacturer {
-                            Text(approvedCamera.modelID)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
                 }
             }

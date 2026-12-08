@@ -363,36 +363,6 @@ nonisolated enum CameraDeviceSelector {
     /// Per-process cache for Apple system plug-in code-signature checks (SSV-immutable per boot).
     private static let plugInSignatureValidityCache = Mutex<[String: Bool]>([:])
 
-    static func cmioManufacturer(for uniqueID: String) -> String? {
-        CMIODeviceCatalog.current().manufacturer(for: uniqueID)
-    }
-
-    /// Resolves device manufacturer strictly off `@MainActor` (prefers CMIO property, falls back to `AVCaptureDevice.manufacturer`).
-    static func deviceManufacturer(for device: AVCaptureDevice) -> String? {
-        CMIODeviceCatalog.current().metadata(for: device).manufacturer
-    }
-
-    /// Constructs a `CameraDeviceIdentity` strictly off `@MainActor` (e.g. on `sessionQueue`)
-    /// so CMIO IPC metadata extraction never blocks the main thread.
-    static func makeDeviceIdentity(
-        for device: AVCaptureDevice,
-        source: CameraSourceKind? = nil
-    ) -> CameraDeviceIdentity {
-        let catalog = CMIODeviceCatalog.current()
-        let meta = catalog.metadata(for: device)
-        let resolvedSource: CameraSourceKind
-        if let source {
-            resolvedSource = source
-        } else if device.deviceType == .builtInWideAngleCamera {
-            resolvedSource = .builtIn
-        } else if isUsableAppleDisplayCamera(device, metadata: meta) {
-            resolvedSource = .appleDisplay
-        } else {
-            resolvedSource = .external
-        }
-        return makeDeviceIdentity(for: device, source: resolvedSource, manufacturer: meta.manufacturer)
-    }
-
     private static func makeDeviceIdentity(
         for device: AVCaptureDevice,
         source: CameraSourceKind,
@@ -445,10 +415,6 @@ nonisolated enum CameraDeviceSelector {
         return model.contains("virtual") || name.contains("virtual camera")
     }
 
-    static func isUsableBuiltInCamera(_ device: AVCaptureDevice) -> Bool {
-        isUsableBuiltInCamera(device, catalog: CMIODeviceCatalog.current())
-    }
-
     private static func isUsableBuiltInCamera(
         _ device: AVCaptureDevice,
         catalog: CMIODeviceCatalog
@@ -474,11 +440,6 @@ nonisolated enum CameraDeviceSelector {
     /// Apple first-party external display cameras (e.g. Apple Studio Display, Thunderbolt Display)
     /// that were directly usable via `manufacturer == "Apple Inc."` in v1.3.0 remain exempt from
     /// extra consent/re-enrollment while still enforcing Apple-signed plug-in and non-virtual checks.
-    static func isUsableAppleDisplayCamera(_ device: AVCaptureDevice) -> Bool {
-        let meta = CMIODeviceCatalog.current().metadata(for: device)
-        return isUsableAppleDisplayCamera(device, metadata: meta)
-    }
-
     private static func isUsableAppleDisplayCamera(
         _ device: AVCaptureDevice,
         metadata: CMIODeviceMetadata
@@ -519,16 +480,6 @@ nonisolated enum CameraDeviceSelector {
         }
         return plugInBundleID == "com.apple.cameracaptured"
             || isAllowedExternalPlugIn(bundleID: plugInBundleID, hasValidAppleSignature: hasValidPluginSignature)
-    }
-
-    static func cameraSourceKind(for device: AVCaptureDevice) -> CameraSourceKind {
-        if device.deviceType == .builtInWideAngleCamera {
-            return .builtIn
-        }
-        if isUsableAppleDisplayCamera(device) {
-            return .appleDisplay
-        }
-        return .external
     }
 
     /// External cameras require an Apple-signed physical UVC/display CMIO plug-in and physical transport.
@@ -642,10 +593,6 @@ nonisolated enum CameraDeviceSelector {
         }
     }
 
-    static func selectBuiltInCamera() -> AVCaptureDevice? {
-        selectBuiltInCamera(using: CMIODeviceCatalog.current())
-    }
-
     private static func selectBuiltInCamera(using catalog: CMIODeviceCatalog) -> AVCaptureDevice? {
         if let builtIn = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified),
            isUsableBuiltInCamera(builtIn, catalog: catalog) {
@@ -657,26 +604,6 @@ nonisolated enum CameraDeviceSelector {
             position: .unspecified
         )
         return discovery.devices.first { isUsableBuiltInCamera($0, catalog: catalog) }
-    }
-
-    static func selectAppleDisplayCamera() -> AVCaptureDevice? {
-        let catalog = CMIODeviceCatalog.current()
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.external],
-            mediaType: .video,
-            position: .unspecified
-        )
-        return discovery.devices.first { isUsableAppleDisplayCamera($0, metadata: catalog.metadata(for: $0)) }
-    }
-
-    static func selectExternalCamera(preferredApproval: ExternalCameraMatchIdentity? = nil) -> AVCaptureDevice? {
-        let catalog = CMIODeviceCatalog.current()
-        let (_, externals) = discoverExternalCandidates(using: catalog)
-        if let preferredApproval,
-           let preferred = externals.first(where: { preferredApproval.matches($0.identity.matchIdentity) }) {
-            return preferred.device
-        }
-        return externals.first?.device
     }
 
     /// Single-pass discovery of Apple display and eligible third-party external cameras using one
@@ -849,10 +776,6 @@ nonisolated enum CameraDeviceSelector {
             }
             return candidate.uniqueID == approvedID
         }
-    }
-
-    static func selectLockScreenCamera(approvedExternalCamera: ExternalCameraMatchIdentity? = nil) -> AVCaptureDevice? {
-        selectLockScreenCameraSelection(approvedExternalCamera: approvedExternalCamera)?.device
     }
 
 }
