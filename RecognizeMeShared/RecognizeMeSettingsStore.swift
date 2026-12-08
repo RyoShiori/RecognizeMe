@@ -526,7 +526,7 @@ private nonisolated struct RecognizeMeSettingsDecodeEnvelope: Decodable {
 }
 
 nonisolated enum RecognizeMeSettingsStore {
-    static func loadSettings() -> RecognizeMeSettings {
+    static func loadSettings(stripLegacyFields: Bool = true) -> RecognizeMeSettings {
         let url = RecognizeMeSharedPaths.settingsFileURL
         guard let data = try? Data(contentsOf: url),
               let envelope = try? JSONDecoder().decode(RecognizeMeSettingsDecodeEnvelope.self, from: data) else {
@@ -534,7 +534,7 @@ nonisolated enum RecognizeMeSettingsStore {
         }
         var decoded = envelope.settings
         decoded.sanitize()
-        if envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, notify: false) {
+        if stripLegacyFields, envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, notify: false) {
             NSLog("RecognizeMe: failed to remove legacy external camera approval from settings.json")
         }
         return decoded

@@ -962,8 +962,12 @@ actor UnlockAdjudicator: UnlockAdjudicating {
                 try templateVault.restoreStaticTemplate(previousStatic)
                 staticTemplatesByUserID[userID] = previousStatic
                 let now = nowProvider()
-                try? templateVault.saveConfirmedDynamic(snapshot.previousConfirmed, for: userID, updatedAt: now)
-                try? templateVault.saveInferredDynamic(snapshot.previousInferred, for: userID, updatedAt: now)
+                if !snapshot.previousConfirmed.isEmpty {
+                    try? templateVault.saveConfirmedDynamic(snapshot.previousConfirmed, for: userID, updatedAt: now)
+                }
+                if !snapshot.previousInferred.isEmpty {
+                    try? templateVault.saveInferredDynamic(snapshot.previousInferred, for: userID, updatedAt: now)
+                }
                 confirmedDynamicByUserID[userID] = snapshot.previousConfirmed
                 inferredDynamicByUserID[userID] = snapshot.previousInferred
                 clearDirtyDynamicPersistKeys(for: userID)

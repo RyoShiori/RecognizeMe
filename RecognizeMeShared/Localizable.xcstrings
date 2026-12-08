@@ -539,13 +539,13 @@
         "en-AU" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "External camera detected"
+            "value" : "External Camera Detected"
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "External camera detected"
+            "value" : "External Camera Detected"
           }
         },
         "es" : {
@@ -1274,13 +1274,13 @@
         "en-AU" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No camera found"
+            "value" : "No Camera Found"
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No camera found"
+            "value" : "No Camera Found"
           }
         },
         "es" : {

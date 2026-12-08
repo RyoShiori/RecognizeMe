@@ -440,6 +440,13 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
     func delete() -> OSStatus {
         let dpStatus = backend.delete(service: service, account: account, dataProtection: true)
         let legacyStatus = backend.delete(service: service, account: account, dataProtection: false)
+        // Never allow a legacy cleanup success to mask a real Data Protection Keychain delete failure.
+        let dpHardFailure = dpStatus != errSecSuccess
+            && dpStatus != errSecItemNotFound
+            && dpStatus != errSecMissingEntitlement
+        if dpHardFailure {
+            return dpStatus
+        }
         if dpStatus == errSecSuccess || legacyStatus == errSecSuccess {
             return errSecSuccess
         }

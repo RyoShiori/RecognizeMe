@@ -105,9 +105,9 @@ final class FaceCaptureEngine {
         //    (matching uniqueID, modelID, and manufacturer) was previously approved.
         //    All CMIO device metadata extraction runs strictly off `@MainActor` on `sessionQueue`.
         let genBox = self.generationBox
-        let cameraCandidates: EnrollmentCameraCandidates<EngineCameraDeviceBox> = await withCheckedContinuation { continuation in
+        let cameraCandidates: EnrollmentCameraCandidates<CameraDeviceSelection> = await withCheckedContinuation { continuation in
             sessionQueue.async {
-                let candidates = Self.discoverEnrollmentCandidatesOffMain(
+                let candidates = CameraDeviceSelector.discoverEnrollmentCandidates(
                     preferredExternalApproval: approvedExternalCamera
                 )
                 continuation.resume(returning: candidates)
@@ -117,7 +117,7 @@ final class FaceCaptureEngine {
             return
         }
 
-        let confirmExternal: (@MainActor @Sendable (EngineCameraDeviceBox) async -> Bool)?
+        let confirmExternal: (@MainActor @Sendable (CameraDeviceSelection) async -> Bool)?
         if let confirmExternalCamera {
             confirmExternal = { [weak self] candidate in
                 guard let self else { return false }
@@ -157,7 +157,7 @@ final class FaceCaptureEngine {
             revalidate: { requestedIdentity in
                 await withCheckedContinuation { continuation in
                     selectionQueue.async {
-                        let current = Self.discoverEnrollmentCandidatesOffMain(
+                        let current = CameraDeviceSelector.discoverEnrollmentCandidates(
                             preferredExternalApproval: requestedIdentity
                         )
                         continuation.resume(returning: current)
@@ -169,7 +169,7 @@ final class FaceCaptureEngine {
             return
         }
 
-        let selectedCamera: EngineCameraDeviceBox
+        let selectedCamera: CameraDeviceSelection
         let selectedExternalMatchIdentity: ExternalCameraMatchIdentity?
         switch selection {
         case .builtIn(let camera), .appleDisplay(let camera):
@@ -230,25 +230,11 @@ final class FaceCaptureEngine {
                 }
 
                 let device = selectedCamera.device
-                let deviceIsUsable: Bool
-                switch selectedCamera.identity.source {
-                case .builtIn:
-                    deviceIsUsable = CameraDeviceSelector.isUsableBuiltInCamera(device)
-                case .appleDisplay:
-                    deviceIsUsable = CameraDeviceSelector.isUsableAppleDisplayCamera(device)
-                case .external:
-                    if let expectedIdentity = selectedExternalMatchIdentity {
-                        deviceIsUsable = CameraDeviceSelector.isUsableExternalCamera(device)
-                            && expectedIdentity.matches(
-                                uniqueID: device.uniqueID,
-                                modelID: device.modelID,
-                                manufacturer: CameraDeviceSelector.deviceManufacturer(for: device)
-                            )
-                    } else {
-                        deviceIsUsable = false
-                    }
-                }
-                guard deviceIsUsable else {
+                guard CameraDeviceSelector.revalidateSelectedDevice(
+                    device,
+                    expectedSource: selectedCamera.identity.source,
+                    expectedExternalIdentity: selectedExternalMatchIdentity
+                ) else {
                     continuation.resume(returning: .failure(.cameraUnavailable))
                     return
                 }
@@ -256,26 +242,8 @@ final class FaceCaptureEngine {
                 let newSession = AVCaptureSession()
                 newSession.beginConfiguration()
 
-                // Target 1080p (`hd1920x1080`, native `420v`, `<= 30 fps`);
-                // fall back gracefully to 720p / `.high` on cameras that do not advertise 1080p.
-                let preferredFormat = Self.selectOptimalFormat(for: device)
-                if let fmt = preferredFormat {
-                    let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-                    if dims.width >= 1920 && newSession.canSetSessionPreset(.hd1920x1080) {
-                        newSession.sessionPreset = .hd1920x1080
-                    } else if newSession.canSetSessionPreset(.hd1280x720) {
-                        newSession.sessionPreset = .hd1280x720
-                    } else if newSession.canSetSessionPreset(.high) {
-                        newSession.sessionPreset = .high
-                    }
-                } else if newSession.canSetSessionPreset(.hd1920x1080) {
-                    newSession.sessionPreset = .hd1920x1080
-                } else if newSession.canSetSessionPreset(.hd1280x720) {
-                    newSession.sessionPreset = .hd1280x720
-                } else if newSession.canSetSessionPreset(.high) {
-                    newSession.sessionPreset = .high
-                }
-
+                // Attach `AVCaptureDeviceInput` BEFORE negotiating `sessionPreset` so `canSetSessionPreset`
+                // checks against the actual device's formats (critical for non-1080p/non-720p UVC webcams).
                 do {
                     let input = try AVCaptureDeviceInput(device: device)
                     guard newSession.canAddInput(input) else {
@@ -288,6 +256,30 @@ final class FaceCaptureEngine {
                     newSession.commitConfiguration()
                     continuation.resume(returning: .failure(.cameraUnavailable))
                     return
+                }
+
+                // Target 1080p (`hd1920x1080`, native `420v`, `<= 30 fps`);
+                // fall back gracefully to 720p / `.high` / `.medium` on cameras with smaller native formats.
+                let preferredFormat = Self.selectOptimalFormat(for: device)
+                if let fmt = preferredFormat {
+                    let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                    if dims.width >= 1920 && newSession.canSetSessionPreset(.hd1920x1080) {
+                        newSession.sessionPreset = .hd1920x1080
+                    } else if newSession.canSetSessionPreset(.hd1280x720) {
+                        newSession.sessionPreset = .hd1280x720
+                    } else if newSession.canSetSessionPreset(.high) {
+                        newSession.sessionPreset = .high
+                    } else if newSession.canSetSessionPreset(.medium) {
+                        newSession.sessionPreset = .medium
+                    }
+                } else if newSession.canSetSessionPreset(.hd1920x1080) {
+                    newSession.sessionPreset = .hd1920x1080
+                } else if newSession.canSetSessionPreset(.hd1280x720) {
+                    newSession.sessionPreset = .hd1280x720
+                } else if newSession.canSetSessionPreset(.high) {
+                    newSession.sessionPreset = .high
+                } else if newSession.canSetSessionPreset(.medium) {
+                    newSession.sessionPreset = .medium
                 }
 
                 let videoOutput = AVCaptureVideoDataOutput()
@@ -591,38 +583,6 @@ final class FaceCaptureEngine {
 
     // MARK: - Camera Authorization & Off-Main 1080p Format Selection
 
-    private nonisolated static func discoverEnrollmentCandidatesOffMain(
-        preferredExternalApproval: ExternalCameraMatchIdentity?
-    ) -> EnrollmentCameraCandidates<EngineCameraDeviceBox> {
-        let builtInDevice = CameraDeviceSelector.selectBuiltInCamera()
-        let appleDisplayDevice = builtInDevice == nil
-            ? CameraDeviceSelector.selectAppleDisplayCamera()
-            : nil
-        let externalDevice = (builtInDevice == nil && appleDisplayDevice == nil)
-            ? CameraDeviceSelector.selectExternalCamera(preferredApproval: preferredExternalApproval)
-            : nil
-        return EnrollmentCameraCandidates(
-            builtIn: builtInDevice.map {
-                EngineCameraDeviceBox(
-                    device: $0,
-                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .builtIn)
-                )
-            },
-            appleDisplay: appleDisplayDevice.map {
-                EngineCameraDeviceBox(
-                    device: $0,
-                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .appleDisplay)
-                )
-            },
-            external: externalDevice.map {
-                EngineCameraDeviceBox(
-                    device: $0,
-                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .external)
-                )
-            }
-        )
-    }
-
     private func ensureCameraAuthorization() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -698,11 +658,6 @@ private nonisolated struct EngineSessionBox: @unchecked Sendable {
 
 private nonisolated struct EnginePreviewLayerBox: @unchecked Sendable {
     let layer: AVCaptureVideoPreviewLayer?
-}
-
-private nonisolated struct EngineCameraDeviceBox: @unchecked Sendable {
-    let device: AVCaptureDevice
-    let identity: CameraDeviceIdentity
 }
 
 private nonisolated struct EngineConfiguredSessionBox: @unchecked Sendable {

@@ -45,6 +45,7 @@ final class PrefPaneViewModel {
     )
     var statusBannerMessage: String? = nil
     private(set) var isPerformingUninstall: Bool = false
+    private(set) var isRevokingExternalCameraApproval: Bool = false
     var pendingConfirmation: PrefPaneConfirmation? = nil
 
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
@@ -324,6 +325,7 @@ final class PrefPaneViewModel {
 
     func deactivate() {
         isActive = false
+        isRevokingExternalCameraApproval = false
         pendingConfirmation = nil
         stopObserving()
     }
@@ -619,6 +621,8 @@ final class PrefPaneViewModel {
     }
 
     func revokeExternalCameraApproval() {
+        guard !isRevokingExternalCameraApproval else { return }
+        isRevokingExternalCameraApproval = true
         statusBannerMessage = nil
         let command = RecognizeMeIPC.Command.revokeExternalCameraApproval
 
@@ -632,8 +636,13 @@ final class PrefPaneViewModel {
             lastReportedPath: status?.appBundlePath
         ) { [weak self] launched in
             Task { @MainActor [weak self] in
-                guard let self, self.isActive else { return }
+                guard let self else { return }
+                guard self.isActive else {
+                    self.isRevokingExternalCameraApproval = false
+                    return
+                }
                 guard launched else {
+                    self.isRevokingExternalCameraApproval = false
                     self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
                     return
                 }
@@ -648,15 +657,19 @@ final class PrefPaneViewModel {
     ) {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.isRevokingExternalCameraApproval = false }
             let attempts = retryUntilConnected ? 15 : 1
             for attempt in 0..<attempts {
                 if attempt > 0 {
                     try? await Task.sleep(for: .milliseconds(200))
                 }
                 guard !Task.isCancelled else { return }
+                // Unbound Unix sockets fail `connect()` immediately (< 1 ms), so a full 2.0 s
+                // read timeout never slows down cold-launch polling while avoiding premature read
+                // timeouts while the freshly launched agent finishes startup policy initialization.
                 let result = await RecognizeMeIPC.sendCommandAndWaitResult(
                     command,
-                    timeoutSeconds: retryUntilConnected ? 0.6 : 2.0
+                    timeoutSeconds: 2.0
                 )
                 switch result {
                 case .ok:

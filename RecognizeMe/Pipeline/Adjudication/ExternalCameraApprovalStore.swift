@@ -30,6 +30,26 @@ nonisolated struct ExternalCameraApprovalRecord: Codable, Equatable, Sendable {
         self.approvedAtISO8601 = approvedAtISO8601
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case uniqueID, localizedName, manufacturer, modelID, approvedAtISO8601
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let uniqueID = try container.decode(String.self, forKey: .uniqueID)
+        let localizedName = try container.decode(String.self, forKey: .localizedName)
+        let manufacturer = try container.decodeIfPresent(String.self, forKey: .manufacturer)
+        let modelID = try container.decode(String.self, forKey: .modelID)
+        let approvedAtISO8601 = try container.decode(String.self, forKey: .approvedAtISO8601)
+        self.init(
+            uniqueID: uniqueID,
+            localizedName: localizedName,
+            manufacturer: manufacturer,
+            modelID: modelID,
+            approvedAtISO8601: approvedAtISO8601
+        )
+    }
+
     init(identity: CameraDeviceIdentity) {
         self.init(
             uniqueID: identity.uniqueID,

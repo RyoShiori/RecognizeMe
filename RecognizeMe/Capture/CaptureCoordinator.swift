@@ -20,6 +20,7 @@ import AVFoundation
 import Foundation
 import Observation
 import SwiftUI
+import Synchronization
 
 @Observable
 @MainActor
@@ -71,7 +72,7 @@ final class CaptureCoordinator {
     @ObservationIgnored private var keyDownMonitor: Any?
     @ObservationIgnored private var savingStartedAt: CFAbsoluteTime?
     @ObservationIgnored private var isNotchPresented: Bool = false
-    @ObservationIgnored private var externalCameraConfirmationContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private let externalCameraConfirmationBox = ExternalCameraConfirmationBox()
     @ObservationIgnored private(set) var externalCameraConsentFlow = ExternalCameraConsentFlow()
 
     // MARK: - Init
@@ -103,6 +104,10 @@ final class CaptureCoordinator {
         }
     }
 
+    deinit {
+        externalCameraConfirmationBox.take()?.resume(returning: false)
+    }
+
     private func completeEnrollment(_ batch: EnrollmentSampleBatch, runID: UUID) {
         let targetUserID = enrollmentTarget.replacingUserID ?? batch.enrollmentID
         guard let approvalIdentity = externalCameraConsentFlow.approvalIdentity(enrollmentSucceeded: true) else {
@@ -115,6 +120,8 @@ final class CaptureCoordinator {
         let approvalStore = externalCameraApprovalStore
         let adjudicator = pipelineRuntime.adjudicator
 
+        // Disable Esc/⌘. cancellation once template persistence has succeeded and Keychain approval commit starts.
+        removeCancelKeyMonitor()
         lifecycleTask?.cancel()
         lifecycleTask = Task { @MainActor [weak self] in
             let didSave = await Task.detached(priority: .utility) {
@@ -130,15 +137,15 @@ final class CaptureCoordinator {
                 // Transactional rollback: never leave a silent half-baked state where a face template
                 // was persisted to TemplateVault while persisting its Keychain camera approval failed.
                 await adjudicator.rollbackEnrolledTemplate(userID: targetUserID)
+                self?.onStatusRefreshNeeded?()
                 guard let self, self.activeRunID == runID, !Task.isCancelled else { return }
-                self.onStatusRefreshNeeded?()
                 self.transitionToFailure(.sessionInterrupted)
                 return
             }
             await adjudicator.commitEnrolledTemplate(userID: targetUserID)
+            self?.onStatusRefreshNeeded?()
             guard let self, self.activeRunID == runID, !Task.isCancelled else { return }
             self.finishEnrollmentPresentation(batch, runID: runID)
-            self.onStatusRefreshNeeded?()
         }
     }
 
@@ -264,19 +271,31 @@ final class CaptureCoordinator {
     }
 
     func confirmExternalCameraUse(_ identity: CameraDeviceIdentity) async -> Bool {
-        guard externalCameraConfirmationContinuation == nil else {
+        guard !externalCameraConfirmationBox.hasPending, !Task.isCancelled else {
             return false
         }
 
-        return await withCheckedContinuation { continuation in
-            externalCameraIdentity = identity
-            externalCameraConfirmationContinuation = continuation
-            step = .confirmingExternalCamera
+        let box = externalCameraConfirmationBox
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard box.install(continuation) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                externalCameraIdentity = identity
+                step = .confirmingExternalCamera
+            }
+        } onCancel: {
+            box.take()?.resume(returning: false)
         }
     }
 
     func approveExternalCameraUse() {
-        guard externalCameraConfirmationContinuation != nil,
+        guard externalCameraConfirmationBox.hasPending,
               step == .confirmingExternalCamera else {
             return
         }
@@ -292,8 +311,7 @@ final class CaptureCoordinator {
     }
 
     private func finishExternalCameraConfirmation(accepted: Bool) {
-        guard let continuation = externalCameraConfirmationContinuation else { return }
-        externalCameraConfirmationContinuation = nil
+        guard let continuation = externalCameraConfirmationBox.take() else { return }
         if !accepted {
             externalCameraIdentity = nil
         }
@@ -390,13 +408,13 @@ final class CaptureCoordinator {
             externalCameraConsentFlow.recordSelection(identity)
 
         case .externalCameraDisconnected:
-            guard step == .confirmingExternalCamera else { return }
+            guard step == .confirmingExternalCamera || step == .capturing else { return }
             finishExternalCameraConfirmation(accepted: false)
-            // Confirmation-screen disconnect lands directly on `.noCameraDetected` without error audio.
+            // Confirmation-screen or pre-confirmation disconnect lands directly on `.noCameraDetected` without error audio.
             transitionToFailure(.noCameraDetected, playErrorSound: false)
 
         case .enrollmentCancelled:
-            guard step == .confirmingExternalCamera else { return }
+            guard step == .confirmingExternalCamera || step == .capturing else { return }
             cancelCapture()
 
         case .previewLayerReady(let layer):
@@ -723,6 +741,30 @@ final class CaptureCoordinator {
         if let monitor = keyDownMonitor {
             NSEvent.removeMonitor(monitor)
             keyDownMonitor = nil
+        }
+    }
+}
+
+private nonisolated final class ExternalCameraConfirmationBox: Sendable {
+    private let continuation = Mutex<CheckedContinuation<Bool, Never>?>(nil)
+
+    var hasPending: Bool {
+        continuation.withLock { $0 != nil }
+    }
+
+    func install(_ next: CheckedContinuation<Bool, Never>) -> Bool {
+        continuation.withLock { current in
+            guard current == nil else { return false }
+            current = next
+            return true
+        }
+    }
+
+    func take() -> CheckedContinuation<Bool, Never>? {
+        continuation.withLock { current in
+            let existing = current
+            current = nil
+            return existing
         }
     }
 }

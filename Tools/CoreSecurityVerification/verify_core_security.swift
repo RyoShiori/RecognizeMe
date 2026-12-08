@@ -475,6 +475,31 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
             deviceType: .external,
             isConnected: true,
             isSuspended: false,
+            transportType: 0x626c7565, // Bluetooth ('blue')
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        )
+        && !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x61697270, // AirPlay ('airp')
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        ),
+        "Bluetooth and AirPlay transports must be rejected for Apple external display cameras"
+    )
+    try check(
+        !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
             transportType: 0x75736220,
             plugInBundleID: "com.apple.cmio.DAL.iOSScreenCapture",
             hasValidPluginSignature: true,
@@ -790,7 +815,7 @@ private func testS3EnrollmentCameraSelectionFlow() async throws {
     print("[PASS] S3b: engine enrollment selection, Apple display exemption, full identity revalidation & consent cancellation verified.")
 }
 
-private nonisolated func testS5ExternalCameraKeychainStoreAndIPC(tempRoot: URL) async throws {
+private nonisolated func testS5ExternalCameraKeychainStoreAndIPC() async throws {
     // 1. Mock Keychain store CRUD, error propagation, and Data Protection fallback (ZERO real Keychain touches).
     let mockBackend = InMemoryKeychainBackend()
     let store = ExternalCameraApprovalStore(keychainBackend: mockBackend)
@@ -815,6 +840,44 @@ private nonisolated func testS5ExternalCameraKeychainStoreAndIPC(tempRoot: URL) 
             && camIdentity.auditSummary.contains("uidHash="),
         "Audit summary must include sanitized modelID + hashed uniqueID without leaking raw uniqueID"
     )
+    let sanitizedControl = CameraDeviceIdentity.sanitizeAuditToken("Cam\u{0007}\u{001B}\nModel\tX", maxLength: 10)
+    try check(
+        sanitizedControl == "Cam___Mode",
+        "sanitizeAuditToken must scrub control characters and respect maxLength, got \(sanitizedControl)"
+    )
+
+    // Decoding persisted JSON must also normalize `manufacturer` whitespace.
+    let unnormalizedJSON = #"{"uniqueID":"u1","localizedName":"Cam","manufacturer":"  Logitech  ","modelID":"m1","approvedAtISO8601":"2026-12-08T00:00:00Z"}"#
+    let decodedNormalized = try JSONDecoder().decode(ExternalCameraApprovalRecord.self, from: Data(unnormalizedJSON.utf8))
+    try check(
+        decodedNormalized.manufacturer == "Logitech",
+        "ExternalCameraApprovalRecord JSON decode must normalize manufacturer whitespace"
+    )
+    let blankMfgJSON = #"{"uniqueID":"u1","localizedName":"Cam","manufacturer":"   ","modelID":"m1","approvedAtISO8601":"2026-12-08T00:00:00Z"}"#
+    let decodedBlankMfg = try JSONDecoder().decode(ExternalCameraApprovalRecord.self, from: Data(blankMfgJSON.utf8))
+    try check(
+        decodedBlankMfg.manufacturer == nil,
+        "ExternalCameraApprovalRecord JSON decode must normalize blank manufacturer to nil"
+    )
+
+    // Data Protection Keychain delete failure must NOT be masked by a stale legacy delete succeeding.
+    mockBackend.seed(
+        service: ExternalCameraApprovalStore.defaultService,
+        account: ExternalCameraApprovalStore.defaultAccount,
+        data: try JSONEncoder().encode(record),
+        label: "Legacy Duplicate",
+        dataProtection: false
+    )
+    mockBackend.failDPDelete = true
+    var dpDeleteErrorSurfaced = false
+    do { try store.revoke() }
+    catch ExternalCameraApprovalStoreError.keychainDeleteFailed { dpDeleteErrorSurfaced = true }
+    mockBackend.failDPDelete = false
+    try check(
+        dpDeleteErrorSurfaced,
+        "Data Protection Keychain delete failure must not be masked when legacy Keychain delete succeeds"
+    )
+    try store.save(record)
 
     // Fail-closed on write / read / corrupted payload / empty uniqueID.
     mockBackend.failDPUpsert = true
@@ -856,7 +919,7 @@ private nonisolated func testS5ExternalCameraKeychainStoreAndIPC(tempRoot: URL) 
 
     // 2. Authenticated Unix domain socket IPC revocation + detailed result codes (Item 15 & Item 16).
     let sockDir = URL(fileURLWithPath: "/tmp/rm-cs-\(getpid())-\(UInt32.random(in: 1000...9999))", isDirectory: true)
-    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    try RecognizeMeSecureFileIO.ensurePrivateDirectory(at: sockDir)
     defer { try? FileManager.default.removeItem(at: sockDir) }
     let socketURL = sockDir.appendingPathComponent("a.sock")
 
@@ -917,7 +980,6 @@ private nonisolated func testS5ExternalCameraKeychainStoreAndIPC(tempRoot: URL) 
         "Unknown IPC command must return non-retryable .serverError, got \(unknownCmdErr)"
     )
 
-    _ = tempRoot
     print("[PASS] S5: ExternalCameraApprovalStore (mock Keychain) & authenticated IPC revocation/error codes verified.")
 }
 
@@ -943,10 +1005,12 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
     }
 
     var casesToCheck: [LocalizedCopy] = []
-    if let xcstringsPath,
-       let rawData = try? Data(contentsOf: URL(fileURLWithPath: xcstringsPath)),
-       let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
-       let strings = root["strings"] as? [String: Any] {
+    if let xcstringsPath {
+        guard let rawData = try? Data(contentsOf: URL(fileURLWithPath: xcstringsPath)),
+              let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              let strings = root["strings"] as? [String: Any] else {
+            throw CoreSecurityTestError.failed("Failed to parse Localizable.xcstrings at \(xcstringsPath)")
+        }
         func value(_ key: String, _ lang: String) -> String? {
             guard let entry = strings[key] as? [String: Any],
                   let locs = entry["localizations"] as? [String: Any],
@@ -956,20 +1020,22 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
             }
             return unit["value"] as? String
         }
-        if let titleEntry = strings["camera.external.confirm.title"] as? [String: Any],
-           let locs = titleEntry["localizations"] as? [String: Any] {
-            for lang in locs.keys.sorted() {
-                if let t = value("camera.external.confirm.title", lang),
-                   let m = value("camera.external.confirm.message", lang),
-                   let w = value("camera.external.confirm.securityWarning", lang),
-                   let u = value("camera.external.confirm.use", lang),
-                   let c = value("enroll.action.cancel", lang) {
-                    casesToCheck.append(LocalizedCopy(lang: lang, title: t, message: m, warning: w, useButton: u, cancelButton: c))
-                }
-            }
+        guard let titleEntry = strings["camera.external.confirm.title"] as? [String: Any],
+              let locs = titleEntry["localizations"] as? [String: Any] else {
+            throw CoreSecurityTestError.failed("Missing camera.external.confirm.title localizations in \(xcstringsPath)")
         }
-    }
-    if casesToCheck.isEmpty {
+        for lang in locs.keys.sorted() {
+            guard let t = value("camera.external.confirm.title", lang),
+                  let m = value("camera.external.confirm.message", lang),
+                  let w = value("camera.external.confirm.securityWarning", lang),
+                  let u = value("camera.external.confirm.use", lang),
+                  let c = value("enroll.action.cancel", lang) else {
+                throw CoreSecurityTestError.failed("Incomplete external-camera confirmation strings for locale \(lang)")
+            }
+            casesToCheck.append(LocalizedCopy(lang: lang, title: t, message: m, warning: w, useButton: u, cancelButton: c))
+        }
+        try check(casesToCheck.count >= 40, "Expected at least 40 locales in S6 layout check, got \(casesToCheck.count)")
+    } else {
         casesToCheck.append(LocalizedCopy(
             lang: "en",
             title: "External Camera Detected",
@@ -1003,11 +1069,13 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
             language: AppLocaleOverride(identifier: item.lang),
             onUseCamera: {},
             onCancel: {},
-            titleOverride: item.title,
-            messageOverride: item.message,
-            securityWarningOverride: item.warning,
-            useButtonTitleOverride: item.useButton,
-            cancelButtonTitleOverride: item.cancelButton
+            copyOverride: ExternalCameraConfirmationView.Copy(
+                title: item.title,
+                message: item.message,
+                securityWarning: item.warning,
+                useButtonTitle: item.useButton,
+                cancelButtonTitle: item.cancelButton
+            )
         )
         .frame(width: windowSize.width, height: windowSize.height)
 
@@ -1105,7 +1173,7 @@ struct VerifyCoreSecurityMain {
             try testS3CameraSelectorAlignment()
             try await testS3EnrollmentCameraSelectionFlow()
             try testS4FeedbackArbiterFailClosedQuality()
-            try await testS5ExternalCameraKeychainStoreAndIPC(tempRoot: tempRoot)
+            try await testS5ExternalCameraKeychainStoreAndIPC()
             try testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath: xcstringsPath)
             print("\nALL CORE SECURITY VERIFICATION CHECKS PASSED (S1-S6).")
         } catch {

@@ -2819,8 +2819,53 @@ private struct UnlockGateVerificationRunner {
                 let noRawUIDLeak = !logText.contains(seededIdentity.uniqueID)
                 let noFalseSourceExternal = !logText.contains("source=external")
 
+                // Also verify locked non-scanning revocation logs `state=locked` (never `state=unlocked`)
+                // and startup pre-loads `externalCameraApprovalRecord` before lock-screen monitoring starts.
+                try! mockApprovalStore.save(seededRecord)
+                let lockedLogURL = auditTmp.appendingPathComponent("locked-revoke-events.jsonl")
+                let lockedAgent = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        maxFailedAttempts: 5,
+                        attemptTimeoutSeconds: 120.0,
+                        reauthTimeoutSeconds: 0.0,
+                        eventLogURL: lockedLogURL
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: revokeAdj),
+                    externalCameraApprovalStore: mockApprovalStore,
+                    sessionMonitor: LockScreenSessionMonitor(
+                        deferInitialQuery: true,
+                        sessionLockedProvider: { true },
+                        lockUIShowingProvider: { true },
+                        screenSaverRunningProvider: { false }
+                    ),
+                    legacyKeychainMigrationHandler: { .alreadyCompleted }
+                )
+                lockedAgent.start()
+                await lockedAgent.waitForStartupReady()
+                let startupPreloadedApproval = (lockedAgent.externalCameraApprovalRecord == seededRecord)
+                let lockedRevokeOK = await lockedAgent.revokeExternalCameraApproval()
+                lockedAgent.stop()
+
+                var lockedLogText = ""
+                for _ in 0..<40 {
+                    if let content = try? String(contentsOf: lockedLogURL, encoding: .utf8),
+                       content.contains("external_camera_approval_revoked") {
+                        lockedLogText = content
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let lockedLogsStateLocked = lockedLogText.contains("state=locked yielded=false")
+                    && !lockedLogText.contains("state=unlocked")
+
                 check(
-                    "T24 Unlocked External Camera Revocation Writes Sanitized Audit Event to agent-events.jsonl",
+                    "T24 Unlocked & Locked-Non-Scanning External Camera Revocation Write Accurate Sanitized Audit Events",
                     loadedBeforeRevoke
                         && revokeOK
                         && clearedInMemory
@@ -2829,8 +2874,11 @@ private struct UnlockGateVerificationRunner {
                         && hasUnlockedNoYield
                         && hasSanitizedMeta
                         && noRawUIDLeak
-                        && noFalseSourceExternal,
-                    "loaded=\(loadedBeforeRevoke) ok=\(revokeOK) cleared=(\(clearedInMemory),\(clearedInMockKC)) event=\(hasRevokeEvent) unlocked=\(hasUnlockedNoYield) meta=\(hasSanitizedMeta) noRawUID=\(noRawUIDLeak) noFalseExt=\(noFalseSourceExternal)"
+                        && noFalseSourceExternal
+                        && startupPreloadedApproval
+                        && lockedRevokeOK
+                        && lockedLogsStateLocked,
+                    "loaded=\(loadedBeforeRevoke) ok=\(revokeOK) cleared=(\(clearedInMemory),\(clearedInMockKC)) event=\(hasRevokeEvent) unlocked=\(hasUnlockedNoYield) meta=\(hasSanitizedMeta) noRawUID=\(noRawUIDLeak) noFalseExt=\(noFalseSourceExternal) startupPreload=\(startupPreloadedApproval) lockedState=\(lockedLogsStateLocked)"
                 )
             }
 
@@ -2952,6 +3000,34 @@ private struct UnlockGateVerificationRunner {
                     && ((try? discStore.load()) == nil))
                 discCoord.shutdown()
 
+                // 25b2: Pre-confirmation disconnect while `step == .capturing` must also land cleanly on
+                // `.failed(.noCameraDetected)` (never hang on the waiting screen), and cancelling a task
+                // awaiting `confirmExternalCameraUse` must cleanly resume `false`.
+                let preDiscCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: discStore,
+                    sampleConsumer: stubConsumer
+                )
+                preDiscCoord.handleEngineEvent(.externalCameraDisconnected, runID: preDiscCoord.activeRunID)
+                let preDisconnectOK = (preDiscCoord.step == .failed(.noCameraDetected))
+                preDiscCoord.shutdown()
+
+                let cancelCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: discStore,
+                    sampleConsumer: stubConsumer
+                )
+                let cancelledConfirmTask = Task { @MainActor in
+                    await cancelCoord.confirmExternalCameraUse(extIdentity)
+                }
+                await Task.yield()
+                cancelledConfirmTask.cancel()
+                let cancelTaskResult = await cancelledConfirmTask.value
+                let cancelTaskOK = (!cancelTaskResult)
+                cancelCoord.shutdown()
+
                 // 25c (Item 11): Keychain approval write failure rolls back BOTH new enrollment AND replacement enrollment.
                 let failKC = InMemoryKeychainBackend()
                 failKC.failDPUpsert = true
@@ -3051,9 +3127,9 @@ private struct UnlockGateVerificationRunner {
                 replaceCoord.shutdown()
 
                 check(
-                    "T25 CaptureCoordinator Fewer-Angles Approval Persistence, Disconnect (.noCameraDetected, <100ms), & Keychain Failure Template Rollback",
-                    fewerAnglesOK && disconnectOK && freshRollbackOK && replaceRollbackOK,
-                    "fewerAngles=\(fewerAnglesOK) (survivedTimeout=\(consentSurvivedTimeout),refresh=\(refreshCallbacks)) disconnect=\(disconnectOK) (ms=\(String(format: "%.1f", disconnectElapsedMs))) freshRollback=\(freshRollbackOK) replaceRollback=\(replaceRollbackOK)"
+                    "T25 CaptureCoordinator Fewer-Angles Approval Persistence, Disconnect (.noCameraDetected, <100ms), Cancellation & Keychain Failure Template Rollback",
+                    fewerAnglesOK && disconnectOK && preDisconnectOK && cancelTaskOK && freshRollbackOK && replaceRollbackOK,
+                    "fewerAngles=\(fewerAnglesOK) (survivedTimeout=\(consentSurvivedTimeout),refresh=\(refreshCallbacks)) disconnect=\(disconnectOK) (ms=\(String(format: "%.1f", disconnectElapsedMs))) preDisc=\(preDisconnectOK) cancelTask=\(cancelTaskOK) freshRollback=\(freshRollbackOK) replaceRollback=\(replaceRollbackOK)"
                 )
             }
         }

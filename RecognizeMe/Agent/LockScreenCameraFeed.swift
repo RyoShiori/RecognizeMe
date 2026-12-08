@@ -241,24 +241,20 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
     ) {
         guard isGenerationCurrent(expectedGen) else { return }
 
-        guard let device = CameraDeviceSelector.selectLockScreenCamera(
+        guard let selection = CameraDeviceSelector.selectLockScreenCameraSelection(
             approvedExternalCamera: approvedExternalCamera
         ) else {
             emitErrorAndStop(.cameraUnavailable, expectedGen: expectedGen)
             return
         }
+        let device = selection.device
+        let selectedIdentity = selection.identity
 
         let newSession = AVCaptureSession()
         newSession.beginConfiguration()
 
-        if newSession.canSetSessionPreset(.hd1280x720) {
-            newSession.sessionPreset = .hd1280x720
-        } else if newSession.canSetSessionPreset(.high) {
-            newSession.sessionPreset = .high
-        } else if newSession.canSetSessionPreset(.medium) {
-            newSession.sessionPreset = .medium
-        }
-
+        // Attach `AVCaptureDeviceInput` BEFORE negotiating `sessionPreset` so `canSetSessionPreset`
+        // evaluates against the actual device's capabilities (prevents rejecting non-720p UVC cameras).
         do {
             let input = try AVCaptureDeviceInput(device: device)
             guard newSession.canAddInput(input) else {
@@ -271,6 +267,14 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             newSession.commitConfiguration()
             emitErrorAndStop(.sessionConfigurationFailed(error.localizedDescription), expectedGen: expectedGen)
             return
+        }
+
+        if newSession.canSetSessionPreset(.hd1280x720) {
+            newSession.sessionPreset = .hd1280x720
+        } else if newSession.canSetSessionPreset(.high) {
+            newSession.sessionPreset = .high
+        } else if newSession.canSetSessionPreset(.medium) {
+            newSession.sessionPreset = .medium
         }
 
         let videoOutput = AVCaptureVideoDataOutput()
@@ -288,8 +292,6 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
         newSession.addOutput(videoOutput)
         newSession.commitConfiguration()
 
-        // Extract CMIO identity metadata strictly on `sessionQueue` (never `@MainActor`).
-        let selectedIdentity = CameraDeviceSelector.makeDeviceIdentity(for: device)
         let installation = state.withLock { s -> (Bool, (@Sendable (CameraDeviceIdentity) -> Void)?) in
             guard s.generation == expectedGen && s.isActive else { return (false, nil) }
             s.session = newSession

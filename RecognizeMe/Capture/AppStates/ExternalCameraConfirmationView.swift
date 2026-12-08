@@ -9,21 +9,36 @@
 import SwiftUI
 
 struct ExternalCameraConfirmationView: View {
+    /// Resolved copy bundle used by standalone layout verification outside `.app` bundles.
+    struct Copy: Equatable, Sendable {
+        let title: String
+        let message: String
+        let securityWarning: String
+        let useButtonTitle: String
+        let cancelButtonTitle: String
+    }
+
     let identity: CameraDeviceIdentity?
     let language: AppLocaleOverride?
     let onUseCamera: () -> Void
     let onCancel: () -> Void
-    /// Optional resolved copy overrides used only by standalone layout verification outside `.app` bundles.
-    var titleOverride: String? = nil
-    var messageOverride: String? = nil
-    var securityWarningOverride: String? = nil
-    var useButtonTitleOverride: String? = nil
-    var cancelButtonTitleOverride: String? = nil
+    var copyOverride: Copy? = nil
 
     private static let horizontalPadding: CGFloat = 36.0
     private static let sectionSpacing: CGFloat = 12.0
 
+    private var resolvedCopy: Copy {
+        copyOverride ?? Copy(
+            title: CaptureStrings.externalCameraConfirmationTitle(language: language),
+            message: CaptureStrings.externalCameraConfirmationMessage(language: language),
+            securityWarning: CaptureStrings.externalCameraSecurityWarning(language: language),
+            useButtonTitle: CaptureStrings.externalCameraUseButton(language: language),
+            cancelButtonTitle: CaptureStrings.externalCameraCancelButton(language: language)
+        )
+    }
+
     var body: some View {
+        let copy = resolvedCopy
         VStack(spacing: 0) {
             ScrollView(.vertical) {
                 VStack(spacing: 0) {
@@ -36,7 +51,7 @@ struct ExternalCameraConfirmationView: View {
                         .padding(.bottom, 10)
                         .accessibilityHidden(true)
 
-                    Text(titleOverride ?? CaptureStrings.externalCameraConfirmationTitle(language: language))
+                    Text(copy.title)
                         .font(.system(size: TutorialLayoutConstants.titleFontSize, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .labelColor))
                         .accessibilityAddTraits(.isHeader)
@@ -71,7 +86,7 @@ struct ExternalCameraConfirmationView: View {
                         .textSelection(.enabled)
                     }
 
-                    Text(messageOverride ?? CaptureStrings.externalCameraConfirmationMessage(language: language))
+                    Text(copy.message)
                         .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                         .padding(.top, Self.sectionSpacing)
@@ -83,7 +98,7 @@ struct ExternalCameraConfirmationView: View {
                             .padding(.top, 1)
                             .accessibilityHidden(true)
 
-                        Text(securityWarningOverride ?? CaptureStrings.externalCameraSecurityWarning(language: language))
+                        Text(copy.securityWarning)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(Color(nsColor: .labelColor))
                             .multilineTextAlignment(.leading)
@@ -112,13 +127,13 @@ struct ExternalCameraConfirmationView: View {
 
             VStack(alignment: .center, spacing: 12) {
                 FullWidthPillButton(
-                    title: useButtonTitleOverride ?? CaptureStrings.externalCameraUseButton(language: language),
+                    title: copy.useButtonTitle,
                     isProminent: true,
                     action: onUseCamera
                 )
 
                 FullWidthPillButton(
-                    title: cancelButtonTitleOverride ?? CaptureStrings.externalCameraCancelButton(language: language),
+                    title: copy.cancelButtonTitle,
                     isProminent: false,
                     action: onCancel
                 )

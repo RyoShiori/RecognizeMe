@@ -284,6 +284,7 @@ private struct FaceRecognitionSectionView: View {
                     Button(L10n.string("pane.password.removeButton"), role: .destructive) {
                         model.revokeExternalCameraApproval()
                     }
+                    .disabled(model.isRevokingExternalCameraApproval)
                     .fixedSize()
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
