@@ -130,12 +130,19 @@ tccutil reset Camera ryo.RecognizeMe
 /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --status
 ```
 
-运行事件、活体防伪、模板进化与自动更新审计记录以 JSONL 格式保存在 `~/Library/Application Support/RecognizeMe/`：
+运行事件、录入诊断、活体防伪、模板进化与自动更新审计记录以 JSONL 格式保存在 `~/Library/Application Support/RecognizeMe/`：
 
 - `agent-events.jsonl`
+- `enrollment-audit.jsonl`
 - `anti-spoof-audit.jsonl`
 - `template-evolution-audit.jsonl`
 - `update-audit.jsonl`
+
+如需将上述脱敏日志、设置、硬件/传感器状态及近期 `ryo.RecognizeMe` 系统日志一键打包为可分享的 `.zip` 诊断包（自动排除 `Vault/`、钥匙串条目、摄像头图像并对主目录用户名脱敏），可在 **系统设置** > **RecognizeMe** 中点击 **导出日志…**，或在终端运行：
+
+```bash
+/Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe --export-logs
+```
 
 这些文件均不记录密码、图像、人脸特征向量或原始匹配分值。
 

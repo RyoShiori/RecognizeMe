@@ -1,0 +1,362 @@
+name: CodeQL
+
+# Advanced CodeQL security scanning for RecognizeMe across GitHub Actions, Python, and Swift.
+# Uses manual build mode for Swift (matching release-pkg.yml) because RecognizeMe.xcodeproj/project.xcproj
+# uses Xcode 27 JSON project format that CodeQL's Swift autobuilder does not recognize.
+# Uses zero repository secrets so external fork PRs can run end-to-end.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly full scan on Tuesday at 04:27 UTC (avoids top-of-hour and Monday queue spikes).
+    - cron: '27 4 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze-actions:
+    name: CodeQL (actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          lfs: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: actions
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:actions"
+          output: ${{ runner.temp }}/codeql-sarif
+
+      - name: Summarize SARIF findings
+        if: always()
+        env:
+          SARIF_DIR: ${{ runner.temp }}/codeql-sarif
+          LANG_NAME: actions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          sarif_dir = os.environ["SARIF_DIR"]
+          lang = os.environ["LANG_NAME"]
+          files = sorted(glob.glob(os.path.join(sarif_dir, "*.sarif")))
+          if not files:
+              print(f"No SARIF files generated for {lang} under {sarif_dir}")
+              raise SystemExit(0)
+
+          findings = []
+          for path in files:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for run in data.get("runs", []):
+                  for res in run.get("results", []):
+                      rule_id = res.get("ruleId", "unknown")
+                      level = res.get("level", "warning")
+                      msg = (res.get("message") or {}).get("text", "").replace("\n", " ")
+                      locs = res.get("locations") or []
+                      loc_str = "unknown"
+                      if locs:
+                          phys = (locs[0].get("physicalLocation") or {})
+                          uri = (phys.get("artifactLocation") or {}).get("uri", "unknown")
+                          line = (phys.get("region") or {}).get("startLine", 0)
+                          loc_str = f"{uri}:{line}"
+                      findings.append((rule_id, level, loc_str, msg))
+
+          print(f"CodeQL ({lang}) SARIF results: {len(findings)} alert(s)")
+          for rule_id, level, loc_str, msg in findings:
+              print(f"  - [{level}] {rule_id} @ {loc_str}: {msg}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(f"### CodeQL ({lang}) — {len(findings)} alert(s)\n\n")
+                  if findings:
+                      out.write("| Rule | Level | Location | Message |\n| :--- | :--- | :--- | :--- |\n")
+                      for rule_id, level, loc_str, msg in findings:
+                          safe_msg = msg.replace("|", "\\|")
+                          out.write(f"| `{rule_id}` | `{level}` | `{loc_str}` | {safe_msg} |\n")
+                  else:
+                      out.write("No alerts reported.\n")
+          PY
+
+      - name: Cleanup SARIF directory
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/codeql-sarif"
+
+  analyze-python:
+    name: CodeQL (python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          lfs: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: python
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:python"
+          output: ${{ runner.temp }}/codeql-sarif
+
+      - name: Summarize SARIF findings
+        if: always()
+        env:
+          SARIF_DIR: ${{ runner.temp }}/codeql-sarif
+          LANG_NAME: python
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          sarif_dir = os.environ["SARIF_DIR"]
+          lang = os.environ["LANG_NAME"]
+          files = sorted(glob.glob(os.path.join(sarif_dir, "*.sarif")))
+          if not files:
+              print(f"No SARIF files generated for {lang} under {sarif_dir}")
+              raise SystemExit(0)
+
+          findings = []
+          for path in files:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for run in data.get("runs", []):
+                  for res in run.get("results", []):
+                      rule_id = res.get("ruleId", "unknown")
+                      level = res.get("level", "warning")
+                      msg = (res.get("message") or {}).get("text", "").replace("\n", " ")
+                      locs = res.get("locations") or []
+                      loc_str = "unknown"
+                      if locs:
+                          phys = (locs[0].get("physicalLocation") or {})
+                          uri = (phys.get("artifactLocation") or {}).get("uri", "unknown")
+                          line = (phys.get("region") or {}).get("startLine", 0)
+                          loc_str = f"{uri}:{line}"
+                      findings.append((rule_id, level, loc_str, msg))
+
+          print(f"CodeQL ({lang}) SARIF results: {len(findings)} alert(s)")
+          for rule_id, level, loc_str, msg in findings:
+              print(f"  - [{level}] {rule_id} @ {loc_str}: {msg}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(f"### CodeQL ({lang}) — {len(findings)} alert(s)\n\n")
+                  if findings:
+                      out.write("| Rule | Level | Location | Message |\n| :--- | :--- | :--- | :--- |\n")
+                      for rule_id, level, loc_str, msg in findings:
+                          safe_msg = msg.replace("|", "\\|")
+                          out.write(f"| `{rule_id}` | `{level}` | `{loc_str}` | {safe_msg} |\n")
+                  else:
+                      out.write("No alerts reported.\n")
+          PY
+
+      - name: Cleanup SARIF directory
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/codeql-sarif"
+
+  analyze-swift:
+    name: CodeQL (swift)
+    # Temporarily restricted to manual workflow_dispatch until GitHub ships its cross-platform
+    # Swift 6.4 / Xcode 27 CodeQL scanner (github/codeql#22742, GitHub Changelog 2026-10-19).
+    # Remove this `if:` line to re-enable automatic Swift scanning on PR/push/schedule.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # Official GitHub-hosted macOS 27 (arm64) runner image; required to build
+    # RecognizeMe.xcodeproj/project.xcproj (Xcode 27 JSON project format).
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Pull Git LFS assets in submodules
+        run: |
+          set -euo pipefail
+          # actions/checkout pulls LFS for the root repo only; explicitly fetch LFS
+          # weights inside submodules (e.g. Models/AntiSpoofLiveness on Hugging Face).
+          git submodule foreach --recursive 'git lfs pull'
+
+      - name: Select latest available Xcode
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "Installed Xcode bundles:"
+          ls -ld /Applications/Xcode*.app || true
+
+          LATEST_XCODE="$(python3 - <<'PY'
+          import glob, os, plistlib, re
+
+          def ver_key(v: str):
+              parts = [int(x) for x in re.findall(r"\d+", v)]
+              return tuple((parts + [0, 0, 0])[:3])
+
+          candidates = {}
+          for path in glob.glob("/Applications/Xcode*.app"):
+              real = os.path.realpath(path)
+              plist_path = os.path.join(real, "Contents", "Info.plist")
+              xcodebuild = os.path.join(real, "Contents", "Developer", "usr", "bin", "xcodebuild")
+              if not (os.path.isfile(plist_path) and os.path.isfile(xcodebuild)):
+                  continue
+              with open(plist_path, "rb") as f:
+                  info = plistlib.load(f)
+              short_ver = str(info.get("CFBundleShortVersionString", "0"))
+              build_ver = str(info.get("CFBundleVersion", "0"))
+              candidates[real] = (ver_key(short_ver), ver_key(build_ver), short_ver, real)
+
+          if not candidates:
+              raise SystemExit("No Xcode installation found under /Applications/Xcode*.app")
+
+          best = max(candidates.values(), key=lambda x: (x[0], x[1]))
+          print(best[3])
+          PY
+          )"
+
+          echo "Selecting latest Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun swiftc --version
+
+      - name: Resolve SwiftPM packages before CodeQL tracing
+        run: |
+          set -euo pipefail
+          # Pre-resolve Sparkle before CodeQL injects DYLD_INSERT_LIBRARIES so SwiftPM's
+          # manifest sandbox-exec succeeds cleanly on macOS 27 arm64 and populates the cache.
+          xcodebuild \
+            -project RecognizeMe.xcodeproj \
+            -scheme RecognizeMe \
+            -resolvePackageDependencies \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages"
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: swift
+          build-mode: manual
+
+      - name: Build Release app & prefPane (manual build for CodeQL)
+        run: |
+          set -euo pipefail
+          # Avoid spawning /usr/bin/sandbox-exec under CodeQL's DYLD_INSERT_LIBRARIES tracer
+          # on macOS 27 arm64 (which fails with posix_spawn Bad CPU type in executable).
+          defaults write com.apple.dt.Xcode IDEPackageSupportDisableManifestSandbox -bool YES
+          defaults write com.apple.dt.Xcode IDEPackageSupportDisablePluginExecutionSandbox -bool YES
+
+          BUILD_NUM="$(date -u +%Y%m%d%H%M)"
+          DERIVED_DATA="$RUNNER_TEMP/codeql-build/DerivedData"
+
+          # Same project, schemes, Release configuration, destination, and unsigned build
+          # flags as Packaging/build_pkg.sh (--stage build --no-xcode-signing) in release-pkg.yml.
+          for scheme in RecognizeMe RecognizeMeSettings; do
+            echo "==> Building Release scheme '$scheme' for CodeQL Swift extraction..."
+            xcodebuild \
+              -project RecognizeMe.xcodeproj \
+              -scheme "$scheme" \
+              -configuration Release \
+              -destination "generic/platform=macOS" \
+              -derivedDataPath "$DERIVED_DATA" \
+              -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages" \
+              -disableAutomaticPackageResolution \
+              ARCHS=arm64 \
+              "CURRENT_PROJECT_VERSION=$BUILD_NUM" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY= \
+              ENABLE_USER_SCRIPT_SANDBOXING=NO \
+              DISABLE_TASK_SANDBOXING=YES \
+              build
+          done
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:swift"
+          output: ${{ runner.temp }}/codeql-sarif
+
+      - name: Summarize SARIF findings
+        if: always()
+        env:
+          SARIF_DIR: ${{ runner.temp }}/codeql-sarif
+          LANG_NAME: swift
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          sarif_dir = os.environ["SARIF_DIR"]
+          lang = os.environ["LANG_NAME"]
+          files = sorted(glob.glob(os.path.join(sarif_dir, "*.sarif")))
+          if not files:
+              print(f"No SARIF files generated for {lang} under {sarif_dir}")
+              raise SystemExit(0)
+
+          findings = []
+          for path in files:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for run in data.get("runs", []):
+                  for res in run.get("results", []):
+                      rule_id = res.get("ruleId", "unknown")
+                      level = res.get("level", "warning")
+                      msg = (res.get("message") or {}).get("text", "").replace("\n", " ")
+                      locs = res.get("locations") or []
+                      loc_str = "unknown"
+                      if locs:
+                          phys = (locs[0].get("physicalLocation") or {})
+                          uri = (phys.get("artifactLocation") or {}).get("uri", "unknown")
+                          line = (phys.get("region") or {}).get("startLine", 0)
+                          loc_str = f"{uri}:{line}"
+                      findings.append((rule_id, level, loc_str, msg))
+
+          print(f"CodeQL ({lang}) SARIF results: {len(findings)} alert(s)")
+          for rule_id, level, loc_str, msg in findings:
+              print(f"  - [{level}] {rule_id} @ {loc_str}: {msg}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(f"### CodeQL ({lang}) — {len(findings)} alert(s)\n\n")
+                  if findings:
+                      out.write("| Rule | Level | Location | Message |\n| :--- | :--- | :--- | :--- |\n")
+                      for rule_id, level, loc_str, msg in findings:
+                          safe_msg = msg.replace("|", "\\|")
+                          out.write(f"| `{rule_id}` | `{level}` | `{loc_str}` | {safe_msg} |\n")
+                  else:
+                      out.write("No alerts reported.\n")
+          PY
+
+      - name: Cleanup build workspace
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/codeql-build" "$RUNNER_TEMP/spm-packages" "$RUNNER_TEMP/codeql-sarif"

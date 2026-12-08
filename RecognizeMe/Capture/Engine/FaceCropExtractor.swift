@@ -36,6 +36,11 @@ nonisolated struct ExposureLightingEstimate: Sendable {
     let exifEstimatedLux: Double?
     /// Active hardware ALS service descriptor when `.alsDirect`; `nil` when `.exifFallback`.
     let alsServiceDescription: String?
+    /// Raw integer ALS level (`lx`), HID event timestamp ticks, built-in flag, and clamshell state for diagnostics.
+    let alsLevelLux: Int64?
+    let alsTimestampTicks: UInt64?
+    let alsIsBuiltIn: Bool?
+    let clamshellClosed: Bool?
     let exposureISO: Float?
     let exposureDurationSeconds: Double?
     let brightnessValue: Double?
@@ -50,6 +55,10 @@ nonisolated struct ExposureLightingEstimate: Sendable {
         fallbackReason: ALSFallbackReason? = nil,
         exifEstimatedLux: Double? = nil,
         alsServiceDescription: String? = nil,
+        alsLevelLux: Int64? = nil,
+        alsTimestampTicks: UInt64? = nil,
+        alsIsBuiltIn: Bool? = nil,
+        clamshellClosed: Bool? = nil,
         exposureISO: Float?,
         exposureDurationSeconds: Double?,
         brightnessValue: Double?,
@@ -61,6 +70,10 @@ nonisolated struct ExposureLightingEstimate: Sendable {
         self.fallbackReason = fallbackReason
         self.exifEstimatedLux = exifEstimatedLux
         self.alsServiceDescription = alsServiceDescription
+        self.alsLevelLux = alsLevelLux
+        self.alsTimestampTicks = alsTimestampTicks
+        self.alsIsBuiltIn = alsIsBuiltIn
+        self.clamshellClosed = clamshellClosed
         self.exposureISO = exposureISO
         self.exposureDurationSeconds = exposureDurationSeconds
         self.brightnessValue = brightnessValue
@@ -259,37 +272,24 @@ nonisolated final class FaceCropExtractor {
         let (meanLuma, brightClippedRatio) = Self.sampleLuminance(pixelBuffer: pixelBuffer)
         let sensor = resolvedAmbientLightSensor()
         let alsReading = sensor.readCurrentLux()
+        let clamshellClosed = sensor.isClamshellClosed
 
         var exposureTime: Double?
         var exposureISO: Float?
-        var fNumber: Double?
         var brightnessValue: Double?
         var exifLux: Double?
 
+        // Skip EXIF attachment extraction on hot-path frames whenever direct hardware ALS succeeds
+        // and telemetry is disabled; audit snapshots extract EXIF lazily via `extractExifExposure`.
         if alsReading == nil || includeExifWhenALSActive {
-            if let exif = Self.extractExifDictionary(from: sampleBuffer) {
-                if let t = Self.doubleValue(exif[kCGImagePropertyExifExposureTime as String]), t > 0 {
-                    exposureTime = t
-                }
-                if let iso = Self.isoValue(exif[kCGImagePropertyExifISOSpeedRatings as String]), iso > 0 {
-                    exposureISO = iso
-                } else if let iso = Self.isoValue(exif[kCGImagePropertyExifISOSpeed as String]), iso > 0 {
-                    exposureISO = iso
-                }
-                if let f = Self.doubleValue(exif[kCGImagePropertyExifFNumber as String]), f > 0 {
-                    fNumber = f
-                }
-                if let bv = Self.doubleValue(exif[kCGImagePropertyExifBrightnessValue as String]) {
-                    brightnessValue = bv
-                }
-            }
-
-            exifLux = Self.computeEstimatedLux(
-                exposureTime: exposureTime,
-                iso: exposureISO,
-                fNumber: fNumber ?? defaultMacLensAperture,
-                brightnessValue: brightnessValue
+            let exif = Self.extractExifExposure(
+                from: sampleBuffer,
+                defaultAperture: defaultMacLensAperture
             )
+            exposureTime = exif.exposureDurationSeconds
+            exposureISO = exif.exposureISO
+            brightnessValue = exif.brightnessValue
+            exifLux = exif.estimatedLux
         }
 
         let activeLux: Double?
@@ -324,6 +324,10 @@ nonisolated final class FaceCropExtractor {
             fallbackReason: fallbackReason,
             exifEstimatedLux: exifLux,
             alsServiceDescription: serviceDesc,
+            alsLevelLux: alsReading?.levelLux,
+            alsTimestampTicks: alsReading?.timestampTicks,
+            alsIsBuiltIn: alsReading?.isBuiltIn,
+            clamshellClosed: clamshellClosed,
             exposureISO: exposureISO,
             exposureDurationSeconds: exposureTime,
             brightnessValue: brightnessValue,
@@ -369,6 +373,46 @@ nonisolated final class FaceCropExtractor {
                 )
             }
         }
+    }
+
+    /// On-demand EXIF exposure metadata extraction (used during EXIF fallback or lazily when writing
+    /// an enrollment audit record, keeping normal 12.5 Hz frames free of attachment dictionary copies).
+    static func extractExifExposure(
+        from sampleBuffer: CMSampleBuffer,
+        defaultAperture: Double = 2.2
+    ) -> (
+        estimatedLux: Double?,
+        exposureISO: Float?,
+        exposureDurationSeconds: Double?,
+        brightnessValue: Double?
+    ) {
+        var exposureTime: Double?
+        var exposureISO: Float?
+        var fNumber: Double?
+        var brightnessValue: Double?
+        if let exif = extractExifDictionary(from: sampleBuffer) {
+            if let t = doubleValue(exif[kCGImagePropertyExifExposureTime as String]), t > 0 {
+                exposureTime = t
+            }
+            if let iso = isoValue(exif[kCGImagePropertyExifISOSpeedRatings as String]), iso > 0 {
+                exposureISO = iso
+            } else if let iso = isoValue(exif[kCGImagePropertyExifISOSpeed as String]), iso > 0 {
+                exposureISO = iso
+            }
+            if let f = doubleValue(exif[kCGImagePropertyExifFNumber as String]), f > 0 {
+                fNumber = f
+            }
+            if let bv = doubleValue(exif[kCGImagePropertyExifBrightnessValue as String]) {
+                brightnessValue = bv
+            }
+        }
+        let lux = computeEstimatedLux(
+            exposureTime: exposureTime,
+            iso: exposureISO,
+            fNumber: fNumber ?? defaultAperture,
+            brightnessValue: brightnessValue
+        )
+        return (lux, exposureISO, exposureTime, brightnessValue)
     }
 
     /// ISO 2720 incident illuminance approximation from photographic exposure values:
@@ -442,39 +486,89 @@ nonisolated final class FaceCropExtractor {
     /// Fast 16x16 grid Y-plane luminance sampling normalized to full `[0, 255]` range for both
     /// native video-range (`420v`: `[16, 235]`) and full-range (`420f`: `[0, 255]`) biplanar buffers.
     static func sampleLuminance(pixelBuffer: CVPixelBuffer) -> (mean: Double, brightClippedRatio: Double) {
-        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return (128.0, 0.0)
+        sampleYPlaneGrid(
+            pixelBuffer: pixelBuffer,
+            normalizedRect: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6),
+            gridSteps: 16
+        ) ?? (128.0, 0.0)
+    }
+
+    /// Samples normalized full-range `[0, 255]` Y-plane luminance strictly inside the inner 70% core
+    /// of a detected face bounding box (`VNFaceObservation.boundingBox` evaluated under `.upMirrored`).
+    /// Converts mirrored bottom-left Vision coordinates back to raw unmirrored top-left pixel buffer coordinates.
+    static func sampleFaceLuminance(
+        pixelBuffer: CVPixelBuffer,
+        mirroredVisionBoundingBox box: CGRect
+    ) -> (mean: Double, brightClippedRatio: Double)? {
+        guard box.width > 0.01, box.height > 0.01 else { return nil }
+
+        // Vision `.upMirrored` -> raw pixel buffer (unmirrored, top-left origin):
+        //   rawMinX = 1 - box.maxX, rawMaxX = 1 - box.minX
+        //   rawMinY = 1 - box.maxY, rawMaxY = 1 - box.minY
+        let rawMinX = max(0.0, min(1.0, 1.0 - Double(box.maxX)))
+        let rawMaxX = max(0.0, min(1.0, 1.0 - Double(box.minX)))
+        let rawMinY = max(0.0, min(1.0, 1.0 - Double(box.maxY)))
+        let rawMaxY = max(0.0, min(1.0, 1.0 - Double(box.minY)))
+        let rawW = rawMaxX - rawMinX
+        let rawH = rawMaxY - rawMinY
+        guard rawW > 0.005, rawH > 0.005 else { return nil }
+
+        // Inset 15% per edge so we sample facial skin rather than background/hair corners.
+        let insetX = rawW * 0.15
+        let insetY = rawH * 0.15
+        let coreRect = CGRect(
+            x: rawMinX + insetX,
+            y: rawMinY + insetY,
+            width: max(0.001, rawW - insetX * 2.0),
+            height: max(0.001, rawH - insetY * 2.0)
+        )
+        return sampleYPlaneGrid(
+            pixelBuffer: pixelBuffer,
+            normalizedRect: coreRect,
+            gridSteps: 12
+        )
+    }
+
+    private static func sampleYPlaneGrid(
+        pixelBuffer: CVPixelBuffer,
+        normalizedRect: CGRect,
+        gridSteps: Int
+    ) -> (mean: Double, brightClippedRatio: Double)? {
+        guard gridSteps > 0,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return nil
         }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
-            return (128.0, 0.0)
+            return nil
         }
 
         let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
         let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
         let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-        guard width > 0, height > 0 else { return (128.0, 0.0) }
+        guard width > 0, height > 0 else { return nil }
+
+        let xStart = max(0, min(width - 1, Int((Double(normalizedRect.minX) * Double(width)).rounded(.down))))
+        let xEnd = max(xStart + 1, min(width, Int((Double(normalizedRect.maxX) * Double(width)).rounded(.up))))
+        let yStart = max(0, min(height - 1, Int((Double(normalizedRect.minY) * Double(height)).rounded(.down))))
+        let yEnd = max(yStart + 1, min(height, Int((Double(normalizedRect.maxY) * Double(height)).rounded(.up))))
+        let xSpan = max(1, xEnd - xStart)
+        let ySpan = max(1, yEnd - yStart)
 
         let isVideoRange = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let brightThreshold = isVideoRange ? 228 : 245
 
         let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
-        let samples = 16
         var sum = 0
         var brightCount = 0
         var totalCount = 0
 
-        let xStart = Int(Double(width) * 0.2)
-        let xSpan = max(1, Int(Double(width) * 0.6))
-        let yStart = Int(Double(height) * 0.2)
-        let ySpan = max(1, Int(Double(height) * 0.6))
-
-        for iy in 0..<samples {
-            let y = min(height - 1, yStart + (iy * ySpan) / samples)
+        for iy in 0..<gridSteps {
+            let y = min(height - 1, yStart + (iy * ySpan) / gridSteps)
             let row = ptr.advanced(by: y * bytesPerRow)
-            for ix in 0..<samples {
-                let x = min(width - 1, xStart + (ix * xSpan) / samples)
+            for ix in 0..<gridSteps {
+                let x = min(width - 1, xStart + (ix * xSpan) / gridSteps)
                 let val = Int(row[x])
                 sum += val
                 if val >= brightThreshold {
@@ -484,7 +578,7 @@ nonisolated final class FaceCropExtractor {
             }
         }
 
-        guard totalCount > 0 else { return (128.0, 0.0) }
+        guard totalCount > 0 else { return nil }
         let rawMean = Double(sum) / Double(totalCount)
         let normalizedMean: Double
         if isVideoRange {

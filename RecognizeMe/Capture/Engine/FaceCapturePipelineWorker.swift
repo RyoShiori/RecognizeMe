@@ -26,6 +26,9 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
     private let store: PoseBucketStore
     private let cropExtractor: FaceCropExtractor
     private let emitsFrameTelemetry: Bool
+    private let sessionID: String
+    private let sessionStartedAt: CFAbsoluteTime
+    private let auditLog: EnrollmentAuditLog
     private let onEvent: @Sendable (FaceCaptureEvent) -> Void
     private let onRequiredBucketsCompleted: @Sendable (EnrollmentSampleBatch) -> Void
 
@@ -34,9 +37,14 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
     private var hasRecognizedQualifiedFace = false
     private var lastProcessedTime: CFAbsoluteTime = 0
     private var lastReportedTarget: FacePoseDirection? = .center
+    private var lastAuditedLightingSource: LightingSignalSource? = nil
+    private var lastAuditedFallbackReason: ALSFallbackReason? = nil
+    private var lastFaultHeartbeatTime: CFAbsoluteTime = 0
 
     /// Target processing cadence (`~12.5 Hz`, aligned with `minBucketSampleIntervalSeconds = 0.08 s`).
     private let minFrameInterval: CFAbsoluteTime = 0.08
+    /// Interval between throttled persistent audit heartbeats while a feedback fault persists.
+    private let faultHeartbeatInterval: CFAbsoluteTime = 5.0
 
     /// Persistent Vision requests reused across frames.
     private let rectRequest: VNDetectFaceRectanglesRequest = {
@@ -58,6 +66,9 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
         store: PoseBucketStore,
         ambientLightSensor: (any AmbientLightSensorProviding)?,
         emitsFrameTelemetry: Bool,
+        sessionID: String = UUID().uuidString,
+        sessionStartedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        auditLog: EnrollmentAuditLog = .shared,
         onEvent: @escaping @Sendable (FaceCaptureEvent) -> Void,
         onRequiredBucketsCompleted: @escaping @Sendable (EnrollmentSampleBatch) -> Void
     ) {
@@ -70,6 +81,9 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
             enablesDirectALS: configuration.enablesDirectALS
         )
         self.emitsFrameTelemetry = emitsFrameTelemetry
+        self.sessionID = sessionID
+        self.sessionStartedAt = sessionStartedAt
+        self.auditLog = auditLog
         self.onEvent = onEvent
         self.onRequiredBucketsCompleted = onRequiredBucketsCompleted
         super.init()
@@ -157,11 +171,21 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
         var isFaceOccluded = false
         var areEyesClosedOrCovered = false
         var captureQuality: Double?
+        var faceMeanLuminance: Double?
+        var faceBrightClippedRatio: Double?
 
         if validFaces.count == 1 {
             let face = validFaces[0]
             primaryFace = face
             let box = face.boundingBox
+
+            if let faceLuma = FaceCropExtractor.sampleFaceLuminance(
+                pixelBuffer: pixelBuffer,
+                mirroredVisionBoundingBox: box
+            ) {
+                faceMeanLuminance = faceLuma.mean
+                faceBrightClippedRatio = faceLuma.brightClippedRatio
+            }
 
             // Project normalized sensor rect into the visible 1:1 aspectFill square crop.
             let visCenterX: Double
@@ -241,12 +265,76 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
             estimatedLux: lighting.estimatedLux,
             lightingSource: lighting.lightingSource,
             meanLuminance: lighting.meanLuminance,
-            brightClippedRatio: lighting.brightClippedRatio
+            brightClippedRatio: lighting.brightClippedRatio,
+            faceMeanLuminance: faceMeanLuminance,
+            faceBrightClippedRatio: faceBrightClippedRatio
         )
         let arbitration = arbiter.process(metrics)
 
+        let elapsedMs = max(0, Int(((now - sessionStartedAt) * 1000.0).rounded()))
+
+        // Lazy side-by-side EXIF enrichment: extracted at most once per frame ONLY when an audit event fires.
+        var cachedLazyExif: (
+            estimatedLux: Double?,
+            exposureISO: Float?,
+            exposureDurationSeconds: Double?,
+            brightnessValue: Double?
+        )?
+        func recordAudit(_ event: String) {
+            let exifLux: Double?
+            let exifISO: Float?
+            let exifDuration: Double?
+            if lighting.exifEstimatedLux != nil || lighting.exposureISO != nil || lighting.exposureDurationSeconds != nil {
+                exifLux = lighting.exifEstimatedLux
+                exifISO = lighting.exposureISO
+                exifDuration = lighting.exposureDurationSeconds
+            } else {
+                let resolved = cachedLazyExif ?? FaceCropExtractor.extractExifExposure(from: sampleBuffer)
+                cachedLazyExif = resolved
+                exifLux = resolved.estimatedLux
+                exifISO = resolved.exposureISO
+                exifDuration = resolved.exposureDurationSeconds
+            }
+            auditLog.append(EnrollmentAuditRecord(
+                sessionID: sessionID,
+                event: event,
+                feedback: arbitration.displayedFeedback?.diagnosticName ?? "none",
+                rawFault: arbitration.rawFrameFault?.diagnosticName ?? "none",
+                lightingSource: lighting.lightingSource.rawValue,
+                fallbackReason: lighting.fallbackReason?.rawValue,
+                alsService: lighting.alsServiceDescription,
+                alsIsBuiltIn: lighting.alsIsBuiltIn,
+                clamshellClosed: lighting.clamshellClosed,
+                estimatedLux: lighting.estimatedLux,
+                alsLevelLux: lighting.alsLevelLux,
+                alsTimestampTicks: lighting.alsTimestampTicks,
+                exifEstimatedLux: exifLux,
+                exposureISO: exifISO,
+                exposureDurationSeconds: exifDuration,
+                meanLuminance: lighting.meanLuminance,
+                faceMeanLuminance: faceMeanLuminance,
+                brightClippedRatio: lighting.brightClippedRatio,
+                validFaceCount: validFaces.count,
+                faceSpan: faceSpan,
+                captureQuality: captureQuality,
+                elapsedMs: elapsedMs
+            ))
+        }
+
+        if lighting.lightingSource != lastAuditedLightingSource || lighting.fallbackReason != lastAuditedFallbackReason {
+            lastAuditedLightingSource = lighting.lightingSource
+            lastAuditedFallbackReason = lighting.fallbackReason
+            recordAudit("lighting_source_active")
+        }
+
         if arbitration.didDisplayedFeedbackChange {
+            lastFaultHeartbeatTime = now
+            recordAudit("feedback_changed")
             onEvent(.feedbackChanged(arbitration.displayedFeedback))
+        } else if arbitration.displayedFeedback != nil,
+                  (now - lastFaultHeartbeatTime) >= faultHeartbeatInterval {
+            lastFaultHeartbeatTime = now
+            recordAudit("lighting_heartbeat")
         }
 
         // One-shot ring-segmentation trigger: fires IMMEDIATELY on the VERY FIRST frame that passes
@@ -254,6 +342,7 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
         // without waiting for the `center` bucket to reach 5/5.
         if validFaces.count == 1 && arbitration.isQualifiedFrame && !hasRecognizedQualifiedFace {
             hasRecognizedQualifiedFace = true
+            recordAudit("first_qualified_face")
             onEvent(.qualifiedFaceRecognized)
         }
 
@@ -353,15 +442,17 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
                 exifEstimatedLux: lighting.exifEstimatedLux,
                 alsFallbackReason: lighting.fallbackReason,
                 meanLuminance: lighting.meanLuminance,
+                faceMeanLuminance: faceMeanLuminance,
                 activeFeedback: arbitration.displayedFeedback
             )
             let luxStr = lighting.estimatedLux.map { String(format: "%.2f", $0) } ?? "nil"
             let exifStr = lighting.exifEstimatedLux.map { String(format: "%.2f", $0) } ?? "nil"
             let lumaStr = String(format: "%.1f", lighting.meanLuminance)
+            let faceLumaStr = faceMeanLuminance.map { String(format: "%.1f", $0) } ?? "nil"
             let fbStr = arbitration.displayedFeedback.map { "\($0)" } ?? "none"
             let reasonStr = lighting.fallbackReason?.rawValue ?? "none"
             Self.telemetryLogger.info(
-                "[Telemetry] source=\(lighting.lightingSource.rawValue, privacy: .public) lux=\(luxStr, privacy: .public) exifLux=\(exifStr, privacy: .public) meanLuma=\(lumaStr, privacy: .public) feedback=\(fbStr, privacy: .public) fallbackReason=\(reasonStr, privacy: .public)"
+                "[Telemetry] source=\(lighting.lightingSource.rawValue, privacy: .public) lux=\(luxStr, privacy: .public) exifLux=\(exifStr, privacy: .public) meanLuma=\(lumaStr, privacy: .public) faceLuma=\(faceLumaStr, privacy: .public) feedback=\(fbStr, privacy: .public) fallbackReason=\(reasonStr, privacy: .public)"
             )
             onEvent(.frameTelemetry(telemetry))
         }

@@ -778,6 +778,51 @@ nonisolated enum CameraDeviceSelector {
         }
     }
 
+    /// Single-pass non-secret camera diagnostic metadata for `RecognizeMeDiagnosticExporter`
+    /// (zero Keychain reads; one `CMIODeviceCatalog` snapshot across all discovered devices).
+    nonisolated struct DiagnosticCameraRecord: @unchecked Sendable {
+        let device: AVCaptureDevice
+        let plugInBundleID: String?
+        let isVirtual: Bool
+        let isUsableAppleCamera: Bool
+        let isSelectedDefault: Bool
+    }
+
+    static func collectDiagnosticCameraRecords() -> [DiagnosticCameraRecord] {
+        let catalog = CMIODeviceCatalog.current()
+        let defaultSelectedID: String?
+        if let builtIn = selectBuiltInCamera(using: catalog) {
+            defaultSelectedID = builtIn.uniqueID
+        } else {
+            defaultSelectedID = discoverExternalCandidates(using: catalog).appleDisplay?.device.uniqueID
+        }
+
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        return discovery.devices.map { device in
+            let meta = catalog.metadata(for: device)
+            let isVirtual = isVirtualCamera(
+                transportType: device.transportType,
+                deviceType: device.deviceType,
+                plugInBundleID: meta.plugInBundleID,
+                modelID: device.modelID,
+                localizedName: device.localizedName
+            )
+            let isAppleUsable = isUsableBuiltInCamera(device, catalog: catalog)
+                || isUsableAppleDisplayCamera(device, metadata: meta)
+            return DiagnosticCameraRecord(
+                device: device,
+                plugInBundleID: meta.plugInBundleID,
+                isVirtual: isVirtual,
+                isUsableAppleCamera: isAppleUsable,
+                isSelectedDefault: (defaultSelectedID != nil && device.uniqueID == defaultSelectedID)
+            )
+        }
+    }
+
 }
 
 nonisolated struct EnrollmentCameraCandidates<Candidate: Sendable>: Sendable {
@@ -1277,6 +1322,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
     /// Non-nil when `lightingSource == .exifFallback`.
     let alsFallbackReason: ALSFallbackReason?
     let meanLuminance: Double
+    let faceMeanLuminance: Double?
     let activeFeedback: CaptureFeedback?
 
     init(
@@ -1294,6 +1340,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
         exifEstimatedLux: Double? = nil,
         alsFallbackReason: ALSFallbackReason? = nil,
         meanLuminance: Double,
+        faceMeanLuminance: Double? = nil,
         activeFeedback: CaptureFeedback?
     ) {
         self.timestamp = timestamp
@@ -1310,6 +1357,7 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
         self.exifEstimatedLux = exifEstimatedLux
         self.alsFallbackReason = alsFallbackReason
         self.meanLuminance = meanLuminance
+        self.faceMeanLuminance = faceMeanLuminance
         self.activeFeedback = activeFeedback
     }
 }

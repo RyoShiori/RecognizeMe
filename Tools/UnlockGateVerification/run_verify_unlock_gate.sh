@@ -34,6 +34,7 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Capture/CaptureModels.swift" \
     "$ROOT/RecognizeMe/Capture/SoundEffectPlayer.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/AmbientLightSensorReader.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/EnrollmentAuditLog.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureTypes.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCropExtractor.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FeedbackArbiter.swift" \

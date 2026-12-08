@@ -38,6 +38,7 @@ final class CaptureCoordinator {
 
     var isNotchExpanded: Bool = false
     var isNotchContentVisible: Bool = false
+    var isCancellingCapture: Bool = false
     var previewLayer: AVCaptureVideoPreviewLayer? = nil
     var hasLiveCameraFrame: Bool = false
     var notchMetrics: NotchPanelMetrics = .resolve(for: nil)
@@ -70,6 +71,9 @@ final class CaptureCoordinator {
     @ObservationIgnored var activeRunID = UUID()
     @ObservationIgnored var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var keyDownMonitor: Any?
+    @ObservationIgnored private var globalKeyDownMonitor: Any?
+    @ObservationIgnored private var systemInterruptObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var distributedInterruptObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var savingStartedAt: CFAbsoluteTime?
     @ObservationIgnored private var isNotchPresented: Bool = false
     @ObservationIgnored private let externalCameraConfirmationBox = ExternalCameraConfirmationBox()
@@ -223,6 +227,7 @@ final class CaptureCoordinator {
         showsSimulatedCameraBackdrop = false
         previewLayer = nil
         hasLiveCameraFrame = false
+        isCancellingCapture = false
         phase = .initializing
         ringStage = .initial
         fillState = .empty
@@ -233,9 +238,11 @@ final class CaptureCoordinator {
         externalCameraIdentity = nil
         externalCameraConsentFlow.reset()
 
-        // Dim & freeze the App window in Waiting State (never hidden or closed).
+        // Transition App window into calm Waiting State (with interactive Cancel button).
         step = .capturing
         installCancelKeyMonitor()
+
+        let sessionContext = "role=\(enrollmentTarget.role.rawValue) anchor=\(notchMetrics.anchorKind == .physicalNotch ? "physicalNotch" : "topEdgeFallback")"
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -261,6 +268,7 @@ final class CaptureCoordinator {
                 }
             }.value
             await engine.start(
+                sessionContext: sessionContext,
                 approvedExternalCamera: approvedExternalCamera,
                 confirmExternalCamera: { [weak self] identity in
                     guard let self else { return false }
@@ -307,7 +315,7 @@ final class CaptureCoordinator {
     }
 
     func rejectExternalCameraUse() {
-        cancelCapture()
+        cancelCapture(source: "external_camera_declined")
     }
 
     private func finishExternalCameraConfirmation(accepted: Bool) {
@@ -318,25 +326,40 @@ final class CaptureCoordinator {
         continuation.resume(returning: accepted)
     }
 
-    /// Cancels active enrollment (e.g. via Esc key or `⌘.` during capture): stops camera,
-    /// retracts notch panel, brightens App window, and returns to Tutorial.
-    func cancelCapture() {
-        guard step == .capturing || step == .confirmingExternalCamera else { return }
+    /// Cancels active enrollment (via Notch close button, Waiting Cancel button, Esc/⌘., external camera decline, or screen lock/sleep):
+    /// stops camera, retracts notch panel, brightens App window, and returns to Tutorial.
+    func cancelCapture(source: String = "user") {
+        guard (step == .capturing || step == .confirmingExternalCamera),
+              phase != .saved,
+              !isCancellingCapture else {
+            return
+        }
         let wasConfirmingExternalCamera = step == .confirmingExternalCamera
+        isCancellingCapture = true
+        let lastFeedback = activeFeedback
+        captureEngine?.recordSessionAudit(
+            event: "session_cancelled",
+            detail: "source=\(source)",
+            feedback: lastFeedback
+        )
+
         let runID = UUID()
         activeRunID = runID
         cancelTasksAndMonitors()
         soundPlayer.stopAll()
         stopEngine(clearRetainedSamples: true)
+        notchController.setIgnoresMouseEvents(true)
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if wasConfirmingExternalCamera {
+                self.isCancellingCapture = false
                 self.step = .tutorial(.welcome)
                 return
             }
             await self.retractAndHideNotchPanel(runID: runID)
             guard !Task.isCancelled, self.activeRunID == runID else { return }
+            self.isCancellingCapture = false
             self.step = .tutorial(.welcome)
         }
     }
@@ -379,11 +402,19 @@ final class CaptureCoordinator {
         isNotchPresented = false
         isNotchExpanded = false
         isNotchContentVisible = false
+        isCancellingCapture = false
         step = .tutorial(page)
     }
 
     /// Cleanly tears down all resources (e.g. on app termination / window close).
-    func shutdown() {
+    func shutdown(reason: String = "window_closed") {
+        if (step == .capturing || step == .confirmingExternalCamera), phase != .saved, !isCancellingCapture {
+            captureEngine?.recordSessionAudit(
+                event: "session_cancelled",
+                detail: "source=\(reason)",
+                feedback: activeFeedback
+            )
+        }
         activeRunID = UUID()
         cancelTasksAndMonitors()
         soundPlayer.unloadAll()
@@ -394,6 +425,7 @@ final class CaptureCoordinator {
         isNotchPresented = false
         isNotchExpanded = false
         isNotchContentVisible = false
+        isCancellingCapture = false
         step = .tutorial(.welcome)
     }
 
@@ -549,6 +581,7 @@ final class CaptureCoordinator {
             //    (b) Live camera preview smoothly Gaussian-blurs (`phase = .saved`)
             //    (c) Liquid Glass StrokedCheckmark draws inside the shrinking ring (`showCheckmark = true`)
             self.removeCancelKeyMonitor()
+            self.notchController.setIgnoresMouseEvents(true)
             self.phase = .saved
             self.ringStage = .contracted
             self.showCheckmark = true
@@ -665,7 +698,7 @@ final class CaptureCoordinator {
         isNotchExpanded = false
         isNotchContentVisible = false
 
-        notchController.show(metrics: notchMetrics) { [weak self] in
+        notchController.show(metrics: notchMetrics, ignoresMouseEvents: false) { [weak self] in
             if let self {
                 NotchCaptureView(coordinator: self, language: self.language)
             }
@@ -684,6 +717,7 @@ final class CaptureCoordinator {
 
     private func retractAndHideNotchPanel(runID: UUID) async {
         guard !Task.isCancelled, activeRunID == runID else { return }
+        notchController.setIgnoresMouseEvents(true)
         guard isNotchExpanded || isNotchContentVisible else {
             if isNotchPresented {
                 notchController.orderOut()
@@ -723,18 +757,62 @@ final class CaptureCoordinator {
         removeCancelKeyMonitor()
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self,
-                  self.step == .capturing || self.step == .confirmingExternalCamera else {
+                  (self.step == .capturing || self.step == .confirmingExternalCamera),
+                  self.phase != .saved else {
                 return event
             }
             let isEscape = event.keyCode == 53
             let isCommandPeriod = event.modifierFlags.contains(.command)
                 && event.charactersIgnoringModifiers == "."
             if isEscape || isCommandPeriod {
-                self.cancelCapture()
+                self.cancelCapture(source: isEscape ? "escape_key" : "command_period")
                 return nil
             }
             return event
         }
+
+        // Also listen globally for Escape while live capture is expanded so switching focus
+        // to another window never strands the floating Notch panel on top of all spaces.
+        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.step == .capturing, self.phase != .saved else { return }
+                self.cancelCapture(source: "global_escape_key")
+            }
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+        ]
+        systemInterruptObservers = sleepNames.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          (self.step == .capturing || self.step == .confirmingExternalCamera),
+                          self.phase != .saved else { return }
+                    self.cancelCapture(source: "system_sleep")
+                }
+            }
+        }
+
+        let dnc = DistributedNotificationCenter.default()
+        let lockObs = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // Anchor against WindowServer ground truth so spoofed notifications cannot DoS enrollment.
+                guard LockScreenSessionMonitor.queryCGSessionIsLocked() else { return }
+                guard let self,
+                      (self.step == .capturing || self.step == .confirmingExternalCamera),
+                      self.phase != .saved else { return }
+                self.cancelCapture(source: "screen_locked")
+            }
+        }
+        distributedInterruptObservers = [lockObs]
     }
 
     private func removeCancelKeyMonitor() {
@@ -742,6 +820,20 @@ final class CaptureCoordinator {
             NSEvent.removeMonitor(monitor)
             keyDownMonitor = nil
         }
+        if let monitor = globalKeyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalKeyDownMonitor = nil
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in systemInterruptObservers {
+            wsCenter.removeObserver(obs)
+        }
+        systemInterruptObservers.removeAll()
+        let dnc = DistributedNotificationCenter.default()
+        for obs in distributedInterruptObservers {
+            dnc.removeObserver(obs)
+        }
+        distributedInterruptObservers.removeAll()
     }
 }
 

@@ -46,6 +46,7 @@ final class PrefPaneViewModel {
     var statusBannerMessage: String? = nil
     private(set) var isPerformingUninstall: Bool = false
     private(set) var isRevokingExternalCameraApproval: Bool = false
+    private(set) var isExportingDiagnostics: Bool = false
     var pendingConfirmation: PrefPaneConfirmation? = nil
 
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
@@ -374,6 +375,7 @@ final class PrefPaneViewModel {
             task.cancel()
         }
         followUpTasks.removeAll()
+        isExportingDiagnostics = false
     }
 
     /// Coalesced off-main disk refresh that updates `@Observable` properties only while the pane
@@ -575,6 +577,46 @@ final class PrefPaneViewModel {
                     }
                 }
             }
+        }
+    }
+
+    func exportDiagnosticLogs() {
+        guard !isPerformingUninstall, !isExportingDiagnostics else { return }
+        statusBannerMessage = nil
+        isExportingDiagnostics = true
+
+        func launchExportUI() {
+            RecognizeMeSettingsStore.launchMainApp(
+                arguments: ["--background", "--export-logs-ui"],
+                lastReportedPath: status?.appBundlePath
+            ) { [weak self] ok in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.isActive && !ok {
+                        self.statusBannerMessage = L10n.string("pane.banner.appNotFound")
+                    }
+                    self.isExportingDiagnostics = false
+                }
+            }
+        }
+
+        if RecognizeMeSettingsStore.isMainAppRunning() {
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let delivered = await RecognizeMeIPC.sendCommandAndWait(
+                    .exportDiagnosticLogs,
+                    timeoutSeconds: 2.0
+                )
+                guard !Task.isCancelled else { return }
+                if !delivered && self.isActive {
+                    launchExportUI()
+                    return
+                }
+                self.isExportingDiagnostics = false
+            }
+            trackFollowUpTask(task)
+        } else {
+            launchExportUI()
         }
     }
 

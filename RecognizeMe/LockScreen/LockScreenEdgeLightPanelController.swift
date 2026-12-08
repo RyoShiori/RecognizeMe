@@ -372,7 +372,7 @@ final class LockScreenEdgeLightPanelController {
         // Single lightweight completion timer to orderOut and detach from space 401 once the GPU fade finishes.
         dismissCleanupTask = Task { @MainActor [weak self] in
             let waitMs = max(16, Int((fadeSec * 1000.0).rounded()) + 20)
-            try? await Task.sleep(for: .milliseconds(waitMs))
+            try? await Task.sleep(for: .milliseconds(waitMs), tolerance: .milliseconds(5))
             guard !Task.isCancelled, let self, self.transitionGeneration == gen, !self.isLit else { return }
             self.orderOutAndDetachNow(restoreBrightnessImmediately: false)
         }

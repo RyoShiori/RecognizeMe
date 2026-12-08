@@ -37,6 +37,8 @@ nonisolated enum ALSFallbackReason: String, Codable, Equatable, Hashable, Sendab
     case hidClientUnavailable = "hid_client_unavailable"
     /// No readable built-in ALS HID service matched `0xFF00 / 0x04` (e.g., Mac without ALS).
     case sensorServiceNotFound = "sensor_service_not_found"
+    /// Built-in laptop lid is closed (clamshell mode) and no external display ALS is available.
+    case clamshellClosed = "clamshell_closed"
     /// `IOHIDServiceClientCopyEvent` returned NULL or a non-finite/negative illuminance reading.
     case eventReadFailed = "event_read_failed"
 }
@@ -57,6 +59,46 @@ nonisolated struct ALSReading: Equatable, Sendable {
     let serviceClass: String
     /// Active HID event system client mode (e.g., `"RateControlled"` or `"Monitor"`).
     let clientTypeName: String
+    /// Whether the matched HID ALS service reports `Built-In == true`.
+    let isBuiltIn: Bool
+
+    init(
+        lux: Double,
+        levelLux: Int64,
+        cieYLux: Double?,
+        timestampTicks: UInt64,
+        serviceClass: String,
+        clientTypeName: String,
+        isBuiltIn: Bool = false
+    ) {
+        self.lux = lux
+        self.levelLux = levelLux
+        self.cieYLux = cieYLux
+        self.timestampTicks = timestampTicks
+        self.serviceClass = serviceClass
+        self.clientTypeName = clientTypeName
+        self.isBuiltIn = isBuiltIn
+    }
+}
+
+/// Strictly read-only diagnostic summary for a single discovered HID ambient light sensor.
+nonisolated struct ALSServiceDiagnostic: Codable, Equatable, Sendable {
+    let ioClass: String
+    let product: String?
+    let isBuiltIn: Bool
+    let clientTypeName: String
+    let levelLux: Int64?
+    let cieYLux: Double?
+    let resolvedLux: Double?
+    let timestampTicks: UInt64?
+}
+
+/// Strictly read-only snapshot of all ambient light sensors and laptop lid state for diagnostics.
+nonisolated struct ALSDiagnosticsSnapshot: Codable, Equatable, Sendable {
+    let appleClamshellClosed: Bool?
+    let activeServiceDescription: String
+    let unavailableReason: String?
+    let services: [ALSServiceDiagnostic]
 }
 
 /// Injectable abstraction over hardware ALS reading for production and deterministic fallback/hysteresis tests.
@@ -70,6 +112,12 @@ nonisolated protocol AmbientLightSensorProviding: AnyObject, Sendable {
     /// Performs a fast, read-only poll of the current ambient illuminance in lux.
     /// Returns `nil` whenever direct ALS is disabled, unavailable, or fails to produce a valid sample.
     func readCurrentLux() -> ALSReading?
+    /// Current laptop clamshell state (`true` when built-in lid is closed, `nil` on desktops or unavailable).
+    var isClamshellClosed: Bool? { get }
+}
+
+nonisolated extension AmbientLightSensorProviding {
+    var isClamshellClosed: Bool? { nil }
 }
 
 // MARK: - Disabled / Static Stub Provider (For Fallback Testing & Opt-Out Config)
@@ -137,9 +185,12 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         var clientRef: UnsafeMutableRawPointer?
         var serviceObject: AnyObject?
         var matchedServiceClass: String = "unavailable"
+        var matchedServiceIsBuiltIn: Bool = false
         var activeClientTypeName: String = "none"
         var lastUnavailableReason: ALSFallbackReason?
         var lastReprobeTime: CFAbsoluteTime = 0
+        var cachedClamshellClosed: Bool? = nil
+        var lastClamshellQueryTime: CFAbsoluteTime = 0
     }
 
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "Lighting")
@@ -148,6 +199,25 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
     private let iokitHandle: UnsafeMutableRawPointer?
     private let symbols: ResolvedSymbols?
     private let reprobeCooldownSeconds: CFAbsoluteTime = 2.0
+    private let clamshellCacheTTLSeconds: CFAbsoluteTime
+    private let clamshellStateProvider: @Sendable () -> Bool?
+
+    /// Read-only query of `IOPMrootDomain`'s `AppleClamshellState` (`true` when built-in laptop lid is closed).
+    static func queryAppleClamshellState() -> Bool? {
+        guard let matching = IOServiceMatching("IOPMrootDomain") else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+        return (prop as? NSNumber)?.boolValue
+    }
 
     /// Factory respecting `FaceCaptureConfiguration.enablesDirectALS` (and `RECOGNIZEME_DISABLE_ALS=1` in Debug).
     static func makeDefault(enabled: Bool = true) -> any AmbientLightSensorProviding {
@@ -163,12 +233,25 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         return IOHIDAmbientLightSensorReader()
     }
 
-    init() {
+    init(
+        clamshellStateProvider: (@Sendable () -> Bool?)? = nil,
+        clamshellCacheTTLSeconds: CFAbsoluteTime? = nil,
+        logOnInit: Bool = true
+    ) {
+        if let customProvider = clamshellStateProvider {
+            self.clamshellStateProvider = customProvider
+            self.clamshellCacheTTLSeconds = clamshellCacheTTLSeconds ?? 0.0
+        } else {
+            self.clamshellStateProvider = IOHIDAmbientLightSensorReader.queryAppleClamshellState
+            self.clamshellCacheTTLSeconds = clamshellCacheTTLSeconds ?? 0.5
+        }
         guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else {
             self.iokitHandle = nil
             self.symbols = nil
             self.state.withLock { $0.lastUnavailableReason = .iokitSymbolsUnavailable }
-            Self.logger.notice("[ALS] Unavailable: dlopen(IOKit) failed -> source=exif_fallback reason=iokit_symbols_unavailable")
+            if logOnInit {
+                Self.logger.notice("[ALS] Unavailable: dlopen(IOKit) failed -> source=exif_fallback reason=iokit_symbols_unavailable")
+            }
             return
         }
         self.iokitHandle = handle
@@ -184,7 +267,9 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
               let getInt = Self.loadSymbol(handle, "IOHIDEventGetIntegerValue", as: EventGetIntFn.self) else {
             self.symbols = nil
             self.state.withLock { $0.lastUnavailableReason = .iokitSymbolsUnavailable }
-            Self.logger.notice("[ALS] Unavailable: required IOHIDEventSystem symbols missing -> source=exif_fallback reason=iokit_symbols_unavailable")
+            if logOnInit {
+                Self.logger.notice("[ALS] Unavailable: required IOHIDEventSystem symbols missing -> source=exif_fallback reason=iokit_symbols_unavailable")
+            }
             return
         }
 
@@ -201,24 +286,30 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         )
         self.symbols = resolvedSymbols
 
+        let initialClamshell = self.clamshellStateProvider()
+        let now = CFAbsoluteTimeGetCurrent()
         let (initialReading, desc, reason) = state.withLock { s -> (ALSReading?, String, ALSFallbackReason?) in
-            let reading = Self.connectLocked(state: &s, symbols: resolvedSymbols)
+            s.cachedClamshellClosed = initialClamshell
+            s.lastClamshellQueryTime = now
+            let reading = Self.connectLocked(state: &s, symbols: resolvedSymbols, clamshellClosed: initialClamshell == true)
             return (reading, Self.describeLocked(state: s), s.lastUnavailableReason)
         }
 
-        if let reading = initialReading {
-            let luxFormatted = String(format: "%.2f", reading.lux)
-            Self.logger.info(
-                "[ALS] Connected: source=als_hid service=\(desc, privacy: .public) initialLux=\(luxFormatted, privacy: .public) level=\(reading.levelLux, privacy: .public)"
-            )
-        } else {
-            let unavailableReason = reason ?? .sensorServiceNotFound
-            if unavailableReason == .sensorServiceNotFound {
-                Self.logger.info("[ALS] No hardware sensor detected; using exif_fallback")
-            } else {
-                Self.logger.notice(
-                    "[ALS] Unavailable on startup: source=exif_fallback reason=\(unavailableReason.rawValue, privacy: .public)"
+        if logOnInit {
+            if let reading = initialReading {
+                let luxFormatted = String(format: "%.2f", reading.lux)
+                Self.logger.info(
+                    "[ALS] Connected: source=als_hid service=\(desc, privacy: .public) initialLux=\(luxFormatted, privacy: .public) level=\(reading.levelLux, privacy: .public)"
                 )
+            } else {
+                let unavailableReason = reason ?? .sensorServiceNotFound
+                if unavailableReason == .sensorServiceNotFound {
+                    Self.logger.info("[ALS] No hardware sensor detected; using exif_fallback")
+                } else {
+                    Self.logger.notice(
+                        "[ALS] Unavailable on startup: source=exif_fallback reason=\(unavailableReason.rawValue, privacy: .public)"
+                    )
+                }
             }
         }
     }
@@ -242,13 +333,50 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         state.withLock { Self.describeLocked(state: $0) }
     }
 
+    var isClamshellClosed: Bool? {
+        cachedClamshellState()
+    }
+
+    private func cachedClamshellState() -> Bool? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let ttl = clamshellCacheTTLSeconds
+        if ttl > 0 {
+            let cached: (valid: Bool, value: Bool?) = state.withLock { s in
+                if s.lastClamshellQueryTime > 0 && (now - s.lastClamshellQueryTime) < ttl {
+                    return (true, s.cachedClamshellClosed)
+                }
+                return (false, nil)
+            }
+            if cached.valid {
+                return cached.value
+            }
+        }
+        let fresh = clamshellStateProvider()
+        state.withLock { s in
+            s.cachedClamshellClosed = fresh
+            s.lastClamshellQueryTime = now
+        }
+        return fresh
+    }
+
     func readCurrentLux() -> ALSReading? {
         let syms = symbols
         let cooldown = reprobeCooldownSeconds
+        let clamshellClosed = (cachedClamshellState() == true)
         return state.withLock { s in
             guard let syms else {
                 s.lastUnavailableReason = .iokitSymbolsUnavailable
                 return nil
+            }
+
+            // Never trust a built-in MacBook ALS while the laptop lid is closed (it reads 0 lx inside
+            // the closed clamshell); drop it immediately and probe for an external display ALS instead.
+            if s.serviceObject != nil && s.matchedServiceIsBuiltIn && clamshellClosed {
+                Self.releaseClientLocked(state: &s)
+                s.matchedServiceClass = "unavailable"
+                s.matchedServiceIsBuiltIn = false
+                s.activeClientTypeName = "none"
+                s.lastUnavailableReason = .clamshellClosed
             }
 
             if let svcObj = s.serviceObject {
@@ -268,7 +396,7 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             let now = CFAbsoluteTimeGetCurrent()
             if now - s.lastReprobeTime >= effectiveCooldown {
                 s.lastReprobeTime = now
-                if let recovered = Self.connectLocked(state: &s, symbols: syms) {
+                if let recovered = Self.connectLocked(state: &s, symbols: syms, clamshellClosed: clamshellClosed) {
                     s.lastUnavailableReason = nil
                     return recovered
                 }
@@ -278,9 +406,110 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         }
     }
 
+    /// Collects a strictly read-only snapshot of all HID ambient light sensors and clamshell state
+    /// for diagnostic exports without mutating any IOKit/HID properties.
+    static func collectDiagnosticsSnapshot() -> ALSDiagnosticsSnapshot {
+        let clamshell = queryAppleClamshellState()
+        let reader = IOHIDAmbientLightSensorReader(logOnInit: false)
+        let activeDesc = reader.serviceDescription
+        let unavailReason = reader.unavailableReason?.rawValue
+
+        guard let syms = reader.symbols else {
+            return ALSDiagnosticsSnapshot(
+                appleClamshellClosed: clamshell,
+                activeServiceDescription: activeDesc,
+                unavailableReason: unavailReason,
+                services: []
+            )
+        }
+
+        let matching: CFDictionary = [
+            "PrimaryUsagePage": HIDConstants.appleVendorUsagePage,
+            "PrimaryUsage": HIDConstants.ambientLightUsage,
+        ] as CFDictionary
+
+        let candidateFactories = makeCandidateClientFactories(symbols: syms)
+        var fallbackCollected: [ALSServiceDiagnostic] = []
+        for candidate in candidateFactories {
+            guard let ref = candidate.make() else { continue }
+            defer { Unmanaged<AnyObject>.fromOpaque(ref).release() }
+            syms.setMatching(ref, matching)
+            guard let servicesPtr = syms.copyServices(ref),
+                  let services = Unmanaged<AnyObject>.fromOpaque(servicesPtr).takeRetainedValue() as? [AnyObject],
+                  !services.isEmpty else {
+                continue
+            }
+
+            var currentCollected: [ALSServiceDiagnostic] = []
+            for svcObj in services {
+                let ioClass = stringProperty(svcObj, key: "IOClass", copyProperty: syms.copyProperty) ?? "IOHIDService"
+                let product = stringProperty(svcObj, key: "Product", copyProperty: syms.copyProperty)
+                let isBuiltIn = boolProperty(svcObj, key: "Built-In", copyProperty: syms.copyProperty) ?? false
+                var probeState = SensorState()
+                probeState.matchedServiceClass = ioClass
+                probeState.matchedServiceIsBuiltIn = isBuiltIn
+                probeState.activeClientTypeName = candidate.name
+                let reading = readFromServiceLocked(svcObj, symbols: syms, state: probeState)
+                currentCollected.append(ALSServiceDiagnostic(
+                    ioClass: ioClass,
+                    product: product,
+                    isBuiltIn: isBuiltIn,
+                    clientTypeName: candidate.name,
+                    levelLux: reading?.levelLux,
+                    cieYLux: reading?.cieYLux,
+                    resolvedLux: reading?.lux,
+                    timestampTicks: reading?.timestampTicks
+                ))
+            }
+            if currentCollected.contains(where: { $0.resolvedLux != nil }) {
+                return ALSDiagnosticsSnapshot(
+                    appleClamshellClosed: clamshell,
+                    activeServiceDescription: activeDesc,
+                    unavailableReason: unavailReason,
+                    services: currentCollected
+                )
+            }
+            if fallbackCollected.isEmpty {
+                fallbackCollected = currentCollected
+            }
+        }
+
+        return ALSDiagnosticsSnapshot(
+            appleClamshellClosed: clamshell,
+            activeServiceDescription: activeDesc,
+            unavailableReason: unavailReason,
+            services: fallbackCollected
+        )
+    }
+
     // MARK: - Private IOHID Helpers (Strictly Read-Only, Called Under `state` Mutex)
 
-    private static func connectLocked(state s: inout SensorState, symbols syms: ResolvedSymbols?) -> ALSReading? {
+    /// Lazily constructs IOHID client factories in priority order (`RateControlled` first -> zero unsolicited
+    /// background HID event dispatch; `Monitor` / `Default` allocated ONLY if `RateControlled` fails).
+    private static func makeCandidateClientFactories(
+        symbols syms: ResolvedSymbols
+    ) -> [(name: String, make: () -> UnsafeMutableRawPointer?)] {
+        var factories: [(name: String, make: () -> UnsafeMutableRawPointer?)] = []
+        if let createWithType = syms.createWithType {
+            factories.append(("RateControlled", {
+                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeRateControlled, nil)
+            }))
+            factories.append(("Monitor", {
+                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeMonitor, nil)
+            }))
+        } else if let createClient = syms.createClient {
+            factories.append(("Default", {
+                createClient(kCFAllocatorDefault)
+            }))
+        }
+        return factories
+    }
+
+    private static func connectLocked(
+        state s: inout SensorState,
+        symbols syms: ResolvedSymbols?,
+        clamshellClosed: Bool
+    ) -> ALSReading? {
         releaseClientLocked(state: &s)
         guard let syms else {
             s.lastUnavailableReason = .iokitSymbolsUnavailable
@@ -292,22 +521,7 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             "PrimaryUsage": HIDConstants.ambientLightUsage,
         ] as CFDictionary
 
-        // Lazily construct IOHID clients in priority order (`RateControlled` first -> zero unsolicited
-        // background HID event dispatch; `Monitor` / `Default` allocated ONLY if `RateControlled` fails).
-        var candidateFactories: [(name: String, make: () -> UnsafeMutableRawPointer?)] = []
-        if let createWithType = syms.createWithType {
-            candidateFactories.append(("RateControlled", {
-                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeRateControlled, nil)
-            }))
-            candidateFactories.append(("Monitor", {
-                createWithType(kCFAllocatorDefault, HIDConstants.clientTypeMonitor, nil)
-            }))
-        } else if let createClient = syms.createClient {
-            candidateFactories.append(("Default", {
-                createClient(kCFAllocatorDefault)
-            }))
-        }
-
+        let candidateFactories = makeCandidateClientFactories(symbols: syms)
         guard !candidateFactories.isEmpty else {
             s.lastUnavailableReason = .hidClientUnavailable
             return nil
@@ -315,6 +529,7 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
 
         var sawAnyClient = false
         var sawAnyService = false
+        var skippedBuiltInDueToClamshell = false
 
         for candidate in candidateFactories {
             guard let ref = candidate.make() else { continue }
@@ -328,19 +543,32 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             }
             sawAnyService = true
 
-            // Prefer built-in SPU ALS service if multiple ALS services exist (e.g., Studio Display + MacBook).
-            let sortedServices = services.sorted { lhs, rhs in
-                let lhsBuiltIn = boolProperty(lhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
-                let rhsBuiltIn = boolProperty(rhs, key: "Built-In", copyProperty: syms.copyProperty) ?? false
-                return lhsBuiltIn && !rhsBuiltIn
+            // Prefer built-in SPU ALS when lid is open; skip built-in ALS when clamshell lid is closed
+            // so external displays (e.g. Studio Display) or EXIF/luminance fallback take over cleanly.
+            let annotatedServices: [(service: AnyObject, isBuiltIn: Bool)] = services.map { svc in
+                (svc, boolProperty(svc, key: "Built-In", copyProperty: syms.copyProperty) ?? false)
+            }
+            let eligibleServices: [(service: AnyObject, isBuiltIn: Bool)]
+            if clamshellClosed {
+                let externalOnly = annotatedServices.filter { !$0.isBuiltIn }
+                if externalOnly.count < annotatedServices.count {
+                    skippedBuiltInDueToClamshell = true
+                }
+                eligibleServices = externalOnly
+            } else {
+                eligibleServices = annotatedServices.sorted { lhs, rhs in
+                    lhs.isBuiltIn && !rhs.isBuiltIn
+                }
             }
 
-            for svcObj in sortedServices {
+            for entry in eligibleServices {
+                let svcObj = entry.service
                 let ioClass = stringProperty(svcObj, key: "IOClass", copyProperty: syms.copyProperty)
                     ?? stringProperty(svcObj, key: "Product", copyProperty: syms.copyProperty)
                     ?? "IOHIDService"
 
                 s.matchedServiceClass = ioClass
+                s.matchedServiceIsBuiltIn = entry.isBuiltIn
                 s.activeClientTypeName = candidate.name
 
                 if let reading = readFromServiceLocked(svcObj, symbols: syms, state: s) {
@@ -354,9 +582,12 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         }
 
         s.matchedServiceClass = "unavailable"
+        s.matchedServiceIsBuiltIn = false
         s.activeClientTypeName = "none"
         if !sawAnyClient {
             s.lastUnavailableReason = .hidClientUnavailable
+        } else if skippedBuiltInDueToClamshell && clamshellClosed {
+            s.lastUnavailableReason = .clamshellClosed
         } else {
             s.lastUnavailableReason = sawAnyService ? .eventReadFailed : .sensorServiceNotFound
         }
@@ -410,7 +641,8 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             cieYLux: cieY,
             timestampTicks: timestamp,
             serviceClass: s.matchedServiceClass,
-            clientTypeName: s.activeClientTypeName
+            clientTypeName: s.activeClientTypeName,
+            isBuiltIn: s.matchedServiceIsBuiltIn
         )
     }
 

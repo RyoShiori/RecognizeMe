@@ -56,6 +56,9 @@ final class FaceCaptureEngine {
     private var cardinalTimeoutTask: Task<Void, Never>?
     private var isActiveEnrollment = false
     private let generationBox = EngineGenerationCounter()
+    private let auditLog: EnrollmentAuditLog
+    private(set) var activeSessionID: String = UUID().uuidString
+    private var sessionStartedAt: CFAbsoluteTime = 0
 
     private nonisolated static var defaultEmitsFrameTelemetry: Bool {
         #if DEBUG
@@ -69,12 +72,27 @@ final class FaceCaptureEngine {
         configuration: FaceCaptureConfiguration = .defaultMac,
         sampleConsumer: (any FaceEnrollmentSampleConsumer)? = nil,
         ambientLightSensor: (any AmbientLightSensorProviding)? = nil,
-        emitsFrameTelemetry: Bool = FaceCaptureEngine.defaultEmitsFrameTelemetry
+        emitsFrameTelemetry: Bool = FaceCaptureEngine.defaultEmitsFrameTelemetry,
+        auditLog: EnrollmentAuditLog = .shared
     ) {
         self.configuration = configuration
         self.sampleConsumer = sampleConsumer
         self.ambientLightSensor = ambientLightSensor
         self.emitsFrameTelemetry = emitsFrameTelemetry
+        self.auditLog = auditLog
+    }
+
+    func recordSessionAudit(event: String, detail: String? = nil, feedback: CaptureFeedback? = nil) {
+        let elapsedMs: Int? = sessionStartedAt > 0
+            ? max(0, Int(((CFAbsoluteTimeGetCurrent() - sessionStartedAt) * 1000.0).rounded()))
+            : nil
+        auditLog.append(EnrollmentAuditRecord(
+            sessionID: activeSessionID,
+            event: event,
+            detail: detail,
+            feedback: feedback?.diagnosticName,
+            elapsedMs: elapsedMs
+        ))
     }
 
     // MARK: - Lifecycle
@@ -83,12 +101,25 @@ final class FaceCaptureEngine {
     /// shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer` off `@MainActor`, starts
     /// Vision face/pose/quality/bucket ingestion, and starts the 120 s overall enrollment timer.
     func start(
+        sessionContext: String? = nil,
         approvedExternalCamera: ExternalCameraMatchIdentity? = nil,
         confirmExternalCamera: (@MainActor (CameraDeviceIdentity) async -> Bool)? = nil
     ) async {
         stop(clearRetainedSamples: true)
 
         let startGen = generationBox.current()
+        let sessionID = UUID().uuidString
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        self.activeSessionID = sessionID
+        self.sessionStartedAt = startedAt
+        let log = self.auditLog
+
+        log.append(EnrollmentAuditRecord(
+            sessionID: sessionID,
+            event: "session_started",
+            detail: sessionContext,
+            elapsedMs: 0
+        ))
 
         // 1. Camera authorization (strictly on user action, never during Tutorial Page 1).
         let authorized = await ensureCameraAuthorization()
@@ -96,6 +127,7 @@ final class FaceCaptureEngine {
             return
         }
         guard authorized else {
+            recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.cameraPermissionDenied.diagnosticName)")
             emit(.enrollmentFailed(.cameraPermissionDenied))
             return
         }
@@ -179,12 +211,15 @@ final class FaceCaptureEngine {
             selectedCamera = camera
             selectedExternalMatchIdentity = camera.identity.matchIdentity
         case .cancelled:
+            recordSessionAudit(event: "session_cancelled", detail: "source=external_camera_declined")
             emit(.enrollmentCancelled)
             return
         case .noCamera:
+            recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.noCameraDetected.diagnosticName)")
             emit(.enrollmentFailed(.noCameraDetected))
             return
         case .unavailable:
+            recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.cameraUnavailable.diagnosticName)")
             emit(.enrollmentFailed(.cameraUnavailable))
             return
         }
@@ -199,6 +234,9 @@ final class FaceCaptureEngine {
             store: store,
             ambientLightSensor: self.ambientLightSensor,
             emitsFrameTelemetry: emitsFrameTelemetry,
+            sessionID: sessionID,
+            sessionStartedAt: startedAt,
+            auditLog: log,
             onEvent: { [weak self] event in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -308,6 +346,16 @@ final class FaceCaptureEngine {
                     Self.applyOptimalFormat(fmt, to: device)
                 }
 
+                let activeDims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+                let plugInID = CameraDeviceSelector.cmioPlugInBundleID(for: device.uniqueID) ?? "unknown"
+                let cameraDetail = "name=\(device.localizedName) model=\(device.modelID) plugIn=\(plugInID) dims=\(activeDims.width)x\(activeDims.height)"
+                log.append(EnrollmentAuditRecord(
+                    sessionID: sessionID,
+                    event: "camera_selected",
+                    detail: cameraDetail,
+                    elapsedMs: max(0, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded()))
+                ))
+
                 // Bind `AVCaptureVideoPreviewLayer` BEFORE `startRunning()` so both preview and
                 // Vision share the exact same `AVCaptureSession` with zero mid-stream rebuilds.
                 let layer = AVCaptureVideoPreviewLayer(session: newSession)
@@ -329,6 +377,7 @@ final class FaceCaptureEngine {
             newWorker.invalidate()
             if self.worker === newWorker { self.worker = nil }
             guard generationBox.current() == startGen, !Task.isCancelled else { return }
+            recordSessionAudit(event: "session_failed", detail: "reason=\(reason.diagnosticName)")
             emit(.enrollmentFailed(reason))
             return
         }
@@ -356,6 +405,7 @@ final class FaceCaptureEngine {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generationBox.current() == startGen, self.isActiveEnrollment else { return }
+                self.recordSessionAudit(event: "session_failed", detail: "reason=runtimeError")
                 self.stop(clearRetainedSamples: true)
                 self.emit(.enrollmentFailed(.sessionInterrupted))
             }
@@ -446,6 +496,8 @@ final class FaceCaptureEngine {
         if case .qualifiedFaceRecognized = event {
             // Start the 60.0 s cardinal poses timer the moment the ring splits on the first qualified face.
             startCardinalTimeoutTimer(generation: generation)
+        } else if case .centerBucketCompleted(let sampleCount) = event {
+            recordSessionAudit(event: "center_completed", detail: "samples=\(sampleCount)")
         }
 
         emit(event)
@@ -489,8 +541,13 @@ final class FaceCaptureEngine {
 
             guard let self, self.generationBox.current() == generation else { return }
             if !consumerSucceeded {
+                self.recordSessionAudit(event: "session_failed", detail: "reason=consumerFailed")
                 self.emit(.enrollmentFailed(.sessionInterrupted))
             } else {
+                self.recordSessionAudit(
+                    event: "session_completed",
+                    detail: "usedFewerAngles=\(rawBatch.usedFewerAngles) totalSamples=\(rawBatch.totalSampleCount)"
+                )
                 self.emit(.enrollmentCompleted(lightweightSummary))
             }
         }
@@ -514,6 +571,10 @@ final class FaceCaptureEngine {
 
             let collectedCount = self.retainedStore?.totalSampleCount ?? 0
             let filledCardinals = self.retainedStore?.filledCardinalCount ?? 0
+            self.recordSessionAudit(
+                event: "cardinal_timeout",
+                detail: "collectedSamples=\(collectedCount) filledCardinals=\(filledCardinals)"
+            )
             self.emit(.cardinalTimeoutReached(
                 collectedSampleCount: collectedCount,
                 filledCardinalCount: filledCardinals
@@ -529,6 +590,7 @@ final class FaceCaptureEngine {
             guard let self, self.generationBox.current() == generation, self.isActiveEnrollment, !Task.isCancelled else {
                 return
             }
+            self.recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.verificationTimeout.diagnosticName)")
             self.stop(clearRetainedSamples: true)
             self.emit(.enrollmentFailed(.verificationTimeout))
         }

@@ -46,6 +46,7 @@ nonisolated enum RecognizeMeSharedPaths {
     static let statusFileURL: URL = applicationSupportDirectory.appendingPathComponent("agent-status.json")
     static let vaultDirectoryURL: URL = applicationSupportDirectory.appendingPathComponent("Vault", isDirectory: true)
     static let agentEventLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("agent-events.jsonl")
+    static let enrollmentAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("enrollment-audit.jsonl")
     static let templateEvolutionAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("template-evolution-audit.jsonl")
     static let antiSpoofAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("anti-spoof-audit.jsonl")
     static let updateAuditLogFileURL: URL = applicationSupportDirectory.appendingPathComponent("update-audit.jsonl")
@@ -452,6 +453,7 @@ nonisolated enum RecognizeMeIPC {
         case setLoginItem = "setLoginItem"
         case refreshStatus = "refreshStatus"
         case checkForUpdates = "checkForUpdates"
+        case exportDiagnosticLogs = "exportDiagnosticLogs"
         case prepareUninstall = "prepareUninstall"
     }
 

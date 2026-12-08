@@ -65,6 +65,68 @@ private func writePNG(_ image: CGImage, to url: URL) -> Bool {
 }
 
 @MainActor
+private func pumpRunLoop(_ seconds: TimeInterval) {
+    let end = CACurrentMediaTime() + seconds
+    while CACurrentMediaTime() < end {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+    }
+}
+
+@MainActor
+@discardableResult
+private func pumpRunLoopUntil(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    if condition() { return true }
+    let end = CACurrentMediaTime() + timeout
+    while CACurrentMediaTime() < end {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+        if condition() { return true }
+    }
+    return condition()
+}
+
+/// Deterministic virtual clock/sleeper for testing async 60 Hz ramps without wall-clock VM scheduling flakes.
+@MainActor
+private final class ControlledRampClock {
+    var now: TimeInterval = 100.0
+    private(set) var parkCount: Int = 0
+    private var nextID: UInt64 = 0
+    private var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
+
+    var hasWaiter: Bool { !waiters.isEmpty }
+
+    func sleepOneFrame() async {
+        guard !Task.isCancelled else { return }
+        nextID &+= 1
+        let id = nextID
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    cont.resume()
+                } else {
+                    self.waiters[id] = cont
+                    self.parkCount += 1
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let cont = self.waiters.removeValue(forKey: id) {
+                    cont.resume()
+                }
+            }
+        }
+    }
+
+    func step(by delta: TimeInterval = 0.016) {
+        now += delta
+        let active = waiters
+        waiters.removeAll()
+        for cont in active.values {
+            cont.resume()
+        }
+    }
+}
+
+@MainActor
 @main
 struct VerifyEdgeLightMain {
     static func main() {
@@ -486,12 +548,6 @@ struct VerifyEdgeLightMain {
         // E8: Monotonic-Clock Animated Ramp & Live 6-Condition Stack Verification
         // =========================================================================
         print("\n=== E8: Live Animated Ramp & End-to-End 6-Condition Panel Verification ===")
-        func pumpRunLoop(_ seconds: TimeInterval) {
-            let end = Date().addingTimeInterval(seconds)
-            while Date() < end {
-                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            }
-        }
 
         let liveCtrl = LockScreenIslandController(configuration: LockScreenIslandConfiguration(
             spaceAbsoluteLevel: LockScreenSpaceManager.defaultAbsoluteLevel,
@@ -514,7 +570,10 @@ struct VerifyEdgeLightMain {
             (fadeInDiag?.isAttachedToSpace == true) &&
             ((fadeInDiag?.alphaValue ?? 0.0) >= 0.99)
         liveCtrl.dismissEdgeLight(animated: true)
-        pumpRunLoop(LockScreenEdgeLightSpec.fadeOutRampDurationSeconds + 0.14)
+        _ = pumpRunLoopUntil(timeout: 2.0) {
+            let d = liveCtrl.edgeLightController.diagnostics()
+            return d?.isVisible == false && d?.isAttachedToSpace == false && (d?.alphaValue ?? 1.0) == 0.0
+        }
         let fadeOutDiag = liveCtrl.edgeLightController.diagnostics()
         let fadeOutCleaned = (fadeOutDiag?.isVisible == false) &&
             (fadeOutDiag?.isAttachedToSpace == false) &&
@@ -559,7 +618,11 @@ struct VerifyEdgeLightMain {
             }
             liveCtrl.dismissEdgeLight(animated: !immediate)
             if !immediate {
-                pumpRunLoop(LockScreenEdgeLightSpec.fadeOutRampDurationSeconds + 0.14)
+                _ = pumpRunLoopUntil(timeout: 2.0) {
+                    !liveCtrl.edgeLightController.isVisible &&
+                        !liveCtrl.edgeLightController.isAttachedToSpace &&
+                        liveCtrl.spaceManager.attachedWindowCount == 2
+                }
             }
             let offOK = !liveCtrl.edgeLightController.isVisible &&
                 !liveCtrl.edgeLightController.isAttachedToSpace &&
@@ -662,42 +725,160 @@ struct VerifyEdgeLightMain {
             )
         )
 
-        // Smooth 60 Hz S-curve brightness ramp up (0.42 s) and smooth restore down (0.38 s)
+        // Smooth 60 Hz S-curve brightness ramp up (0.42 s) and smooth restore down (0.38 s):
+        // 1) Deterministic 60 Hz virtual-clock run verifies every 16 ms frame matches the smoothstep S-curve
+        //    (`3u^2 - 2u^3`), monotonicity, mid-ramp ledger retention, and exact completion independent of VM jitter.
+        // 2) Live wall-clock run exercises the default production `CACurrentMediaTime` + `Task.sleep` path end-to-end.
+        let detClock = ControlledRampClock()
+        let detDriver = MockBrightnessDriver()
+        detDriver.brightness = 0.20
+        let detCtrl = LockScreenEdgeLightBrightnessController(
+            driver: detDriver,
+            recoveryLedgerURL: ledgerURL,
+            monotonicTime: { detClock.now },
+            rampFrameSleep: { await detClock.sleepOneFrame() }
+        )
+
+        func awaitRampFrame(_ clock: ControlledRampClock, ctrl: LockScreenEdgeLightBrightnessController, after priorParks: Int) -> Bool {
+            pumpRunLoopUntil(timeout: 1.0) { clock.parkCount > priorParks || !ctrl.isRamping }
+        }
+
+        let upStartParks = detClock.parkCount
+        _ = detCtrl.boostToMaximumIfNeeded(displayID: 1, animated: true)
+        _ = awaitRampFrame(detClock, ctrl: detCtrl, after: upStartParks)
+        for _ in 0..<64 where detCtrl.isRamping {
+            let parks = detClock.parkCount
+            detClock.step(by: 0.016)
+            _ = awaitRampFrame(detClock, ctrl: detCtrl, after: parks)
+        }
+        let detUpValues = detDriver.setHistory.map(\.value)
+        var maxUpCurveErr: Float = 0.0
+        var detUpMonotonic = true
+        for (idx, val) in detUpValues.enumerated() {
+            let u = min(1.0, (Double(idx) * 0.016) / LockScreenEdgeLightSpec.brightnessRampUpDurationSeconds)
+            let expected = Float(0.20 + LockScreenEdgeLightBrightnessController.smoothstepProgress(u) * 0.80)
+            maxUpCurveErr = max(maxUpCurveErr, abs(val - expected))
+            if idx > 0 && val < detUpValues[idx - 1] - 1e-6 {
+                detUpMonotonic = false
+            }
+        }
+        let detReachedMax = !detCtrl.isRamping
+            && !detClock.hasWaiter
+            && abs(detDriver.brightness - 1.0) < 1e-4
+            && detUpValues.count >= 25
+            && detUpMonotonic
+            && maxUpCurveErr < 1e-5
+            && FileManager.default.fileExists(atPath: ledgerURL.path)
+
+        let downStartParks = detClock.parkCount
+        _ = detCtrl.restoreIfNeeded(animated: true)
+        _ = awaitRampFrame(detClock, ctrl: detCtrl, after: downStartParks)
+        var ledgerRetainedMidRamp = false
+        for stepIdx in 0..<64 where detCtrl.isRamping {
+            if stepIdx == 10 {
+                ledgerRetainedMidRamp = FileManager.default.fileExists(atPath: ledgerURL.path)
+            }
+            let parks = detClock.parkCount
+            detClock.step(by: 0.016)
+            _ = awaitRampFrame(detClock, ctrl: detCtrl, after: parks)
+        }
+        let detDownValues = Array(detDriver.setHistory.dropFirst(detUpValues.count).map(\.value))
+        var maxDownCurveErr: Float = 0.0
+        var detDownMonotonic = true
+        for (idx, val) in detDownValues.enumerated() {
+            let u = min(1.0, (Double(idx) * 0.016) / LockScreenEdgeLightSpec.brightnessRampDownDurationSeconds)
+            let expected = Float(1.00 - LockScreenEdgeLightBrightnessController.smoothstepProgress(u) * 0.80)
+            maxDownCurveErr = max(maxDownCurveErr, abs(val - expected))
+            if idx > 0 && val > detDownValues[idx - 1] + 1e-6 {
+                detDownMonotonic = false
+            }
+        }
+        let detRestoredCleanly = !detCtrl.isRamping
+            && !detClock.hasWaiter
+            && abs(detDriver.brightness - 0.20) < 1e-4
+            && detDownValues.count >= 22
+            && detDownMonotonic
+            && maxDownCurveErr < 1e-5
+            && ledgerRetainedMidRamp
+            && !FileManager.default.fileExists(atPath: ledgerURL.path)
+
+        // Live wall-clock production path smoke test (resilient to virtualized CI runner scheduling jitter).
         let smoothDriver = MockBrightnessDriver()
         smoothDriver.brightness = 0.20
         let smoothCtrl = LockScreenEdgeLightBrightnessController(driver: smoothDriver, recoveryLedgerURL: ledgerURL)
         _ = smoothCtrl.boostToMaximumIfNeeded(displayID: 1, animated: true)
-        pumpRunLoop(LockScreenEdgeLightSpec.brightnessRampUpDurationSeconds + 0.12)
-        let stepsUp = smoothDriver.setHistory.count
-        let reachedMaxSmoothly = abs(smoothDriver.brightness - 1.0) < 1e-4 && stepsUp >= 10
+        let liveUpCompleted = pumpRunLoopUntil(timeout: 3.0) { !smoothCtrl.isRamping }
+        let liveUpValues = smoothDriver.setHistory.map(\.value)
+        let liveUpMonotonic = zip(liveUpValues, liveUpValues.dropFirst()).allSatisfy { $1 >= $0 - 1e-6 }
+        let reachedMaxSmoothly = liveUpCompleted && abs(smoothDriver.brightness - 1.0) < 1e-4 && liveUpValues.count >= 2 && liveUpMonotonic
         _ = smoothCtrl.restoreIfNeeded(animated: true)
-        pumpRunLoop(LockScreenEdgeLightSpec.brightnessRampDownDurationSeconds + 0.12)
-        let stepsDown = smoothDriver.setHistory.count - stepsUp
-        let restoredSmoothly = abs(smoothDriver.brightness - 0.20) < 1e-4 && stepsDown >= 10 && !FileManager.default.fileExists(atPath: ledgerURL.path)
+        let liveDownCompleted = pumpRunLoopUntil(timeout: 3.0) { !smoothCtrl.isRamping }
+        let liveDownValues = Array(smoothDriver.setHistory.dropFirst(liveUpValues.count).map(\.value))
+        let liveDownMonotonic = zip(liveDownValues, liveDownValues.dropFirst()).allSatisfy { $1 <= $0 + 1e-6 }
+        let restoredSmoothly = liveDownCompleted
+            && abs(smoothDriver.brightness - 0.20) < 1e-4
+            && liveDownValues.count >= 2
+            && liveDownMonotonic
+            && !FileManager.default.fileExists(atPath: ledgerURL.path)
         assertCheck(
-            reachedMaxSmoothly && restoredSmoothly,
+            detReachedMax && detRestoredCleanly && reachedMaxSmoothly && restoredSmoothly,
             "E9.4 Silky 60 Hz S-Curve Brightness Ramp Up (0.42s) & Down (0.38s)",
-            String(format: "stepsUp=%d stepsDown=%d final=%.2f ledgerCleared=%@", stepsUp, stepsDown, smoothDriver.brightness, "\(!FileManager.default.fileExists(atPath: ledgerURL.path))")
+            String(
+                format: "detSteps=(%d,%d) maxCurveErr=%.6f liveSteps=(%d,%d) final=%.2f ledgerCleared=%@",
+                detUpValues.count, detDownValues.count, max(maxUpCurveErr, maxDownCurveErr),
+                liveUpValues.count, liveDownValues.count, smoothDriver.brightness,
+                "\(!FileManager.default.fileExists(atPath: ledgerURL.path))"
+            )
         )
 
         // E9.5: Rapid hide(animated: true) -> show(animated: true) reversal mid-glide MUST preserve true original
-        // baseline (0.20, NEVER mid-glide ~0.75), AND non-animated restore mid-glide MUST finish synchronously!
+        // baseline (0.20, NEVER mid-glide ~0.87), AND non-animated restore mid-glide MUST finish synchronously
+        // with zero post-cancel stale writes!
+        let raceClock = ControlledRampClock()
         let raceDriver = MockBrightnessDriver()
         raceDriver.brightness = 0.20
-        let raceCtrl = LockScreenEdgeLightBrightnessController(driver: raceDriver, recoveryLedgerURL: ledgerURL)
+        let raceCtrl = LockScreenEdgeLightBrightnessController(
+            driver: raceDriver,
+            recoveryLedgerURL: ledgerURL,
+            monotonicTime: { raceClock.now },
+            rampFrameSleep: { await raceClock.sleepOneFrame() }
+        )
         _ = raceCtrl.boostToMaximumIfNeeded(displayID: 1, animated: false)
+        let r1Parks = raceClock.parkCount
         _ = raceCtrl.restoreIfNeeded(animated: true)
-        pumpRunLoop(0.10) // mid-glide: brightness is partway down (~0.60..0.90)
+        _ = awaitRampFrame(raceClock, ctrl: raceCtrl, after: r1Parks)
+        for _ in 0..<6 where raceCtrl.isRamping { // 0.096 s into 0.38 s restore -> exact mid-glide (~0.87)
+            let parks = raceClock.parkCount
+            raceClock.step(by: 0.016)
+            _ = awaitRampFrame(raceClock, ctrl: raceCtrl, after: parks)
+        }
         let midGlideBrightness = raceDriver.brightness
+        let midGlideInFlight = raceCtrl.isRamping && midGlideBrightness > 0.70 && midGlideBrightness < 0.95
+        let r2Parks = raceClock.parkCount
         let reclaimedBaseline = raceCtrl.boostToMaximumIfNeeded(displayID: 1, animated: true)
-        let trueBaselinePreserved = abs((reclaimedBaseline ?? -1) - 0.20) < 1e-5
+        _ = awaitRampFrame(raceClock, ctrl: raceCtrl, after: r2Parks)
+        let trueBaselinePreserved = midGlideInFlight
+            && abs((reclaimedBaseline ?? -1) - 0.20) < 1e-5
             && abs((raceCtrl.savedBrightness ?? -1) - 0.20) < 1e-5
-        // Now start another smooth restore and immediately interrupt with synchronous restore (sleep/shutdown).
+        // Now start another smooth restore, advance mid-flight (0.064 s), and interrupt synchronously (sleep/shutdown).
+        let r3Parks = raceClock.parkCount
         _ = raceCtrl.restoreIfNeeded(animated: true)
-        pumpRunLoop(0.06)
+        _ = awaitRampFrame(raceClock, ctrl: raceCtrl, after: r3Parks)
+        for _ in 0..<4 where raceCtrl.isRamping {
+            let parks = raceClock.parkCount
+            raceClock.step(by: 0.016)
+            _ = awaitRampFrame(raceClock, ctrl: raceCtrl, after: parks)
+        }
+        let wasMidRestore = raceCtrl.isRamping && raceDriver.brightness > 0.25 && raceDriver.brightness < midGlideBrightness
         let syncRestored = raceCtrl.restoreIfNeeded(animated: false)
-        let syncSettledExact = abs((syncRestored ?? -1) - 0.20) < 1e-5
+        _ = pumpRunLoopUntil(timeout: 0.5) { !raceClock.hasWaiter }
+        raceClock.step(by: 0.016)
+        pumpRunLoop(0.01)
+        let syncSettledExact = wasMidRestore
+            && abs((syncRestored ?? -1) - 0.20) < 1e-5
             && abs(raceDriver.brightness - 0.20) < 1e-5
+            && !raceCtrl.isRamping
+            && !raceClock.hasWaiter
             && !FileManager.default.fileExists(atPath: ledgerURL.path)
         assertCheck(
             trueBaselinePreserved && syncSettledExact,

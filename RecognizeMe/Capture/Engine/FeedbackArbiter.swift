@@ -37,6 +37,10 @@ nonisolated struct FrameGateMetrics: Sendable {
     /// Normalized Y-plane luminance (`0...255`) and highlight-clipped ratio (`0...1`).
     let meanLuminance: Double
     let brightClippedRatio: Double
+    /// Optional Y-plane luminance (`0...255`) and clipped ratio sampled strictly inside the face box.
+    /// Preferred over whole-frame `meanLuminance` when evaluating whether the user's face is well-lit.
+    let faceMeanLuminance: Double?
+    let faceBrightClippedRatio: Double?
 
     init(
         timestamp: TimeInterval,
@@ -52,7 +56,9 @@ nonisolated struct FrameGateMetrics: Sendable {
         estimatedLux: Double?,
         lightingSource: LightingSignalSource = .exifFallback,
         meanLuminance: Double,
-        brightClippedRatio: Double
+        brightClippedRatio: Double,
+        faceMeanLuminance: Double? = nil,
+        faceBrightClippedRatio: Double? = nil
     ) {
         self.timestamp = timestamp
         self.validFaceCount = validFaceCount
@@ -68,6 +74,8 @@ nonisolated struct FrameGateMetrics: Sendable {
         self.lightingSource = lightingSource
         self.meanLuminance = meanLuminance
         self.brightClippedRatio = brightClippedRatio
+        self.faceMeanLuminance = faceMeanLuminance
+        self.faceBrightClippedRatio = faceBrightClippedRatio
     }
 }
 
@@ -169,33 +177,38 @@ nonisolated final class FeedbackArbiter {
             }
         }
 
-        // Tier 7: Ambient lighting (direct hardware ALS with hysteresis, or EXIF + Y-plane fallback)
+        // Tier 7: Ambient lighting (direct hardware ALS with hysteresis, or EXIF + Y-plane fallback).
+        // Always cross-checks against actual face/frame Y-plane luminance so a shaded, covered,
+        // clamshell-closed, or stuck-at-zero ALS reading never vetoes a clearly illuminated face.
         if conditions.contains(.lighting) {
+            let effectiveLuminance = metrics.faceMeanLuminance ?? metrics.meanLuminance
+            let effectiveClippedRatio = metrics.faceBrightClippedRatio ?? metrics.brightClippedRatio
             let isTooDark: Bool
             let isTooBright: Bool
 
             if metrics.lightingSource == .alsDirect, let lux = metrics.estimatedLux, lux.isFinite {
                 let alsDark = alsDarkOverride
                     ?? (lux < config.alsDarkWarningEnterLux || lux < config.alsSevereDarkEnterLux)
-                isTooDark = alsDark || (metrics.meanLuminance < config.darkLuminanceThreshold)
-                isTooBright = (lux > config.maxEstimatedLux)
-                    || (metrics.meanLuminance > config.brightLuminanceThreshold
-                        && metrics.brightClippedRatio > config.brightClippedPixelRatioThreshold)
+                isTooDark = (alsDark && effectiveLuminance < config.darkLuminanceWithLowLuxCeiling)
+                    || (effectiveLuminance < config.darkLuminanceThreshold)
+                isTooBright = (lux > config.maxEstimatedLux && effectiveLuminance > 220.0)
+                    || (effectiveLuminance > config.brightLuminanceThreshold
+                        && effectiveClippedRatio > config.brightClippedPixelRatioThreshold)
             } else {
                 if let lux = metrics.estimatedLux {
-                    isTooDark = (lux < config.minEstimatedLux && metrics.meanLuminance < config.darkLuminanceWithLowLuxCeiling)
-                        || (metrics.meanLuminance < config.darkLuminanceThreshold)
+                    isTooDark = (lux < config.minEstimatedLux && effectiveLuminance < config.darkLuminanceWithLowLuxCeiling)
+                        || (effectiveLuminance < config.darkLuminanceThreshold)
                 } else {
-                    isTooDark = metrics.meanLuminance < config.darkLuminanceThreshold
+                    isTooDark = effectiveLuminance < config.darkLuminanceThreshold
                 }
 
                 if let lux = metrics.estimatedLux {
-                    isTooBright = (lux > config.maxEstimatedLux && metrics.meanLuminance > 220.0)
-                        || (metrics.meanLuminance > config.brightLuminanceThreshold
-                            && metrics.brightClippedRatio > config.brightClippedPixelRatioThreshold)
+                    isTooBright = (lux > config.maxEstimatedLux && effectiveLuminance > 220.0)
+                        || (effectiveLuminance > config.brightLuminanceThreshold
+                            && effectiveClippedRatio > config.brightClippedPixelRatioThreshold)
                 } else {
-                    isTooBright = metrics.meanLuminance > config.brightLuminanceThreshold
-                        && metrics.brightClippedRatio > config.brightClippedPixelRatioThreshold
+                    isTooBright = effectiveLuminance > config.brightLuminanceThreshold
+                        && effectiveClippedRatio > config.brightClippedPixelRatioThreshold
                 }
             }
 
