@@ -36,4 +36,3 @@ __pycache__/
 # Local logs & environment overrides
 *.log
 .env
-RecognizeMe.xcodeproj/project.xcproj

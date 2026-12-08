@@ -13,11 +13,7 @@
   </p>
 </div>
 
-<div align="center">
-<h2>
 RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
-</h2>
-</div>
 
 ## Installation
 
@@ -36,30 +32,27 @@ After installing a signed release, you can verify the signature and notarization
 spctl -a -vv /Applications/RecognizeMe.app
 ```
 
-
-See [How to use it](#how-to-use-it)
-
 ## System Requirements
 
-RecognizeMe requires an Apple Silicon Mac running <b>macOS 15 or later</b>. A built-in camera is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
+RecognizeMe requires an Apple Silicon Mac running **macOS 15 or later**. A built-in camera (or Apple external display camera) is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
+
+macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; macOS 15 uses a matching translucent fallback.
 
 ## Screenshots
 
-![](docs/screenshots/enrollment-desktop.jpg)
+![RecognizeMe face enrollment overview on macOS](docs/screenshots/enrollment-desktop.jpg)
 
 | Notch Enrollment HUD | Setup Window |
 | :---: | :---: |
 | <img src="docs/screenshots/notch-enrollment-hud.png" alt="Notch enrollment HUD" width="330"> | <img src="docs/screenshots/setup-window.png" alt="Setup window" width="300"> |
 
-
 <div align="center">
 
-
-| RecognizeMe preference panel in System Settings |
+| RecognizeMe preference pane in System Settings |
 | :---: |
-| <img src="docs/screenshots/system-settings.png" alt="Settings pane"> |
-</div>
+| <img src="docs/screenshots/system-settings.png" alt="RecognizeMe preference pane in System Settings"> |
 
+</div>
 
 ## How to use it
 
@@ -102,7 +95,7 @@ When gradual template evolution is enabled, your original enrolled template is n
 
 All face recognition, anti-spoofing, template encryption, and Keychain operations run locally on your Mac. RecognizeMe never uploads biometrics, logs, crash reports, or usage telemetry. The only outbound network request is checking the EdDSA-signed Sparkle 2 update feed (`appcast.xml`) on GitHub Releases (on agent launch, every 24 hours, or when clicking **Check for Updates…** at the bottom of **System Settings** > **RecognizeMe**, with system profiling disabled). Raw face crops stay in memory during enrollment and are never written to disk; only AES-256-GCM encrypted templates are saved.
 
-RecognizeMe uses standard 2D RGB camera video combined with a bundled CoreML neural presentation-attack detection model (`AntiSpoofLiveness`), multi-frame consistency, and frozen-frame checks; because standard cameras lack depth/infrared sensors, borderless high-definition monitor replays or 3D masks can still pose a presentation risk. Built-in cameras are preferred. A supported physical external camera is used only when no usable built-in camera is available and the user confirms its use during enrollment. External cameras go through the same matching, anti-spoofing, login-password, and template-evolution paths as a built-in camera. USB camera identifiers are not cryptographic hardware identities and can be cloned; the in-app confirmation warns about this limitation, and approval can be revoked in System Settings. See [the external-camera security policy](docs/external-camera-security.md) for the trust boundary and device allowlist. Virtual cameras, Continuity Camera, screen-capture sources, unsupported transports, and suspended or disconnected devices are rejected. When signed with a provisioned App ID, RecognizeMe stores keys and your escrowed login password in the SEP-backed Data Protection Keychain (`ThisDeviceOnly`, never synced via iCloud), falling back to code-signature-scoped items in the local login Keychain on unprofiled local builds. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
+RecognizeMe uses standard 2D RGB camera video combined with a bundled CoreML neural presentation-attack detection model (`AntiSpoofLiveness`), multi-frame consistency, and frozen-frame checks; because standard cameras lack depth/infrared sensors, borderless high-definition monitor replays or 3D masks can still pose a presentation risk. Built-in cameras and Apple external display cameras are preferred without extra approval. A supported physical external camera is used only when no usable built-in or Apple display camera is available and the user confirms its use during enrollment. External cameras go through the same matching, anti-spoofing, and login-password checks as a built-in camera, but automatic post-unlock template donations (`inferredDynamic`) are disabled for external sources (manual-confirmation updates after password or Touch ID unlock remain supported). USB camera identifiers are not cryptographic hardware identities and can be cloned; the in-app confirmation warns about this limitation, and approval can be revoked in System Settings. See [the external-camera security policy](docs/external-camera-security.md) for the trust boundary and device allowlist. Virtual cameras, Continuity Camera, screen-capture sources, unsupported transports, and suspended or disconnected devices are rejected. When signed with a provisioned App ID, RecognizeMe stores keys and your escrowed login password in the SEP-backed Data Protection Keychain (`ThisDeviceOnly`, never synced via iCloud), falling back to code-signature-scoped items in the local login Keychain on unprofiled local builds. It is a convenience tool, not a replacement for Touch ID, FileVault, or your macOS password, and is not affiliated with Apple.
 
 ## Common Known Issues
 
