@@ -7,486 +7,241 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "لم يتم اكتشاف كاميرا مدمجة.\n\nعثر RecognizeMe على كاميرا خارجية. قد يكون استخدام كاميرا خارجية للمصادقة أقل موثوقية من استخدام الكاميرا المدمجة.\n\nهل تريد استخدام الكاميرا الخارجية؟"
+            "value" : "لم يتم العثور على كاميرا مدمجة.\n\nقد لا تتعرف الكاميرا الخارجية على وجهك بالموثوقية نفسها التي توفرها الكاميرا المدمجة. كما يمكن لجهاز آخر نسخ هويتها. استخدم فقط كاميرا تثق بها."
           }
         },
         "ca" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No s’ha detectat cap càmera integrada.\n\nRecognizeMe ha trobat una càmera externa. L’ús d’una càmera externa per autenticar-se pot ser menys fiable que el de la càmera integrada.\n\nVols fer servir la càmera externa?"
+            "value" : "No s’ha trobat cap càmera integrada.\n\nÉs possible que una càmera externa no et reconegui la cara amb la mateixa fiabilitat que una càmera integrada. Un altre dispositiu també en pot copiar la identitat. Fes servir només una càmera en què confiïs."
           }
         },
         "cs" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vestavěná kamera nebyla nalezena.\n\nRecognizeMe našel externí kameru. Použití externí kamery k ověřování může být méně spolehlivé než použití vestavěné kamery.\n\nChcete externí kameru použít?"
+            "value" : "Vestavěná kamera nebyla nalezena.\n\nExterní kamera nemusí rozpoznat vaši tvář tak spolehlivě jako vestavěná kamera. Jiné zařízení může také zkopírovat její identitu. Používejte pouze kameru, které důvěřujete."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der blev ikke fundet et indbygget kamera.\n\nRecognizeMe fandt et eksternt kamera. Brug af et eksternt kamera til godkendelse kan være mindre pålidelig end brug af det indbyggede kamera.\n\nVil du bruge det eksterne kamera?"
+            "value" : "Der blev ikke fundet et indbygget kamera.\n\nEt eksternt kamera genkender muligvis ikke dit ansigt lige så pålideligt som et indbygget kamera. En anden enhed kan også kopiere dets identitet. Brug kun et kamera, du har tillid til."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keine integrierte Kamera gefunden.\n\nRecognizeMe hat eine externe Kamera gefunden. Die Authentifizierung mit einer externen Kamera kann weniger zuverlässig sein als mit der integrierten Kamera.\n\nMöchtest du die externe Kamera verwenden?"
+            "value" : "Es wurde keine integrierte Kamera gefunden.\n\nEine externe Kamera erkennt dein Gesicht möglicherweise nicht so zuverlässig wie eine integrierte Kamera. Ein anderes Gerät kann zudem ihre Identität kopieren. Verwende nur eine Kamera, der du vertraust."
           }
         },
         "el" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Δεν εντοπίστηκε ενσωματωμένη κάμερα.\n\nΤο RecognizeMe εντόπισε μια εξωτερική κάμερα. Η χρήση εξωτερικής κάμερας για έλεγχο ταυτότητας μπορεί να είναι λιγότερο αξιόπιστη από τη χρήση της ενσωματωμένης κάμερας.\n\nΘέλετε να χρησιμοποιήσετε την εξωτερική κάμερα;"
+            "value" : "Δεν βρέθηκε ενσωματωμένη κάμερα.\n\nΜια εξωτερική κάμερα ενδέχεται να μην αναγνωρίζει το πρόσωπό σας εξίσου αξιόπιστα με μια ενσωματωμένη κάμερα. Μια άλλη συσκευή μπορεί επίσης να αντιγράψει την ταυτότητά της. Χρησιμοποιήστε μόνο μια κάμερα που εμπιστεύεστε."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Built-in camera not detected.\n\nRecognizeMe found an external camera. Using an external camera for authentication may be less reliable than using the built-in camera.\n\nUse the external camera?"
+            "value" : "No built-in camera was found.\n\nAn external camera may not recognize your face as reliably as a built-in camera. Another device can also copy its identity. Use only a camera you trust."
           }
         },
         "en-AU" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Built-in camera not detected.\n\nRecognizeMe found an external camera. Using an external camera for authentication may be less reliable than using the built-in camera.\n\nUse the external camera?"
+            "value" : "No built-in camera was found.\n\nAn external camera may not recognise your face as reliably as a built-in camera. Another device can also copy its identity. Use only a camera you trust."
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Built-in camera not detected.\n\nRecognizeMe found an external camera. Using an external camera for authentication may be less reliable than using the built-in camera.\n\nUse the external camera?"
+            "value" : "No built-in camera was found.\n\nAn external camera may not recognise your face as reliably as a built-in camera. Another device can also copy its identity. Use only a camera you trust."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No se detectó una cámara integrada.\n\nRecognizeMe encontró una cámara externa. Usar una cámara externa para la autenticación puede ser menos fiable que usar la cámara integrada.\n\n¿Quieres usar la cámara externa?"
+            "value" : "No se encontró ninguna cámara integrada.\n\nEs posible que una cámara externa no reconozca tu rostro con la misma fiabilidad que una cámara integrada. Otro dispositivo también puede copiar su identidad. Usa solo una cámara en la que confíes."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No se detectó una cámara integrada.\n\nRecognizeMe encontró una cámara externa. Usar una cámara externa para la autenticación puede ser menos confiable que usar la cámara integrada.\n\n¿Quieres usar la cámara externa?"
+            "value" : "No se encontró ninguna cámara integrada.\n\nEs posible que una cámara externa no reconozca tu rostro con la misma confiabilidad que una cámara integrada. Otro dispositivo también puede copiar su identidad. Usa solo una cámara en la que confíes."
           }
         },
         "fi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sisäistä kameraa ei havaittu.\n\nRecognizeMe löysi ulkoisen kameran. Ulkoisen kameran käyttö tunnistautumiseen voi olla epäluotettavampaa kuin sisäisen kameran käyttö.\n\nHaluatko käyttää ulkoista kameraa?"
+            "value" : "Sisäistä kameraa ei löytynyt.\n\nUlkoinen kamera ei välttämättä tunnista kasvojasi yhtä luotettavasti kuin sisäinen kamera. Toinen laite voi myös kopioida sen tunnisteen. Käytä vain kameraa, johon luotat."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aucune caméra intégrée n’a été détectée.\n\nRecognizeMe a détecté une caméra externe. Son utilisation pour l’authentification peut être moins fiable que celle de la caméra intégrée.\n\nUtiliser la caméra externe ?"
+            "value" : "Aucune caméra intégrée n’a été trouvée.\n\nUne caméra externe peut ne pas reconnaître votre visage de manière aussi fiable qu’une caméra intégrée. Un autre appareil peut également copier son identité. Utilisez uniquement une caméra de confiance."
           }
         },
         "fr-CA" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aucune caméra intégrée n’a été détectée.\n\nRecognizeMe a détecté une caméra externe. Son utilisation pour l’authentification peut être moins fiable que celle de la caméra intégrée.\n\nUtiliser la caméra externe ?"
+            "value" : "Aucune caméra intégrée n’a été trouvée.\n\nUne caméra externe pourrait ne pas reconnaître votre visage de façon aussi fiable qu’une caméra intégrée. Un autre appareil peut aussi copier son identité. Utilisez seulement une caméra de confiance."
           }
         },
         "he" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "לא זוהתה מצלמה מובנית.\n\nRecognizeMe זיהה מצלמה חיצונית. שימוש במצלמה חיצונית לאימות עשוי להיות פחות אמין משימוש במצלמה המובנית.\n\nלהשתמש במצלמה החיצונית?"
+            "value" : "לא נמצאה מצלמה מובנית.\n\nייתכן שמצלמה חיצונית לא תזהה את הפנים שלך באותה רמת אמינות כמו מצלמה מובנית. מכשיר אחר יכול גם להעתיק את הזהות שלה. יש להשתמש רק במצלמה שמהימנה בעיניך."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "अंतर्निहित कैमरा नहीं मिला।\n\nRecognizeMe को एक बाहरी कैमरा मिला है। प्रमाणीकरण के लिए बाहरी कैमरे का उपयोग, अंतर्निहित कैमरे की तुलना में कम भरोसेमंद हो सकता है।\n\nक्या आप बाहरी कैमरा उपयोग करना चाहते हैं?"
+            "value" : "कोई अंतर्निहित कैमरा नहीं मिला।\n\nबाहरी कैमरा अंतर्निहित कैमरे की तरह विश्वसनीय रूप से आपका चेहरा शायद न पहचान पाए। कोई अन्य डिवाइस भी इसकी पहचान कॉपी कर सकता है। केवल उसी कैमरे का उपयोग करें जिस पर आपको भरोसा हो।"
           }
         },
         "hr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ugrađena kamera nije pronađena.\n\nRecognizeMe je pronašao vanjsku kameru. Korištenje vanjske kamere za provjeru autentičnosti može biti manje pouzdano od korištenja ugrađene kamere.\n\nŽelite li koristiti vanjsku kameru?"
+            "value" : "Ugrađena kamera nije pronađena.\n\nVanjska kamera možda neće prepoznati vaše lice jednako pouzdano kao ugrađena kamera. Drugi uređaj također može kopirati njezin identitet. Koristite samo kameru kojoj vjerujete."
           }
         },
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nem található beépített kamera.\n\nA RecognizeMe külső kamerát talált. Külső kamera használata hitelesítéshez kevésbé megbízható lehet, mint a beépített kameráé.\n\nSzeretné használni a külső kamerát?"
+            "value" : "Nem található beépített kamera.\n\nElőfordulhat, hogy a külső kamera nem ismeri fel az arcát olyan megbízhatóan, mint a beépített kamera. Egy másik eszköz is lemásolhatja az azonosságát. Csak olyan kamerát használjon, amelyben megbízik."
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kamera internal tidak ditemukan.\n\nRecognizeMe menemukan kamera eksternal. Penggunaan kamera eksternal untuk autentikasi mungkin kurang andal dibandingkan kamera internal.\n\nGunakan kamera eksternal?"
+            "value" : "Kamera internal tidak ditemukan.\n\nKamera eksternal mungkin tidak mengenali wajah Anda seandal kamera internal. Perangkat lain juga dapat menyalin identitasnya. Gunakan hanya kamera yang Anda percaya."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fotocamera integrata non rilevata.\n\nRecognizeMe ha rilevato una fotocamera esterna. L’uso di una fotocamera esterna per l’autenticazione può essere meno affidabile rispetto a quello della fotocamera integrata.\n\nVuoi usare la fotocamera esterna?"
+            "value" : "Nessuna fotocamera integrata trovata.\n\nUna fotocamera esterna potrebbe non riconoscere il tuo volto in modo affidabile come una fotocamera integrata. Un altro dispositivo può anche copiarne l’identità. Usa solo una fotocamera di cui ti fidi."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "内蔵カメラが見つかりません。\n\nRecognizeMe は外部カメラを検出しました。認証に外部カメラを使用すると、内蔵カメラより信頼性が低くなる場合があります。\n\n外部カメラを使用しますか？"
+            "value" : "内蔵カメラが見つかりませんでした。\n\n外部カメラは内蔵カメラほど確実に顔を認識できない場合があります。別のデバイスがその識別情報を複製する可能性もあります。信頼できるカメラのみを使用してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "내장 카메라를 찾을 수 없습니다.\n\nRecognizeMe에서 외장 카메라를 찾았습니다. 인증에 외장 카메라를 사용하면 내장 카메라보다 안정성이 낮을 수 있습니다.\n\n외장 카메라를 사용하시겠습니까?"
+            "value" : "내장 카메라를 찾을 수 없습니다.\n\n외장 카메라는 내장 카메라만큼 안정적으로 얼굴을 인식하지 못할 수 있습니다. 다른 기기가 이 카메라의 식별 정보를 복제할 수도 있습니다. 신뢰하는 카메라만 사용하세요."
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kamera terbina dalam tidak dikesan.\n\nRecognizeMe menemui kamera luaran. Penggunaan kamera luaran untuk pengesahan mungkin kurang boleh dipercayai berbanding kamera terbina dalam.\n\nGunakan kamera luaran?"
+            "value" : "Tiada kamera terbina dalam ditemui.\n\nKamera luaran mungkin tidak mengecam wajah anda dengan sama andal seperti kamera terbina dalam. Peranti lain juga boleh menyalin identitinya. Gunakan hanya kamera yang anda percayai."
           }
         },
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fant ikke et innebygd kamera.\n\nRecognizeMe fant et eksternt kamera. Bruk av et eksternt kamera til autentisering kan være mindre pålitelig enn bruk av det innebygde kameraet.\n\nVil du bruke det eksterne kameraet?"
+            "value" : "Fant ikke noe innebygd kamera.\n\nEt eksternt kamera gjenkjenner kanskje ikke ansiktet ditt like pålitelig som et innebygd kamera. En annen enhet kan også kopiere identiteten til kameraet. Bruk bare et kamera du stoler på."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Geen ingebouwde camera gevonden.\n\nRecognizeMe heeft een externe camera gevonden. Een externe camera gebruiken voor verificatie is mogelijk minder betrouwbaar dan de ingebouwde camera gebruiken.\n\nWil je de externe camera gebruiken?"
+            "value" : "Er is geen ingebouwde camera gevonden.\n\nEen externe camera herkent je gezicht mogelijk niet zo betrouwbaar als een ingebouwde camera. Een ander apparaat kan ook de identiteit ervan kopiëren. Gebruik alleen een camera die je vertrouwt."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nie wykryto wbudowanej kamery.\n\nRecognizeMe wykrył kamerę zewnętrzną. Używanie kamery zewnętrznej do uwierzytelniania może być mniej niezawodne niż używanie kamery wbudowanej.\n\nCzy chcesz użyć kamery zewnętrznej?"
+            "value" : "Nie znaleziono wbudowanej kamery.\n\nKamera zewnętrzna może nie rozpoznawać Twojej twarzy tak niezawodnie jak kamera wbudowana. Inne urządzenie może też skopiować jej tożsamość. Używaj tylko kamery, której ufasz."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Câmera integrada não encontrada.\n\nO RecognizeMe encontrou uma câmera externa. Usar uma câmera externa para autenticação pode ser menos confiável do que usar a câmera integrada.\n\nQuer usar a câmera externa?"
+            "value" : "Nenhuma câmera integrada foi encontrada.\n\nUma câmera externa pode não reconhecer seu rosto com a mesma confiabilidade de uma câmera integrada. Outro dispositivo também pode copiar a identidade dela. Use somente uma câmera em que você confie."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Não foi detetada nenhuma câmara integrada.\n\nO RecognizeMe encontrou uma câmara externa. A utilização de uma câmara externa para autenticação pode ser menos fiável do que a câmara integrada.\n\nPretende utilizar a câmara externa?"
+            "value" : "Não foi encontrada nenhuma câmara integrada.\n\nUma câmara externa pode não reconhecer o seu rosto de forma tão fiável como uma câmara integrada. Outro dispositivo também pode copiar a respetiva identidade. Utilize apenas uma câmara em que confie."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Camera încorporată nu a fost detectată.\n\nRecognizeMe a găsit o cameră externă. Utilizarea unei camere externe pentru autentificare poate fi mai puțin fiabilă decât utilizarea camerei încorporate.\n\nVrei să folosești camera externă?"
+            "value" : "Nu a fost găsită nicio cameră încorporată.\n\nEste posibil ca o cameră externă să nu vă recunoască chipul la fel de fiabil ca o cameră încorporată. Un alt dispozitiv îi poate copia identitatea. Folosiți numai o cameră în care aveți încredere."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Встроенная камера не обнаружена.\n\nRecognizeMe обнаружил внешнюю камеру. Использование внешней камеры для аутентификации может работать менее надёжно, чем встроенная камера.\n\nИспользовать внешнюю камеру?"
+            "value" : "Встроенная камера не найдена.\n\nВнешняя камера может распознавать ваше лицо менее надёжно, чем встроенная. Другое устройство также может скопировать её идентификатор. Используйте только камеру, которой доверяете."
           }
         },
         "sk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vstavaná kamera sa nenašla.\n\nRecognizeMe našiel externú kameru. Používanie externej kamery na overovanie môže byť menej spoľahlivé než používanie vstavanej kamery.\n\nChcete použiť externú kameru?"
+            "value" : "Vstavaná kamera sa nenašla.\n\nExterná kamera nemusí rozpoznať vašu tvár tak spoľahlivo ako vstavaná kamera. Iné zariadenie môže tiež skopírovať jej identitu. Používajte iba kameru, ktorej dôverujete."
           }
         },
         "sl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vgrajene kamere ni bilo mogoče zaznati.\n\nRecognizeMe je zaznal zunanjo kamero. Uporaba zunanje kamere za preverjanje pristnosti je lahko manj zanesljiva kot uporaba vgrajene kamere.\n\nŽelite uporabiti zunanjo kamero?"
+            "value" : "Vgrajene kamere ni bilo mogoče najti.\n\nZunanja kamera morda ne bo prepoznala vašega obraza tako zanesljivo kot vgrajena kamera. Druga naprava lahko tudi kopira njeno identiteto. Uporabljajte samo kamero, ki ji zaupate."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ingen inbyggd kamera upptäcktes.\n\nRecognizeMe hittade en extern kamera. Att använda en extern kamera för autentisering kan vara mindre tillförlitligt än att använda den inbyggda kameran.\n\nVill du använda den externa kameran?"
+            "value" : "Ingen inbyggd kamera hittades.\n\nEn extern kamera kanske inte känner igen ditt ansikte lika tillförlitligt som en inbyggd kamera. En annan enhet kan också kopiera dess identitet. Använd endast en kamera du litar på."
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ไม่พบกล้องในตัว\n\nRecognizeMe พบกล้องภายนอก การใช้กล้องภายนอกเพื่อยืนยันตัวตนอาจเชื่อถือได้น้อยกว่าการใช้กล้องในตัว\n\nต้องการใช้กล้องภายนอกหรือไม่"
+            "value" : "ไม่พบกล้องในตัว\n\nกล้องภายนอกอาจจดจำใบหน้าของคุณได้ไม่แม่นยำเท่ากล้องในตัว อุปกรณ์อื่นยังสามารถคัดลอกข้อมูลประจำตัวของกล้องได้ ใช้เฉพาะกล้องที่คุณเชื่อถือเท่านั้น"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dahili kamera algılanmadı.\n\nRecognizeMe bir harici kamera buldu. Kimlik doğrulamada harici kamera kullanmak, dahili kameraya göre daha az güvenilir olabilir.\n\nHarici kamera kullanılsın mı?"
+            "value" : "Dahili kamera bulunamadı.\n\nHarici bir kamera, yüzünüzü dahili bir kamera kadar güvenilir şekilde tanıyamayabilir. Başka bir aygıt da kimliğini kopyalayabilir. Yalnızca güvendiğiniz bir kamerayı kullanın."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вбудовану камеру не виявлено.\n\nRecognizeMe виявив зовнішню камеру. Використання зовнішньої камери для автентифікації може бути менш надійним, ніж використання вбудованої камери.\n\nВикористати зовнішню камеру?"
+            "value" : "Вбудовану камеру не знайдено.\n\nЗовнішня камера може розпізнавати ваше обличчя менш надійно, ніж вбудована. Інший пристрій також може скопіювати її ідентичність. Використовуйте лише камеру, якій довіряєте."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Không phát hiện camera tích hợp.\n\nRecognizeMe đã tìm thấy camera ngoài. Dùng camera ngoài để xác thực có thể kém tin cậy hơn camera tích hợp.\n\nBạn có muốn dùng camera ngoài không?"
+            "value" : "Không tìm thấy camera tích hợp.\n\nCamera ngoài có thể không nhận diện khuôn mặt của bạn đáng tin cậy như camera tích hợp. Thiết bị khác cũng có thể sao chép danh tính của camera này. Chỉ dùng camera mà bạn tin tưởng."
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未偵測到內置相機。\n\nRecognizeMe 偵測到外置相機。使用外置相機進行認證可能不及使用內置相機可靠。\n\n要使用外置相機嗎？"
+            "value" : "找不到內置相機。\n\n外置相機識別你的面孔可能不如內置相機可靠。其他裝置亦可能複製它的身分。僅使用你信任的相機。"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未检测到内置摄像头。\n\nRecognizeMe 检测到外接摄像头。使用外接摄像头进行认证可能不如使用内置摄像头可靠。\n\n使用外接摄像头吗？"
+            "value" : "未找到内置摄像头。\n\n外接摄像头识别你的面部可能不如内置摄像头可靠。其他设备也可能复制它的身份。仅使用你信任的摄像头。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未偵測到內建相機。\n\nRecognizeMe 偵測到外接相機。使用外接相機進行認證可能不如使用內建相機可靠。\n\n要使用外接相機嗎？"
-          }
-        }
-      }
-    },
-    "camera.external.confirm.securityWarning" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "يمكن نسخ معرّف كاميرا USB إلى جهاز آخر. تابع فقط إذا كنت تثق بهذه الكاميرا."
-          }
-        },
-        "ca" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un altre dispositiu pot copiar l’identificador d’una càmera USB. Continua només si confies en aquesta càmera."
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identifikátor USB kamery lze zkopírovat do jiného zařízení. Pokračujte, jen pokud této kameře důvěřujete."
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Et USB-kameras id kan kopieres af en anden enhed. Fortsæt kun, hvis du har tillid til dette kamera."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die Kennung einer USB-Kamera kann von einem anderen Gerät kopiert werden. Fahre nur fort, wenn du dieser Kamera vertraust."
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Το αναγνωριστικό μιας κάμερας USB μπορεί να αντιγραφεί σε άλλη συσκευή. Συνεχίστε μόνο αν εμπιστεύεστε αυτήν την κάμερα."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB camera identifiers can be copied by another device. Continue only if you trust this camera."
-          }
-        },
-        "en-AU" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB camera identifiers can be copied by another device. Continue only if you trust this camera."
-          }
-        },
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB camera identifiers can be copied by another device. Continue only if you trust this camera."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Otro dispositivo puede copiar el identificador de una cámara USB. Continúa solo si confías en esta cámara."
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Otro dispositivo puede copiar el identificador de una cámara USB. Continúa solo si confías en esta cámara."
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB-kameran tunniste voidaan kopioida toiseen laitteeseen. Jatka vain, jos luotat tähän kameraan."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "L’identifiant d’une caméra USB peut être copié par un autre appareil. Continuez uniquement si vous faites confiance à cette caméra."
-          }
-        },
-        "fr-CA" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "L’identifiant d’une caméra USB peut être copié par un autre appareil. Continuez seulement si vous faites confiance à cette caméra."
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "אפשר להעתיק מזהה של מצלמת USB למכשיר אחר. יש להמשיך רק אם המצלמה הזו מהימנה בעיניך."
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB कैमरे के पहचानकर्ता को दूसरा डिवाइस कॉपी कर सकता है। केवल तभी आगे बढ़ें जब आपको इस कैमरे पर भरोसा हो।"
-          }
-        },
-        "hr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identifikator USB kamere može kopirati drugi uređaj. Nastavite samo ako vjerujete ovoj kameri."
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Az USB-kamera azonosítóját egy másik eszköz is lemásolhatja. Csak akkor folytassa, ha megbízik ebben a kamerában."
-          }
-        },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ID kamera USB dapat disalin oleh perangkat lain. Lanjutkan hanya jika Anda memercayai kamera ini."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un altro dispositivo può copiare l’identificativo di una fotocamera USB. Continua solo se ti fidi di questa fotocamera."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USBカメラの識別子は別のデバイスに複製される可能性があります。このカメラを信頼できる場合にのみ続行してください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB 카메라 식별자는 다른 기기에 복제될 수 있습니다. 이 카메라를 신뢰하는 경우에만 계속하세요."
-          }
-        },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ID kamera USB boleh disalin oleh peranti lain. Teruskan hanya jika anda mempercayai kamera ini."
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Et USB-kameras identifikator kan kopieres av en annen enhet. Fortsett bare hvis du stoler på dette kameraet."
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Een ander apparaat kan de identificatie van een USB-camera kopiëren. Ga alleen verder als je deze camera vertrouwt."
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identyfikator kamery USB może zostać skopiowany przez inne urządzenie. Kontynuuj tylko wtedy, gdy ufasz tej kamerze."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Outro dispositivo pode copiar o identificador de uma câmera USB. Continue somente se confiar nesta câmera."
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Outro dispositivo pode copiar o identificador de uma câmara USB. Continue apenas se confiar nesta câmara."
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identificatorul unei camere USB poate fi copiat de un alt dispozitiv. Continuă numai dacă ai încredere în această cameră."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Идентификатор USB-камеры можно скопировать на другое устройство. Продолжайте, только если доверяете этой камере."
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identifikátor USB kamery môže skopírovať iné zariadenie. Pokračujte iba vtedy, ak tejto kamere dôverujete."
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Identifikator kamere USB lahko kopira druga naprava. Nadaljujte le, če tej kameri zaupate."
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "En USB-kameras identifierare kan kopieras av en annan enhet. Fortsätt bara om du litar på den här kameran."
-          }
-        },
-        "th" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "อุปกรณ์อื่นสามารถคัดลอกรหัสประจำตัวของกล้อง USB ได้ ดำเนินการต่อเฉพาะเมื่อคุณเชื่อถือกล้องนี้"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "USB kamera tanımlayıcısı başka bir cihaza kopyalanabilir. Yalnızca bu kameraya güveniyorsanız devam edin."
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ідентифікатор USB-камери можна скопіювати на інший пристрій. Продовжуйте, лише якщо довіряєте цій камері."
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Thiết bị khác có thể sao chép mã định danh của camera USB. Chỉ tiếp tục nếu bạn tin tưởng camera này."
-          }
-        },
-        "zh-HK" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "其他裝置可以複製 USB 相機的識別碼。只有在你信任這部相機時才繼續。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "其他设备可以复制 USB 摄像头的标识符。仅在你信任此摄像头时继续。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "其他裝置可以複製 USB 相機的識別碼。只有在你信任這部相機時才繼續。"
+            "value" : "找不到內建相機。\n\n外接相機辨識你的臉孔可能不如內建相機可靠。其他裝置也可能複製它的身分。僅使用你信任的相機。"
           }
         }
       }

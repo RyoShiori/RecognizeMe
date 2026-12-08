@@ -995,11 +995,15 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
         source: .external
     )
 
+    let expectedEnglishMessage =
+        "No built-in camera was found.\n\n"
+        + "An external camera may not recognize your face as reliably as a built-in camera. "
+        + "Another device can also copy its identity. Use only a camera you trust."
+
     struct LocalizedCopy {
         let lang: String
         let title: String
         let message: String
-        let warning: String
         let useButton: String
         let cancelButton: String
     }
@@ -1027,20 +1031,24 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
         for lang in locs.keys.sorted() {
             guard let t = value("camera.external.confirm.title", lang),
                   let m = value("camera.external.confirm.message", lang),
-                  let w = value("camera.external.confirm.securityWarning", lang),
                   let u = value("camera.external.confirm.use", lang),
                   let c = value("enroll.action.cancel", lang) else {
                 throw CoreSecurityTestError.failed("Incomplete external-camera confirmation strings for locale \(lang)")
             }
-            casesToCheck.append(LocalizedCopy(lang: lang, title: t, message: m, warning: w, useButton: u, cancelButton: c))
+            if lang == "en" {
+                try check(
+                    m == expectedEnglishMessage,
+                    "English camera.external.confirm.message must match design brief verbatim, got: \(m)"
+                )
+            }
+            casesToCheck.append(LocalizedCopy(lang: lang, title: t, message: m, useButton: u, cancelButton: c))
         }
         try check(casesToCheck.count >= 40, "Expected at least 40 locales in S6 layout check, got \(casesToCheck.count)")
     } else {
         casesToCheck.append(LocalizedCopy(
             lang: "en",
             title: "External Camera Detected",
-            message: "Built-in camera not detected.\n\nRecognizeMe found an external camera. Using an external camera for authentication may be less reliable than using the built-in camera.\n\nUse the external camera?",
-            warning: "USB camera identifiers can be copied by another device. Continue only if you trust this camera.",
+            message: expectedEnglishMessage,
             useButton: "Use Camera",
             cancelButton: "Cancel"
         ))
@@ -1054,42 +1062,86 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
         return nil
     }
 
-    let windowSize = NSSize(
-        width: TutorialLayoutConstants.macWindowWidth,
-        height: TutorialLayoutConstants.macWindowHeight
+    // Verify device card exposes ONLY name + manufacturer (never technical modelID / VendorID / ProductID).
+    let inspectView = ExternalCameraConfirmationView(
+        identity: sampleIdentity,
+        language: nil,
+        onUseCamera: {},
+        onCancel: {}
     )
+    try check(
+        inspectView.displayedDeviceLines == [sampleIdentity.localizedName, "Logitech Inc."],
+        "ExternalCameraConfirmationView must display strictly name + manufacturer (no modelID/VendorID/ProductID), got \(inspectView.displayedDeviceLines)"
+    )
+
+    let width = TutorialLayoutConstants.macWindowWidth
+    let maxHeight = TutorialLayoutConstants.macWindowHeight
     let renderDir = ProcessInfo.processInfo.environment["RECOGNIZEME_RENDER_CONFIRM_DIR"]
     var worstOverflow: CGFloat = -.greatestFiniteMagnitude
     var worstLang = ""
+    var minMeasuredHeight: CGFloat = .greatestFiniteMagnitude
+    var maxMeasuredHeight: CGFloat = 0
     var overflowingLangs: [(String, CGFloat, CGFloat)] = []
 
     for item in casesToCheck {
-        let rootView = ExternalCameraConfirmationView(
-            identity: sampleIdentity,
-            language: AppLocaleOverride(identifier: item.lang),
-            onUseCamera: {},
-            onCancel: {},
-            copyOverride: ExternalCameraConfirmationView.Copy(
-                title: item.title,
-                message: item.message,
-                securityWarning: item.warning,
-                useButtonTitle: item.useButton,
-                cancelButtonTitle: item.cancelButton
+        var reportedSize: NSSize? = nil
+        let makeView: (ColorScheme?) -> AnyView = { scheme in
+            let base = ExternalCameraConfirmationView(
+                identity: sampleIdentity,
+                language: AppLocaleOverride(identifier: item.lang),
+                onUseCamera: {},
+                onCancel: {},
+                windowWidth: width,
+                maxWindowHeight: maxHeight,
+                onMeasuredContentSize: { size in
+                    reportedSize = size
+                },
+                copyOverride: ExternalCameraConfirmationView.Copy(
+                    title: item.title,
+                    message: item.message,
+                    useButtonTitle: item.useButton,
+                    cancelButtonTitle: item.cancelButton
+                )
             )
-        )
-        .frame(width: windowSize.width, height: windowSize.height)
+            if let scheme {
+                return AnyView(
+                    base
+                        .preferredColorScheme(scheme)
+                        .environment(\.controlActiveState, .key)
+                )
+            }
+            return AnyView(base)
+        }
 
+        let initialSize = NSSize(width: width, height: maxHeight)
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: windowSize),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.frame = NSRect(origin: .zero, size: windowSize)
+        let hosting = NSHostingView(rootView: makeView(nil))
+        hosting.frame = NSRect(origin: .zero, size: initialSize)
         window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        hosting.layoutSubtreeIfNeeded()
+
+        let finalHeight = reportedSize?.height ?? maxHeight
+        try check(
+            finalHeight >= 240 && finalHeight <= maxHeight,
+            "Content-driven height out of range for locale \(item.lang): \(finalHeight)"
+        )
+        minMeasuredHeight = min(minMeasuredHeight, finalHeight)
+        maxMeasuredHeight = max(maxMeasuredHeight, finalHeight)
+
+        // Resize window to exact content-driven height and re-layout to verify zero overflow and zero dead gap.
+        let contentSize = NSSize(width: width, height: finalHeight)
+        window.setContentSize(contentSize)
+        hosting.frame = NSRect(origin: .zero, size: contentSize)
         window.layoutIfNeeded()
         hosting.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -1110,13 +1162,46 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
             overflowingLangs.append((item.lang, docHeight, viewportHeight))
         }
 
-        if let renderDir, ["en", "de", "zh-Hans"].contains(item.lang) {
+        if let renderDir, ["en", "de"].contains(item.lang) {
+            final class ActiveRenderWindow: NSWindow {
+                override var isKeyWindow: Bool { true }
+                override var isMainWindow: Bool { true }
+                override var canBecomeKey: Bool { true }
+            }
             let outDirURL = URL(fileURLWithPath: renderDir, isDirectory: true)
             try? FileManager.default.createDirectory(at: outDirURL, withIntermediateDirectories: true)
-            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
-                hosting.cacheDisplay(in: hosting.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: outDirURL.appendingPathComponent("confirm-\(item.lang).png"))
+            let modes: [(name: String, appearance: NSAppearance.Name, scheme: ColorScheme)] = [
+                ("light", .aqua, .light),
+                ("dark", .darkAqua, .dark),
+            ]
+            for mode in modes {
+                let renderWindow = ActiveRenderWindow(
+                    contentRect: NSRect(origin: .zero, size: contentSize),
+                    styleMask: [.titled, .closable, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                renderWindow.titleVisibility = .hidden
+                renderWindow.titlebarAppearsTransparent = true
+                let appAppearance = NSAppearance(named: mode.appearance)
+                renderWindow.appearance = appAppearance
+                let renderHost = NSHostingView(rootView: makeView(mode.scheme))
+                renderHost.appearance = appAppearance
+                let fullFrame = renderWindow.contentView?.bounds ?? NSRect(origin: .zero, size: contentSize)
+                renderHost.frame = fullFrame
+                renderWindow.contentView = renderHost
+                renderWindow.setContentSize(contentSize)
+                renderWindow.layoutIfNeeded()
+                renderHost.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                renderHost.layoutSubtreeIfNeeded()
+                if let rep = renderHost.bitmapImageRepForCachingDisplay(in: renderHost.bounds) {
+                    appAppearance?.performAsCurrentDrawingAppearance {
+                        renderHost.cacheDisplay(in: renderHost.bounds, to: rep)
+                    }
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: outDirURL.appendingPathComponent("confirm-\(item.lang)-\(mode.name).png"))
+                    }
                 }
             }
         }
@@ -1124,11 +1209,13 @@ private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath
 
     try check(
         overflowingLangs.isEmpty,
-        "ExternalCameraConfirmationView overflowed 416x560 first screen (securityWarning cut off): \(overflowingLangs.map { "\($0.0): doc=\(Int($0.1)) > view=\(Int($0.2))" }.joined(separator: ", "))"
+        "ExternalCameraConfirmationView overflowed content-driven window height: \(overflowingLangs.map { "\($0.0): doc=\(Int($0.1)) > view=\(Int($0.2))" }.joined(separator: ", "))"
     )
     print(String(
-        format: "[PASS] S6: ExternalCameraConfirmationView fits 416x560 first screen across %d locales (max doc-viewport delta=%.1f pt in %@).",
+        format: "[PASS] S6: ExternalCameraConfirmationView fits content-driven window across %d locales (heights %.0f..%.0f pt, max doc-viewport delta=%.1f pt in %@).",
         casesToCheck.count,
+        minMeasuredHeight,
+        maxMeasuredHeight,
         worstOverflow,
         worstLang
     ))

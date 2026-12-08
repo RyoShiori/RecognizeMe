@@ -584,10 +584,6 @@ enum CaptureStrings {
         L10n.string("camera.external.confirm.message", localeOverride: language)
     }
 
-    static func externalCameraSecurityWarning(language: AppLocaleOverride? = nil) -> String {
-        L10n.string("camera.external.confirm.securityWarning", localeOverride: language)
-    }
-
     static func externalCameraUseButton(language: AppLocaleOverride? = nil) -> String {
         L10n.string("camera.external.confirm.use", localeOverride: language)
     }

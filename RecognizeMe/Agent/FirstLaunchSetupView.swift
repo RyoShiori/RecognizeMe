@@ -126,7 +126,9 @@ struct FirstLaunchSetupWindowView: View {
     private var stageBackgroundColor: Color {
         switch setupState.stage {
         case .enrollment:
-            return Color(nsColor: .textBackgroundColor)
+            return coordinator.step == .confirmingExternalCamera
+                ? Color(nsColor: .windowBackgroundColor)
+                : Color(nsColor: .textBackgroundColor)
         case .permissions, .passcodePrompt:
             return Color(nsColor: .windowBackgroundColor)
         }
@@ -176,8 +178,11 @@ struct FirstLaunchSetupWindowView: View {
                 .transition(.opacity)
 
             case .enrollment:
-                ContentView(coordinator: coordinator)
-                    .transition(.opacity)
+                ContentView(
+                    coordinator: coordinator,
+                    onPreferredWindowSizeChange: onPreferredWindowSizeChange
+                )
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

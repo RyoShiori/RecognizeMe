@@ -3,9 +3,10 @@
 //  ExternalCameraConfirmationView.swift
 //  RecognizeMe
 //
-//  In-app consent screen shown before using a physical external camera.
+//  Native macOS consent dialog shown before using a physical external camera.
 //
 
+import AppKit
 import SwiftUI
 
 struct ExternalCameraConfirmationView: View {
@@ -13,7 +14,6 @@ struct ExternalCameraConfirmationView: View {
     struct Copy: Equatable, Sendable {
         let title: String
         let message: String
-        let securityWarning: String
         let useButtonTitle: String
         let cancelButtonTitle: String
     }
@@ -22,129 +22,173 @@ struct ExternalCameraConfirmationView: View {
     let language: AppLocaleOverride?
     let onUseCamera: () -> Void
     let onCancel: () -> Void
+    var windowWidth: CGFloat = TutorialLayoutConstants.macWindowWidth
+    var maxWindowHeight: CGFloat = TutorialLayoutConstants.macWindowHeight
+    var onMeasuredContentSize: ((NSSize) -> Void)? = nil
     var copyOverride: Copy? = nil
 
-    private static let horizontalPadding: CGFloat = 36.0
-    private static let sectionSpacing: CGFloat = 12.0
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var measuredContentHeight: CGFloat = 0
+    @State private var measuredFooterHeight: CGFloat = 54
+
+    private static let horizontalPadding: CGFloat = 28.0
+    private static let paragraphSpacing: CGFloat = 10.0
 
     private var resolvedCopy: Copy {
         copyOverride ?? Copy(
             title: CaptureStrings.externalCameraConfirmationTitle(language: language),
             message: CaptureStrings.externalCameraConfirmationMessage(language: language),
-            securityWarning: CaptureStrings.externalCameraSecurityWarning(language: language),
             useButtonTitle: CaptureStrings.externalCameraUseButton(language: language),
             cancelButtonTitle: CaptureStrings.externalCameraCancelButton(language: language)
         )
+    }
+
+    /// Visible device-card lines: strictly device name + optional manufacturer (never technical IDs).
+    var displayedDeviceLines: [String] {
+        guard let identity else { return [] }
+        var lines = [identity.localizedName]
+        if let manufacturer = identity.manufacturer,
+           manufacturer != identity.localizedName {
+            lines.append(manufacturer)
+        }
+        return lines
+    }
+
+    private var paragraphs: [String] {
+        resolvedCopy.message
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var maxScrollableHeight: CGFloat {
+        max(160, maxWindowHeight - measuredFooterHeight)
+    }
+
+    private var preferredScrollHeight: CGFloat? {
+        guard measuredContentHeight > 0 else { return nil }
+        return min(measuredContentHeight, maxScrollableHeight)
+    }
+
+    private var preferredWindowHeight: CGFloat {
+        guard measuredContentHeight > 0 else { return 0 }
+        return min(maxWindowHeight, measuredContentHeight + measuredFooterHeight)
     }
 
     var body: some View {
         let copy = resolvedCopy
         VStack(spacing: 0) {
             ScrollView(.vertical) {
-                VStack(spacing: 0) {
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 40, weight: .regular))
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .padding(.top, 24)
-                        .padding(.bottom, 10)
-                        .accessibilityHidden(true)
-
-                    Text(copy.title)
-                        .font(.system(size: TutorialLayoutConstants.titleFontSize, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .accessibilityAddTraits(.isHeader)
-
-                    if let identity {
-                        VStack(spacing: 2) {
-                            Text(identity.localizedName)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(Color(nsColor: .labelColor))
-                            if let manufacturer = identity.manufacturer,
-                               manufacturer != identity.localizedName {
-                                Text(manufacturer)
-                                    .font(.system(size: 12, weight: .regular))
-                                    .foregroundStyle(Color.secondary)
-                            }
-                            if !identity.modelID.isEmpty,
-                               identity.modelID != identity.localizedName,
-                               identity.modelID != identity.manufacturer {
-                                Text(identity.modelID)
-                                    .font(.system(size: 12, weight: .regular))
-                                    .foregroundStyle(Color.secondary)
-                            }
-                        }
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.25))
-                        )
-                        .padding(.top, Self.sectionSpacing)
-                        .textSelection(.enabled)
+                contentColumn(copy: copy)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        ceil(proxy.size.height)
+                    } action: { _, newHeight in
+                        guard newHeight > 0, abs(newHeight - measuredContentHeight) >= 1 else { return }
+                        measuredContentHeight = newHeight
                     }
-
-                    Text(copy.message)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .padding(.top, Self.sectionSpacing)
-
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.orange)
-                            .padding(.top, 1)
-                            .accessibilityHidden(true)
-
-                        Text(copy.securityWarning)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 9)
-                    .padding(.horizontal, 12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.orange.opacity(0.11))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
-                    )
-                    .padding(.top, Self.sectionSpacing)
-                    .padding(.bottom, 8)
-                }
-                .dynamicTypeSize(...TutorialLayoutConstants.maxDynamicTypeSize)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, Self.horizontalPadding)
             }
             .scrollIndicators(.visible)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: preferredScrollHeight)
 
-            VStack(alignment: .center, spacing: 12) {
-                FullWidthPillButton(
-                    title: copy.useButtonTitle,
-                    isProminent: true,
-                    action: onUseCamera
-                )
+            Spacer(minLength: 0)
 
-                FullWidthPillButton(
-                    title: copy.cancelButtonTitle,
-                    isProminent: false,
-                    action: onCancel
-                )
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 16)
-            .padding(.horizontal, TutorialLayoutConstants.standardHorizontalPadding)
-            .padding(.bottom, TutorialLayoutConstants.splitLayoutBottomPadding)
+            footerActionBar(copy: copy)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    ceil(proxy.size.height)
+                } action: { _, newHeight in
+                    guard newHeight > 0, abs(newHeight - measuredFooterHeight) >= 1 else { return }
+                    measuredFooterHeight = newHeight
+                }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
-        .clipped()
+        .frame(width: windowWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+        .onChange(of: preferredWindowHeight, initial: true) { _, totalHeight in
+            guard totalHeight >= 220 else { return }
+            onMeasuredContentSize?(NSSize(width: windowWidth, height: totalHeight))
+        }
+    }
+
+    private func contentColumn(copy: Copy) -> some View {
+        VStack(spacing: 0) {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 40, weight: .regular))
+                .foregroundStyle(.secondary)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .accessibilityHidden(true)
+
+            Text(copy.title)
+                .font(.system(size: 19, weight: .bold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            if !displayedDeviceLines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(displayedDeviceLines.enumerated()), id: \.offset) { index, line in
+                        Text(line)
+                            .font(.system(size: index == 0 ? 13.5 : 12, weight: index == 0 ? .semibold : .regular))
+                            .foregroundStyle(index == 0 ? .primary : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+                )
+                .padding(.top, 16)
+            }
+
+            VStack(alignment: .leading, spacing: Self.paragraphSpacing) {
+                ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                    Text(paragraph)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.top, 14)
+            .padding(.bottom, 20)
+        }
+        .dynamicTypeSize(...TutorialLayoutConstants.maxDynamicTypeSize)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, Self.horizontalPadding)
+    }
+
+    private func footerActionBar(copy: Copy) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer()
+
+                Button(copy.cancelButtonTitle) {
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+
+                Button(copy.useButtonTitle) {
+                    onUseCamera()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
     }
 }

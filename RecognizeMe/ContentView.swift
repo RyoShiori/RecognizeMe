@@ -16,12 +16,17 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var coordinator: CaptureCoordinator
+    var onPreferredWindowSizeChange: ((NSSize, Bool) -> Void)? = nil
     #if DEBUG
     @State private var didApplyDemoScenario = false
     #endif
 
-    init(coordinator: CaptureCoordinator) {
+    init(
+        coordinator: CaptureCoordinator,
+        onPreferredWindowSizeChange: ((NSSize, Bool) -> Void)? = nil
+    ) {
         self.coordinator = coordinator
+        self.onPreferredWindowSizeChange = onPreferredWindowSizeChange
     }
 
     /// Convenience initializer for SwiftUI previews and standalone usage.
@@ -102,7 +107,12 @@ struct ContentView: View {
                     identity: coordinator.externalCameraIdentity,
                     language: coordinator.language,
                     onUseCamera: coordinator.approveExternalCameraUse,
-                    onCancel: coordinator.rejectExternalCameraUse
+                    onCancel: coordinator.rejectExternalCameraUse,
+                    windowWidth: TutorialLayoutConstants.macWindowWidth,
+                    maxWindowHeight: TutorialLayoutConstants.macWindowHeight,
+                    onMeasuredContentSize: { targetSize in
+                        onPreferredWindowSizeChange?(targetSize, true)
+                    }
                 )
                 .transition(.opacity)
 
@@ -158,9 +168,21 @@ struct ContentView: View {
         }
         .frame(
             width: TutorialLayoutConstants.macWindowWidth,
-            height: TutorialLayoutConstants.macWindowHeight
+            height: coordinator.step == .confirmingExternalCamera ? nil : TutorialLayoutConstants.macWindowHeight
         )
+        .frame(maxHeight: .infinity, alignment: .top)
         .animation(.easeInOut(duration: 0.28), value: coordinator.step)
+        .onChange(of: coordinator.step) { oldStep, newStep in
+            if oldStep == .confirmingExternalCamera && newStep != .confirmingExternalCamera {
+                onPreferredWindowSizeChange?(
+                    NSSize(
+                        width: TutorialLayoutConstants.macWindowWidth,
+                        height: TutorialLayoutConstants.macWindowHeight
+                    ),
+                    true
+                )
+            }
+        }
         .background(
             HostWindowAccessor { window in
                 coordinator.attachHostWindow(window)
