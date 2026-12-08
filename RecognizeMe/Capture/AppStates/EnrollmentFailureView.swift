@@ -11,20 +11,32 @@ import SwiftUI
 
 struct EnrollmentFailureView: View {
     let reason: EnrollmentFailureReason
+    var showsCameraIcon: Bool = false
     var language: AppLocaleOverride? = nil
     var onTryAgain: () -> Void = {}
     var onCancel: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
-            FaceGlyphView(
-                state: .welcomeResting,
-                sizing: .tutorialContainer(height: TutorialLayoutConstants.iconContainerHeight)
-            )
-            .frame(maxWidth: .infinity)
-            .frame(height: TutorialLayoutConstants.iconContainerHeight)
-            .padding(.top, TutorialLayoutConstants.iconPaddingTop)
-            .padding(.bottom, TutorialLayoutConstants.iconPaddingBottom)
+            if showsCameraIcon {
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 72, weight: .regular))
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: TutorialLayoutConstants.iconContainerHeight)
+                    .padding(.top, TutorialLayoutConstants.iconPaddingTop)
+                    .padding(.bottom, TutorialLayoutConstants.iconPaddingBottom)
+                    .accessibilityHidden(true)
+            } else {
+                FaceGlyphView(
+                    state: .welcomeResting,
+                    sizing: .tutorialContainer(height: TutorialLayoutConstants.iconContainerHeight)
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: TutorialLayoutConstants.iconContainerHeight)
+                .padding(.top, TutorialLayoutConstants.iconPaddingTop)
+                .padding(.bottom, TutorialLayoutConstants.iconPaddingBottom)
+            }
 
             VStack(alignment: .center, spacing: 0) {
                 Text(CaptureStrings.failureTitle(reason: reason, language: language))
@@ -32,7 +44,7 @@ struct EnrollmentFailureView: View {
                     .foregroundStyle(Color(nsColor: .labelColor))
                     .accessibilityAddTraits(.isHeader)
 
-                Text(CaptureStrings.failureMessage(language: language))
+                Text(CaptureStrings.failureMessage(reason: reason, language: language))
                     .font(.system(size: TutorialLayoutConstants.messageFontSize, weight: .regular))
                     .foregroundStyle(Color(nsColor: .gray))
                     .padding(.top, 8)

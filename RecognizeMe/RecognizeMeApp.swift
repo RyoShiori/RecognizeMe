@@ -541,6 +541,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 Task { await agent.removeEnrolledTemplate(userID: uid) }
             }
 
+        case .revokeExternalCameraApproval:
+            return await agent.revokeExternalCameraApproval()
+
         case .rollbackEvolution:
             if let rawUserID, let uid = UUID(uuidString: rawUserID) {
                 Task { await agent.rollbackEvolvedTemplateToOriginal(userID: uid) }
@@ -620,7 +623,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let coordinator = CaptureCoordinator(
             initialStep: .tutorial(ContentView.resolveInitialTutorialPage()),
             language: ContentView.resolveEnvironmentLanguage(),
-            pipelineRuntime: runtime
+            pipelineRuntime: runtime,
+            onStatusRefreshNeeded: { [weak self] in
+                guard let agent = self?.agent else { return }
+                Task { await agent.refreshReadinessState(forcePublish: true) }
+            }
         )
         self.captureCoordinator = coordinator
         return coordinator
@@ -1195,7 +1202,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func runStatusCLIAndExit() {
         Task { @MainActor in
-            let settings = RecognizeMeSettingsStore.loadSettings()
+            // Strictly read-only status/audit CLI path: never rewrite legacy fields in `settings.json`.
+            let settings = RecognizeMeSettingsStore.loadSettings(stripLegacyFields: false)
             let runtime = RecognitionPipelineRuntime(
                 adjudicator: UnlockAdjudicator(readOnly: true)
             )
@@ -1205,6 +1213,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 reauthTimeoutSeconds: settings.reauthTimeoutSeconds
             )
             let summary = await runtime.adjudicator.readinessSummary()
+            let approvedCameraSummary = (try? ExternalCameraApprovalStore().load())?.summary
             let perms = AgentSystemPermissions()
             let spaces = SkyLightSpaceBridge.shared.enumerateAllSpaces()
 
@@ -1246,6 +1255,17 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ]
             if let remaining = summary.reauthRemainingSeconds {
                 payload["reauthRemainingSeconds"] = remaining
+            }
+            if let approvedCameraSummary {
+                var cameraDict: [String: Any] = [
+                    "localizedName": approvedCameraSummary.localizedName,
+                    "modelID": approvedCameraSummary.modelID,
+                    "approvedAtISO8601": approvedCameraSummary.approvedAtISO8601,
+                ]
+                if let manufacturer = approvedCameraSummary.manufacturer {
+                    cameraDict["manufacturer"] = manufacturer
+                }
+                payload["approvedExternalCamera"] = cameraDict
             }
             if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
                let json = String(data: data, encoding: .utf8) {

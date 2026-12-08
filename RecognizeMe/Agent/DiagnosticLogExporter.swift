@@ -514,16 +514,10 @@ nonisolated enum RecognizeMeDiagnosticExporter {
     }
 
     private static func collectCameraDiagnostics() -> [DiagnosticCameraInfo] {
-        let selectedID = CameraDeviceSelector.selectDefaultCamera()?.uniqueID
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
-            mediaType: .video,
-            position: .unspecified
-        )
-        return discovery.devices.map { device in
+        CameraDeviceSelector.collectDiagnosticCameraRecords().map { record in
+            let device = record.device
             let isContinuity = (device.deviceType == .continuityCamera)
             let safeName = isContinuity ? "<redacted-continuity-camera>" : device.localizedName
-            let plugInID = CameraDeviceSelector.cmioPlugInBundleID(for: device.uniqueID)
             return DiagnosticCameraInfo(
                 localizedName: safeName,
                 modelID: device.modelID,
@@ -531,10 +525,10 @@ nonisolated enum RecognizeMeDiagnosticExporter {
                 deviceType: device.deviceType.rawValue,
                 isConnected: device.isConnected,
                 isSuspended: device.isSuspended,
-                cmioPlugInBundleID: plugInID,
-                isVirtual: CameraDeviceSelector.isVirtualCamera(device),
-                isUsableAppleCamera: CameraDeviceSelector.isUsableAppleCamera(device),
-                isSelectedForRecognizeMe: (selectedID != nil && device.uniqueID == selectedID)
+                cmioPlugInBundleID: record.plugInBundleID,
+                isVirtual: record.isVirtual,
+                isUsableAppleCamera: record.isUsableAppleCamera,
+                isSelectedForRecognizeMe: record.isSelectedDefault
             )
         }
     }

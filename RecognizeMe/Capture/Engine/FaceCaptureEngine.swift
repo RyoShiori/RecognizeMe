@@ -51,6 +51,7 @@ final class FaceCaptureEngine {
     private let videoQueue = DispatchQueue(label: "ryo.RecognizeMe.videoPipeline", qos: .userInitiated)
 
     private var runtimeErrorObserver: NSObjectProtocol?
+    private var deviceDisconnectedObserver: NSObjectProtocol?
     private var overallTimeoutTask: Task<Void, Never>?
     private var cardinalTimeoutTask: Task<Void, Never>?
     private var isActiveEnrollment = false
@@ -99,7 +100,11 @@ final class FaceCaptureEngine {
     /// Requests camera permission (never called during Page 1 Tutorial), configures the single
     /// shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer` off `@MainActor`, starts
     /// Vision face/pose/quality/bucket ingestion, and starts the 120 s overall enrollment timer.
-    func start(sessionContext: String? = nil) async {
+    func start(
+        sessionContext: String? = nil,
+        approvedExternalCamera: ExternalCameraMatchIdentity? = nil,
+        confirmExternalCamera: (@MainActor (CameraDeviceIdentity) async -> Bool)? = nil
+    ) async {
         stop(clearRetainedSamples: true)
 
         let startGen = generationBox.current()
@@ -127,8 +132,100 @@ final class FaceCaptureEngine {
             return
         }
 
-        // 2. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision
-        //    on `videoQueue` in parallel with CMIO camera discovery & sensor spin-up.
+        // 2. Prefer built-in Mac camera, then Apple first-party external display cameras (no extra consent).
+        //    Third-party physical external cameras require explicit user consent unless this exact device
+        //    (matching uniqueID, modelID, and manufacturer) was previously approved.
+        //    All CMIO device metadata extraction runs strictly off `@MainActor` on `sessionQueue`.
+        let genBox = self.generationBox
+        let cameraCandidates: EnrollmentCameraCandidates<CameraDeviceSelection> = await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                let candidates = CameraDeviceSelector.discoverEnrollmentCandidates(
+                    preferredExternalApproval: approvedExternalCamera
+                )
+                continuation.resume(returning: candidates)
+            }
+        }
+        guard generationBox.current() == startGen, !Task.isCancelled else {
+            return
+        }
+
+        let confirmExternal: (@MainActor @Sendable (CameraDeviceSelection) async -> Bool)?
+        if let confirmExternalCamera {
+            confirmExternal = { [weak self] candidate in
+                guard let self else { return false }
+                let disconnectObserver = NotificationCenter.default.addObserver(
+                    forName: AVCaptureDevice.wasDisconnectedNotification,
+                    object: candidate.device,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.generationBox.current() == startGen else { return }
+                        self.emit(.externalCameraDisconnected)
+                    }
+                }
+                defer {
+                    NotificationCenter.default.removeObserver(disconnectObserver)
+                }
+                guard candidate.device.isConnected else {
+                    self.emit(.externalCameraDisconnected)
+                    return false
+                }
+                let accepted = await confirmExternalCamera(candidate.identity)
+                guard self.generationBox.current() == startGen, !Task.isCancelled else {
+                    return false
+                }
+                return accepted
+            }
+        } else {
+            confirmExternal = nil
+        }
+
+        let selectionQueue = sessionQueue
+        let selection = await EnrollmentCameraSelectionFlow.resolve(
+            candidates: cameraCandidates,
+            approvedExternalCamera: approvedExternalCamera,
+            matchIdentity: { $0.identity.matchIdentity },
+            confirmExternal: confirmExternal,
+            revalidate: { requestedIdentity in
+                await withCheckedContinuation { continuation in
+                    selectionQueue.async {
+                        let current = CameraDeviceSelector.discoverEnrollmentCandidates(
+                            preferredExternalApproval: requestedIdentity
+                        )
+                        continuation.resume(returning: current)
+                    }
+                }
+            }
+        )
+        guard generationBox.current() == startGen, !Task.isCancelled else {
+            return
+        }
+
+        let selectedCamera: CameraDeviceSelection
+        let selectedExternalMatchIdentity: ExternalCameraMatchIdentity?
+        switch selection {
+        case .builtIn(let camera), .appleDisplay(let camera):
+            selectedCamera = camera
+            selectedExternalMatchIdentity = nil
+        case .external(let camera, _):
+            selectedCamera = camera
+            selectedExternalMatchIdentity = camera.identity.matchIdentity
+        case .cancelled:
+            recordSessionAudit(event: "session_cancelled", detail: "source=external_camera_declined")
+            emit(.enrollmentCancelled)
+            return
+        case .noCamera:
+            recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.noCameraDetected.diagnosticName)")
+            emit(.enrollmentFailed(.noCameraDetected))
+            return
+        case .unavailable:
+            recordSessionAudit(event: "session_failed", detail: "reason=\(EnrollmentFailureReason.cameraUnavailable.diagnosticName)")
+            emit(.enrollmentFailed(.cameraUnavailable))
+            return
+        }
+        emit(.cameraSelected(selectedCamera.identity))
+
+        // 3. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision.
         let store = PoseBucketStore(configuration: configuration)
         self.retainedStore = store
 
@@ -160,9 +257,8 @@ final class FaceCaptureEngine {
             newWorker.warmUpIfNeeded()
         }
 
-        // 3. Configure single shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer`
+        // 4. Configure single shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer`
         //    strictly off `@MainActor` on `sessionQueue`.
-        let genBox = self.generationBox
         let captureVideoQueue = self.videoQueue
         let configResult: Result<EngineConfiguredSessionBox, EnrollmentFailureReason> = await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -171,7 +267,12 @@ final class FaceCaptureEngine {
                     return
                 }
 
-                guard let device = Self.selectCameraDeviceOffMain() else {
+                let device = selectedCamera.device
+                guard CameraDeviceSelector.revalidateSelectedDevice(
+                    device,
+                    expectedSource: selectedCamera.identity.source,
+                    expectedExternalIdentity: selectedExternalMatchIdentity
+                ) else {
                     continuation.resume(returning: .failure(.cameraUnavailable))
                     return
                 }
@@ -179,26 +280,8 @@ final class FaceCaptureEngine {
                 let newSession = AVCaptureSession()
                 newSession.beginConfiguration()
 
-                // Target 1080p (`hd1920x1080`, native `420v`, `<= 30 fps`);
-                // fall back gracefully to 720p / `.high` on cameras that do not advertise 1080p.
-                let preferredFormat = Self.selectOptimalFormat(for: device)
-                if let fmt = preferredFormat {
-                    let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-                    if dims.width >= 1920 && newSession.canSetSessionPreset(.hd1920x1080) {
-                        newSession.sessionPreset = .hd1920x1080
-                    } else if newSession.canSetSessionPreset(.hd1280x720) {
-                        newSession.sessionPreset = .hd1280x720
-                    } else if newSession.canSetSessionPreset(.high) {
-                        newSession.sessionPreset = .high
-                    }
-                } else if newSession.canSetSessionPreset(.hd1920x1080) {
-                    newSession.sessionPreset = .hd1920x1080
-                } else if newSession.canSetSessionPreset(.hd1280x720) {
-                    newSession.sessionPreset = .hd1280x720
-                } else if newSession.canSetSessionPreset(.high) {
-                    newSession.sessionPreset = .high
-                }
-
+                // Attach `AVCaptureDeviceInput` BEFORE negotiating `sessionPreset` so `canSetSessionPreset`
+                // checks against the actual device's formats (critical for non-1080p/non-720p UVC webcams).
                 do {
                     let input = try AVCaptureDeviceInput(device: device)
                     guard newSession.canAddInput(input) else {
@@ -211,6 +294,30 @@ final class FaceCaptureEngine {
                     newSession.commitConfiguration()
                     continuation.resume(returning: .failure(.cameraUnavailable))
                     return
+                }
+
+                // Target 1080p (`hd1920x1080`, native `420v`, `<= 30 fps`);
+                // fall back gracefully to 720p / `.high` / `.medium` on cameras with smaller native formats.
+                let preferredFormat = Self.selectOptimalFormat(for: device)
+                if let fmt = preferredFormat {
+                    let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                    if dims.width >= 1920 && newSession.canSetSessionPreset(.hd1920x1080) {
+                        newSession.sessionPreset = .hd1920x1080
+                    } else if newSession.canSetSessionPreset(.hd1280x720) {
+                        newSession.sessionPreset = .hd1280x720
+                    } else if newSession.canSetSessionPreset(.high) {
+                        newSession.sessionPreset = .high
+                    } else if newSession.canSetSessionPreset(.medium) {
+                        newSession.sessionPreset = .medium
+                    }
+                } else if newSession.canSetSessionPreset(.hd1920x1080) {
+                    newSession.sessionPreset = .hd1920x1080
+                } else if newSession.canSetSessionPreset(.hd1280x720) {
+                    newSession.sessionPreset = .hd1280x720
+                } else if newSession.canSetSessionPreset(.high) {
+                    newSession.sessionPreset = .high
+                } else if newSession.canSetSessionPreset(.medium) {
+                    newSession.sessionPreset = .medium
                 }
 
                 let videoOutput = AVCaptureVideoDataOutput()
@@ -289,7 +396,8 @@ final class FaceCaptureEngine {
         emit(.previewLayerReady(configured.previewLayer))
         emit(.targetBucketChanged(.center))
 
-        // 4. Observe runtime session errors.
+        // 5. Observe runtime session errors and mid-capture device disconnect so unplugging an
+        //    external camera fails closed immediately instead of hanging until enrollment timeout.
         runtimeErrorObserver = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification,
             object: configured.session,
@@ -302,29 +410,46 @@ final class FaceCaptureEngine {
                 self.emit(.enrollmentFailed(.sessionInterrupted))
             }
         }
+        deviceDisconnectedObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification,
+            object: selectedCamera.device,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generationBox.current() == startGen, self.isActiveEnrollment else { return }
+                self.stop(clearRetainedSamples: true)
+                self.emit(.enrollmentFailed(.cameraUnavailable))
+            }
+        }
 
-        // 5. Start the 120.0 s overall enrollment timeout.
+        // 6. Start the 120.0 s overall enrollment timeout.
         startOverallTimeoutTimer(generation: startGen)
 
-        // 6. Start `AVCaptureSession` off `@MainActor`.
+        // 7. Start `AVCaptureSession` off `@MainActor`.
         let sessionBox = EngineSessionBox(session: configured.session)
-        let started: Bool = await withCheckedContinuation { continuation in
+        let startedAndConnected: Bool = await withCheckedContinuation { continuation in
             sessionQueue.async {
                 guard genBox.current() == startGen else {
                     continuation.resume(returning: false)
                     return
                 }
                 sessionBox.session.startRunning()
-                continuation.resume(returning: true)
+                let stillConnected = selectedCamera.device.isConnected && !selectedCamera.device.isSuspended
+                continuation.resume(returning: stillConnected)
             }
         }
 
-        guard started, generationBox.current() == startGen, !Task.isCancelled else {
+        guard generationBox.current() == startGen, !Task.isCancelled else {
             sessionQueue.async {
                 if sessionBox.session.isRunning {
                     sessionBox.session.stopRunning()
                 }
             }
+            return
+        }
+        guard startedAndConnected else {
+            stop(clearRetainedSamples: true)
+            emit(.enrollmentFailed(.cameraUnavailable))
             return
         }
 
@@ -483,6 +608,10 @@ final class FaceCaptureEngine {
             NotificationCenter.default.removeObserver(obs)
             runtimeErrorObserver = nil
         }
+        if let obs = deviceDisconnectedObserver {
+            NotificationCenter.default.removeObserver(obs)
+            deviceDisconnectedObserver = nil
+        }
 
         worker?.invalidate()
         worker = nil
@@ -527,12 +656,6 @@ final class FaceCaptureEngine {
         @unknown default:
             return false
         }
-    }
-
-    /// Runs strictly on `sessionQueue`: prefers the built-in MacBook FaceTime camera directly
-    /// to avoid external/Continuity enumeration latency when a built-in sensor exists.
-    private nonisolated static func selectCameraDeviceOffMain() -> AVCaptureDevice? {
-        CameraDeviceSelector.selectDefaultCamera()
     }
 
     /// Selects native 1920x1080 `420v` 30 fps format,

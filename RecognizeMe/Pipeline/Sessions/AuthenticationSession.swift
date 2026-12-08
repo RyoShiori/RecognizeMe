@@ -23,6 +23,23 @@ nonisolated struct IdentityMatchInfo: Equatable, Sendable {
     let operationID: UUID
     let discreteConfidence: UserIdentityConfidence
     let receipt: UnlockAuthorizationReceipt
+    let cameraSource: CameraSourceKind
+
+    init(
+        userID: UUID,
+        antiSpoofingVerified: Bool,
+        operationID: UUID,
+        discreteConfidence: UserIdentityConfidence,
+        receipt: UnlockAuthorizationReceipt,
+        cameraSource: CameraSourceKind = .builtIn
+    ) {
+        self.userID = userID
+        self.antiSpoofingVerified = antiSpoofingVerified
+        self.operationID = operationID
+        self.discreteConfidence = discreteConfidence
+        self.receipt = receipt
+        self.cameraSource = cameraSource
+    }
 }
 
 nonisolated enum IdentityMatchingProgress: Equatable, Sendable {
@@ -43,6 +60,7 @@ nonisolated final class AuthenticationSession: Sendable {
         var isCompleted = false
         var isCancelled = false
         var isProcessingFrame = false
+        var effectiveCameraSource: CameraSourceKind = .builtIn
         var resultCallback: (@Sendable (IdentityMatchingResult) -> Void)?
     }
 
@@ -99,6 +117,7 @@ nonisolated final class AuthenticationSession: Sendable {
             s.activeOperationID = operationID
             s.isCompleted = false
             s.isCancelled = false
+            s.effectiveCameraSource = .builtIn
             s.resultCallback = onResult
         }
         return true
@@ -114,13 +133,17 @@ nonisolated final class AuthenticationSession: Sendable {
         poseDirection: FacePoseDirection? = nil,
         precomputedObservation: VNFaceObservation? = nil,
         precomputedCaptureQuality: Double? = nil,
-        precomputedFaceCount: Int = 1
+        precomputedFaceCount: Int = 1,
+        cameraSource: CameraSourceKind = .builtIn
     ) async -> DualVerdictResult? {
         let (shouldProcess, callback) = state.withLock { s -> (Bool, (@Sendable (IdentityMatchingResult) -> Void)?) in
             guard s.activeOperationID != nil, !s.isCompleted, !s.isCancelled, !s.isProcessingFrame else {
                 return (false, nil)
             }
             s.isProcessingFrame = true
+            if cameraSource == .external || (cameraSource == .appleDisplay && s.effectiveCameraSource == .builtIn) {
+                s.effectiveCameraSource = cameraSource
+            }
             return (true, s.resultCallback)
         }
         guard shouldProcess else { return nil }
@@ -134,7 +157,8 @@ nonisolated final class AuthenticationSession: Sendable {
             poseDirection: poseDirection,
             precomputedObservation: precomputedObservation,
             precomputedCaptureQuality: precomputedCaptureQuality,
-            precomputedFaceCount: precomputedFaceCount
+            precomputedFaceCount: precomputedFaceCount,
+            cameraSource: cameraSource
         ) else {
             return nil
         }
@@ -179,13 +203,14 @@ nonisolated final class AuthenticationSession: Sendable {
             await adjudicator.recordVerdictDisagreement()
         }
 
-        let shouldEmit = state.withLock { s -> Bool in
+        let (shouldEmit, effectiveSource) = state.withLock { s -> (Bool, CameraSourceKind) in
             let emit = !s.isCompleted && !s.isCancelled && s.activeOperationID == step.operationID
+            let source = s.effectiveCameraSource
             if emit {
                 s.isCompleted = true
                 s.activeOperationID = nil
             }
-            return emit
+            return (emit, source)
         }
 
         if shouldEmit {
@@ -196,7 +221,8 @@ nonisolated final class AuthenticationSession: Sendable {
                     antiSpoofingVerified: antiSpoof,
                     operationID: opID,
                     discreteConfidence: tier,
-                    receipt: receipt
+                    receipt: receipt,
+                    cameraSource: effectiveSource
                 )))
             case .rejected(let opID, _, let reason):
                 callback?(.failure(operationID: opID, reason: reason))

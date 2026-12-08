@@ -301,7 +301,12 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
             keyStore: keyStore
         )
         let escrowService = "ryo.RecognizeMe.test.evolution.escrow.\(UUID().uuidString)"
-        let escrowVault = EscrowSecretVault(service: escrowService, account: "escrow")
+        let mockKeychain = InMemoryKeychainBackend()
+        let escrowVault = EscrowSecretVault(
+            service: escrowService,
+            account: "escrow",
+            keychainBackend: mockKeychain
+        )
         defer { escrowVault.clearSecret() }
         do {
             try escrowVault.storeSecret(Data("test-passcode-v2".utf8), label: "Test Escrow")
@@ -386,6 +391,7 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
             let antiSpoofFramePassed: Bool
             let perFrameLivePassed: Bool?
             let faceCount: Int
+            let cameraSource: CameraSourceKind
 
             init(
                 embedding: [Float],
@@ -396,7 +402,8 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 isExtremePose: Bool = false,
                 antiSpoofFramePassed: Bool = true,
                 perFrameLivePassed: Bool? = true,
-                faceCount: Int = 1
+                faceCount: Int = 1,
+                cameraSource: CameraSourceKind = .builtIn
             ) {
                 self.embedding = embedding
                 self.pose = pose
@@ -407,6 +414,7 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 self.antiSpoofFramePassed = antiSpoofFramePassed
                 self.perFrameLivePassed = perFrameLivePassed
                 self.faceCount = faceCount
+                self.cameraSource = cameraSource
             }
         }
 
@@ -432,7 +440,8 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                     captureQuality: f.capQuality,
                     isExtremePose: f.isExtremePose,
                     detectedFaceCount: f.faceCount,
-                    perFrameLivenessPassed: f.perFrameLivePassed
+                    perFrameLivenessPassed: f.perFrameLivePassed,
+                    cameraSource: f.cameraSource
                 ))
                 lastTier = resp.discreteConfidence
             }
@@ -1289,6 +1298,131 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 "T10 End-to-End Static Hash Immutability + All 7 Audit Events (Zero Embedding Leak)",
                 ok,
                 "staticFileUnchanged=\(finalStaticFileHash == initialStaticFileHash) staticEmbedUnchanged=\(finalStaticEmbeddingHash == initialStaticEmbeddingHash) missingEvents=\(missingEvents) maxLogLine=\(maxLineLength) zeroEmbeddingLeak=\(zeroEmbeddingLeak)"
+            )
+        }
+
+        // =========================================================================
+        // T11 (Maintainer Ruling 1): External camera unlocks NEVER write or renew
+        //   `inferredDynamic`, while manual confirmation (`confirmedDynamic`) stays active
+        // =========================================================================
+        do {
+            _ = try? await adjudicator.resetDynamicObservations(userID: userID)
+
+            // 11a: External camera `.certain` unlock succeeds, but `inferredDynamic` donation is skipped.
+            await adjudicator.beginLockSession(sessionID: UUID())
+            let extStrongProbe = VectorFactory.shifted(from: anchorA, orthoAxis: 210, targetCosine: 0.78)
+            let extUnlock = await runAttempt(frames: [
+                FrameSpec(embedding: extStrongProbe, cameraSource: .external),
+                FrameSpec(embedding: extStrongProbe, cameraSource: .external),
+                FrameSpec(embedding: extStrongProbe, cameraSource: .external),
+            ])
+            var extDonationSkipped = false
+            if case .unlocked(let receipt, _) = extUnlock.outcome {
+                let d = await adjudicator.commitTemplateEvolutionUpdate(
+                    operationID: extUnlock.opID,
+                    receipt: receipt,
+                    dualVerdictAgreed: true,
+                    discreteConfidence: .certain,
+                    antiSpoofingVerified: true
+                )
+                if case .skipped(let reason) = d, reason == "external_camera_source" {
+                    extDonationSkipped = true
+                }
+            }
+            let statusAfterExtUnlock = await adjudicator.templateEvolutionStatuses().first(where: { $0.userID == userID })
+
+            // 11b: Apple display `.certain` unlock also skips `inferredDynamic` donation.
+            await adjudicator.beginLockSession(sessionID: UUID())
+            let dispUnlock = await runAttempt(frames: [
+                FrameSpec(embedding: extStrongProbe, cameraSource: .appleDisplay),
+                FrameSpec(embedding: extStrongProbe, cameraSource: .appleDisplay),
+                FrameSpec(embedding: extStrongProbe, cameraSource: .appleDisplay),
+            ])
+            var dispDonationSkipped = false
+            if case .unlocked(let receipt, _) = dispUnlock.outcome {
+                let d = await adjudicator.commitTemplateEvolutionUpdate(
+                    operationID: dispUnlock.opID,
+                    receipt: receipt,
+                    dualVerdictAgreed: true,
+                    discreteConfidence: .certain,
+                    antiSpoofingVerified: true
+                )
+                if case .skipped(let reason) = d, reason == "external_camera_source" {
+                    dispDonationSkipped = true
+                }
+            }
+            let statusAfterDispUnlock = await adjudicator.templateEvolutionStatuses().first(where: { $0.userID == userID })
+
+            // 11c: Seed an `inferredDynamic` via built-in unlock, then unlock via external camera matching that
+            //      `inferredDynamic` -> external unlock MUST NOT renew/mutate its `hitCount` or `expiresAt`!
+            await adjudicator.beginLockSession(sessionID: UUID())
+            let builtInInfProbe = VectorFactory.shifted(from: anchorA, orthoAxis: 211, targetCosine: 0.62)
+            let builtInUnlock = await runAttempt(frames: [
+                FrameSpec(embedding: builtInInfProbe, cameraSource: .builtIn),
+                FrameSpec(embedding: builtInInfProbe, cameraSource: .builtIn),
+                FrameSpec(embedding: builtInInfProbe, cameraSource: .builtIn),
+            ])
+            var seededInferred = false
+            if case .unlocked(let rBuiltIn, _) = builtInUnlock.outcome {
+                let dBuiltIn = await adjudicator.commitTemplateEvolutionUpdate(
+                    operationID: builtInUnlock.opID,
+                    receipt: rBuiltIn,
+                    dualVerdictAgreed: true,
+                    discreteConfidence: .certain,
+                    antiSpoofingVerified: true
+                )
+                if case .donated = dBuiltIn { seededInferred = true }
+            }
+            let metaBeforeExtMatch = await adjudicator.dynamicObservationMetadataForVerification(userID: userID)
+                .first(where: { $0.source == .inferredDynamic })
+
+            clock.advance(by: 3600.0)
+            await adjudicator.beginLockSession(sessionID: UUID())
+            let extMatchingInf = VectorFactory.shifted(from: builtInInfProbe, orthoAxis: 212, targetCosine: 0.92)
+            let extInfUnlock = await runAttempt(frames: [
+                FrameSpec(embedding: extMatchingInf, cameraSource: .external),
+                FrameSpec(embedding: extMatchingInf, cameraSource: .external),
+                FrameSpec(embedding: extMatchingInf, cameraSource: .external),
+            ])
+            await adjudicator.flushPendingDynamicRenewals()
+            let metaAfterExtMatch = await adjudicator.dynamicObservationMetadataForVerification(userID: userID)
+                .first(where: { $0.source == .inferredDynamic })
+            let inferredNotRenewedByExternal = (metaBeforeExtMatch != nil)
+                && (metaAfterExtMatch?.hitCount == metaBeforeExtMatch?.hitCount)
+                && (metaAfterExtMatch?.expiresAt == metaBeforeExtMatch?.expiresAt)
+
+            // 11d: External camera near-miss failure + manual password/Touch ID unlock STILL commits `confirmedDynamic`!
+            await adjudicator.beginLockSession(sessionID: UUID())
+            let extGrayProbe = VectorFactory.shifted(from: anchorA, orthoAxis: 213, targetCosine: 0.44)
+            let extGrayFail = await runAttempt(frames: [
+                FrameSpec(embedding: extGrayProbe, cameraSource: .external),
+                FrameSpec(embedding: extGrayProbe, cameraSource: .external),
+                FrameSpec(embedding: extGrayProbe, cameraSource: .external),
+            ])
+            clock.advance(by: 5.0)
+            let extConfirmCommit = await adjudicator.confirmPendingUpdateWindow()
+            var extConfirmedCommitted = false
+            if case .committed(_, _, let count, _) = extConfirmCommit, count >= 1 {
+                extConfirmedCommitted = true
+            }
+            let statusAfterExtConfirm = await adjudicator.templateEvolutionStatuses().first(where: { $0.userID == userID })
+
+            let ok = extUnlock.outcome.isUnlocked
+                && extDonationSkipped
+                && (statusAfterExtUnlock?.inferredDynamicCount == 0)
+                && dispUnlock.outcome.isUnlocked
+                && dispDonationSkipped
+                && (statusAfterDispUnlock?.inferredDynamicCount == 0)
+                && seededInferred
+                && extInfUnlock.outcome.isUnlocked
+                && inferredNotRenewedByExternal
+                && !extGrayFail.outcome.isUnlocked
+                && extConfirmedCommitted
+                && (statusAfterExtConfirm?.confirmedDynamicCount ?? 0) >= 1
+            record(
+                "T11 External Camera Disables inferredDynamic Donation & Renewal While Keeping confirmedDynamic",
+                ok,
+                "extSkip=\(extDonationSkipped) dispSkip=\(dispDonationSkipped) noRenew=\(inferredNotRenewedByExternal) extConfirmed=\(extConfirmedCommitted) counts=(c:\(statusAfterExtConfirm?.confirmedDynamicCount ?? -1),i:\(statusAfterExtConfirm?.inferredDynamicCount ?? -1))"
             )
         }
 

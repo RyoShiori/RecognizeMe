@@ -400,27 +400,43 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
 
 // MARK: - Authenticated Command Client (Used by `RecognizeMe.prefPane`)
 
+nonisolated enum RecognizeMeIPCResult: Equatable, Sendable {
+    case ok
+    case connectionFailed
+    case serverError
+    case denied
+
+    var isSuccess: Bool {
+        self == .ok
+    }
+
+    var isRetryableConnectionFailure: Bool {
+        self == .connectionFailed
+    }
+}
+
 nonisolated enum RecognizeMeCommandClient {
-    /// Sends a command synchronously over the local authenticated Unix socket and waits for the server's reply.
+    /// Sends a command synchronously over the local authenticated Unix socket and distinguishes
+    /// transient transport/connection failures from explicit server `err` / `denied` replies.
     @discardableResult
-    static func sendSync(
+    static func sendSyncDetailed(
         command: String,
         extra: [String: String] = [:],
         timeoutSeconds: TimeInterval = 2.0,
         socketURL: URL = RecognizeMeCommandSocket.socketURL()
-    ) -> Bool {
+    ) -> RecognizeMeIPCResult {
         guard RecognizeMeCommandSocket.isTrustedSocketDirectory(socketURL.deletingLastPathComponent()),
               let (addr, addrLen) = RecognizeMeCommandSocket.makeUnixAddress(path: socketURL.path) else {
-            return false
+            return .connectionFailed
         }
         let envelope = RecognizeMeIPCEnvelope(command: command, extra: extra)
         guard var payload = try? JSONEncoder().encode(envelope) else {
-            return false
+            return .connectionFailed
         }
         payload.append(0x0A) // '\n'
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return .connectionFailed }
         defer { close(fd) }
 
         RecognizeMeCommandSocket.configureTimeouts(fd: fd, seconds: timeoutSeconds)
@@ -431,7 +447,7 @@ nonisolated enum RecognizeMeCommandClient {
                 connect(fd, sa, addrLen)
             }
         }
-        guard connected == 0 else { return false }
+        guard connected == 0 else { return .connectionFailed }
 
         let wroteAll: Bool = payload.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return false }
@@ -447,7 +463,7 @@ nonisolated enum RecognizeMeCommandClient {
             }
             return true
         }
-        guard wroteAll else { return false }
+        guard wroteAll else { return .connectionFailed }
 
         var replyBuf = [UInt8](repeating: 0, count: 16)
         var n: Int = -1
@@ -456,9 +472,31 @@ nonisolated enum RecognizeMeCommandClient {
             if n < 0 && errno == EINTR { continue }
             break
         }
-        guard n > 0 else { return false }
+        guard n > 0 else { return .connectionFailed }
         let reply = String(decoding: replyBuf[0..<n], as: UTF8.self)
-        return reply.hasPrefix("ok")
+        if reply.hasPrefix("ok") {
+            return .ok
+        }
+        if reply.hasPrefix("denied") {
+            return .denied
+        }
+        return .serverError
+    }
+
+    /// Sends a command synchronously over the local authenticated Unix socket and waits for the server's reply.
+    @discardableResult
+    static func sendSync(
+        command: String,
+        extra: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 2.0,
+        socketURL: URL = RecognizeMeCommandSocket.socketURL()
+    ) -> Bool {
+        sendSyncDetailed(
+            command: command,
+            extra: extra,
+            timeoutSeconds: timeoutSeconds,
+            socketURL: socketURL
+        ).isSuccess
     }
 
     static func sendAsync(
@@ -472,13 +510,32 @@ nonisolated enum RecognizeMeCommandClient {
     }
 
     @discardableResult
+    static func sendAndWaitDetailed(
+        command: String,
+        extra: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 2.5,
+        socketURL: URL = RecognizeMeCommandSocket.socketURL()
+    ) async -> RecognizeMeIPCResult {
+        await Task.detached(priority: .userInitiated) {
+            sendSyncDetailed(
+                command: command,
+                extra: extra,
+                timeoutSeconds: timeoutSeconds,
+                socketURL: socketURL
+            )
+        }.value
+    }
+
+    @discardableResult
     static func sendAndWait(
         command: String,
         extra: [String: String] = [:],
         timeoutSeconds: TimeInterval = 2.5
     ) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            sendSync(command: command, extra: extra, timeoutSeconds: timeoutSeconds)
-        }.value
+        await sendAndWaitDetailed(
+            command: command,
+            extra: extra,
+            timeoutSeconds: timeoutSeconds
+        ).isSuccess
     }
 }

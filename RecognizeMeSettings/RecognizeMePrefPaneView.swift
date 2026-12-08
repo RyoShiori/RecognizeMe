@@ -279,6 +279,31 @@ private struct FaceRecognitionSectionView: View {
                 isOn: $model.templateEvolutionEnabledSetting
             )
 
+            if let approvedCamera = model.status?.approvedExternalCamera {
+                LabeledContent {
+                    Button(L10n.string("pane.password.removeButton"), role: .destructive) {
+                        model.revokeExternalCameraApproval()
+                    }
+                    .disabled(model.isRevokingExternalCameraApproval)
+                    .fixedSize()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.string("pane.face.externalCameraApproval"))
+                        Text(approvedCamera.localizedName)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let manufacturer = approvedCamera.manufacturer,
+                           manufacturer != approvedCamera.localizedName {
+                            Text(manufacturer)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
             if !model.dynamicFaces.isEmpty {
                 ForEach(model.dynamicFaces) { face in
                     LabeledContent {

@@ -13,24 +13,194 @@
 import AVFoundation
 import CoreGraphics
 import CoreMediaIO
+import CryptoKit
 import Foundation
+import Security
+import Synchronization
 
 // MARK: - Shared Camera Device Selection
 
-/// Selects physical Apple cameras off `@MainActor` while rejecting virtual CMIO extensions,
-/// Continuity Camera, suspended clamshell cameras, and untrusted external cameras.
-nonisolated enum CameraDeviceSelector {
-    /// CoreAudio `kAudioDeviceTransportTypeVirtual` (`'virt'`).
-    private static let virtualTransportType: Int32 = 0x76697274
+nonisolated enum CameraSourceKind: String, Codable, Equatable, Sendable {
+    case builtIn
+    case appleDisplay
+    case external
 
-    private static let disallowedApplePlugInBundleIDs: Set<String> = [
-        "com.apple.cmio.ContinuityCaptureAgent",
-        "com.apple.cmio.iOSScreenCaptureAssistant",
-    ]
+    /// Only third-party physical external cameras require explicit in-app consent and a Keychain approval record.
+    /// Built-in Mac cameras and Apple first-party external display cameras (e.g. Studio Display) are directly usable.
+    var requiresUserApproval: Bool {
+        self == .external
+    }
 
-    /// Queries the CoreMediaIO DAL plug-in bundle identifier backing `uniqueID` (e.g.
-    /// `com.apple.cameracaptured` for built-in ISP vs third-party `CMIOExtension` bundle IDs).
-    static func cmioPlugInBundleID(for uniqueID: String) -> String? {
+    /// Automatic post-unlock `inferredDynamic` template donations are restricted strictly to built-in Mac cameras.
+    /// External sources (including external displays and approved UVC webcams) still retain `confirmedDynamic`
+    /// updates after manual password / Touch ID unlock.
+    var allowsInferredDynamicEvolution: Bool {
+        self == .builtIn
+    }
+}
+
+/// Stable device attributes persisted in Keychain and re-verified on lock screen & re-enrollment.
+nonisolated struct ExternalCameraMatchIdentity: Equatable, Sendable {
+    let uniqueID: String
+    let modelID: String
+    let manufacturer: String?
+
+    init(uniqueID: String, modelID: String, manufacturer: String? = nil) {
+        self.uniqueID = uniqueID
+        self.modelID = modelID
+        self.manufacturer = Self.normalizedManufacturer(manufacturer)
+    }
+
+    init(identity: CameraDeviceIdentity) {
+        self.init(
+            uniqueID: identity.uniqueID,
+            modelID: identity.modelID,
+            manufacturer: identity.manufacturer
+        )
+    }
+
+    static func normalizedManufacturer(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func matches(uniqueID: String, modelID: String, manufacturer: String?) -> Bool {
+        guard !self.uniqueID.isEmpty, self.uniqueID == uniqueID else {
+            return false
+        }
+        guard self.modelID == modelID else {
+            return false
+        }
+        return self.manufacturer == Self.normalizedManufacturer(manufacturer)
+    }
+
+    func matches(_ other: ExternalCameraMatchIdentity) -> Bool {
+        matches(
+            uniqueID: other.uniqueID,
+            modelID: other.modelID,
+            manufacturer: other.manufacturer
+        )
+    }
+}
+
+nonisolated struct CameraDeviceIdentity: Equatable, Sendable {
+    let uniqueID: String
+    let localizedName: String
+    let manufacturer: String?
+    let modelID: String
+    let source: CameraSourceKind
+
+    init(
+        uniqueID: String,
+        localizedName: String,
+        manufacturer: String? = nil,
+        modelID: String,
+        source: CameraSourceKind
+    ) {
+        self.uniqueID = uniqueID
+        self.localizedName = localizedName
+        self.manufacturer = ExternalCameraMatchIdentity.normalizedManufacturer(manufacturer)
+        self.modelID = modelID
+        self.source = source
+    }
+
+    var matchIdentity: ExternalCameraMatchIdentity {
+        ExternalCameraMatchIdentity(identity: self)
+    }
+
+    var sanitizedModelID: String {
+        Self.sanitizeAuditToken(modelID)
+    }
+
+    var uniqueIDAuditHash: String {
+        Self.auditHash(forUniqueID: uniqueID)
+    }
+
+    /// Non-secret audit string combining camera source, sanitized `modelID`, and truncated SHA-256 of `uniqueID`.
+    var auditSummary: String {
+        "source=\(source.rawValue) modelID=\(sanitizedModelID) uidHash=\(uniqueIDAuditHash)"
+    }
+
+    static func sanitizeAuditToken(_ raw: String, maxLength: Int = 48) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, maxLength > 0 else { return "unknown" }
+        var out = ""
+        out.reserveCapacity(min(trimmed.unicodeScalars.count, maxLength))
+        var scalarCount = 0
+        for scalar in trimmed.unicodeScalars {
+            if scalarCount >= maxLength { break }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar)
+                || scalar.value < 0x20
+                || scalar.value == 0x7F {
+                out.append("_")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+            scalarCount += 1
+        }
+        return out.isEmpty ? "unknown" : out
+    }
+
+    /// Truncated 12-hex-char SHA-256 digest of `uniqueID` for secret-free audit correlation.
+    static func auditHash(forUniqueID uniqueID: String) -> String {
+        guard !uniqueID.isEmpty else { return "none" }
+        let digest = SHA256.hash(data: Data(uniqueID.utf8))
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+nonisolated struct ExternalCameraConsentFlow: Equatable, Sendable {
+    private(set) var confirmedCamera: CameraDeviceIdentity?
+    private(set) var selectedCamera: CameraDeviceIdentity?
+
+    mutating func confirm(_ identity: CameraDeviceIdentity) {
+        guard identity.source == .external else { return }
+        confirmedCamera = identity
+    }
+
+    mutating func recordSelection(_ identity: CameraDeviceIdentity) {
+        selectedCamera = identity
+    }
+
+    func approvalIdentity(enrollmentSucceeded: Bool) -> CameraDeviceIdentity? {
+        guard enrollmentSucceeded,
+              let confirmedCamera,
+              let selectedCamera,
+              confirmedCamera.source == .external,
+              selectedCamera.source == .external,
+              confirmedCamera.matchIdentity.matches(selectedCamera.matchIdentity) else {
+            return nil
+        }
+        return selectedCamera
+    }
+
+    mutating func reset() {
+        confirmedCamera = nil
+        selectedCamera = nil
+    }
+}
+
+/// Selected `AVCaptureDevice` paired with its off-main-thread resolved `CameraDeviceIdentity`.
+nonisolated struct CameraDeviceSelection: @unchecked Sendable {
+    let device: AVCaptureDevice
+    let identity: CameraDeviceIdentity
+}
+
+private nonisolated struct CMIODeviceMetadata: Sendable {
+    let plugInBundleID: String?
+    let manufacturer: String?
+}
+
+/// Single-pass snapshot of the CoreMediaIO device bus (`uniqueID -> CMIOObjectID`),
+/// avoiding redundant $O(N^2)$ `kCMIOHardwarePropertyDevices` IPC scans per discovery pass.
+private nonisolated struct CMIODeviceCatalog: Sendable {
+    private let objectIDsByUniqueID: [String: CMIOObjectID]
+
+    static func current() -> CMIODeviceCatalog {
         var devicesAddr = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
@@ -45,7 +215,7 @@ nonisolated enum CameraDeviceSelector {
             &dataSize
         ) == noErr,
         dataSize >= UInt32(MemoryLayout<CMIOObjectID>.size) else {
-            return nil
+            return CMIODeviceCatalog(objectIDsByUniqueID: [:])
         }
 
         let count = Int(dataSize) / MemoryLayout<CMIOObjectID>.size
@@ -60,102 +230,697 @@ nonisolated enum CameraDeviceSelector {
             &dataUsed,
             &deviceIDs
         ) == noErr else {
+            return CMIODeviceCatalog(objectIDsByUniqueID: [:])
+        }
+
+        // Respect `dataUsed` in case a device hot-unplugged between size query and fetch.
+        let actualCount = min(count, Int(dataUsed) / MemoryLayout<CMIOObjectID>.size)
+        var map: [String: CMIOObjectID] = [:]
+        map.reserveCapacity(actualCount)
+        for deviceID in deviceIDs.prefix(actualCount) where deviceID != 0 {
+            if let uid = readCFStringProperty(
+                objectID: deviceID,
+                selector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceUID)
+            ) {
+                map[uid] = deviceID
+            }
+        }
+        return CMIODeviceCatalog(objectIDsByUniqueID: map)
+    }
+
+    private static func readCFStringProperty(
+        objectID: CMIOObjectID,
+        selector: CMIOObjectPropertySelector
+    ) -> String? {
+        var addr = CMIOObjectPropertyAddress(
+            mSelector: selector,
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        guard CMIOObjectHasProperty(objectID, &addr) else { return nil }
+        let cfStringSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var ref: Unmanaged<CFString>?
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(objectID, &addr, 0, nil, cfStringSize, &used, &ref) == noErr,
+              used == cfStringSize,
+              let value = ref?.takeRetainedValue() as String? else {
             return nil
         }
+        return value
+    }
 
-        let cfStringSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    func plugInBundleID(for uniqueID: String) -> String? {
+        guard let deviceID = objectIDsByUniqueID[uniqueID] else { return nil }
         let objectIDSize = UInt32(MemoryLayout<CMIOObjectID>.size)
-
-        for deviceID in deviceIDs {
-            var uidAddr = CMIOObjectPropertyAddress(
-                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceUID),
-                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-            )
-            guard CMIOObjectHasProperty(deviceID, &uidAddr) else { continue }
-            var uidRef: Unmanaged<CFString>?
-            var uidUsed: UInt32 = 0
-            guard CMIOObjectGetPropertyData(deviceID, &uidAddr, 0, nil, cfStringSize, &uidUsed, &uidRef) == noErr,
-                  let uid = uidRef?.takeRetainedValue() as String?,
-                  uid == uniqueID else {
-                continue
-            }
-
-            var plugInAddr = CMIOObjectPropertyAddress(
-                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyPlugIn),
-                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-            )
-            guard CMIOObjectHasProperty(deviceID, &plugInAddr) else { return nil }
-            var plugInID: CMIOObjectID = 0
-            var plugInUsed: UInt32 = 0
-            guard CMIOObjectGetPropertyData(deviceID, &plugInAddr, 0, nil, objectIDSize, &plugInUsed, &plugInID) == noErr,
-                  plugInID != 0 else {
-                return nil
-            }
-
-            var bundleAddr = CMIOObjectPropertyAddress(
-                mSelector: CMIOObjectPropertySelector(kCMIOPlugInPropertyBundleID),
-                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-            )
-            guard CMIOObjectHasProperty(plugInID, &bundleAddr) else { return nil }
-            var bundleRef: Unmanaged<CFString>?
-            var bundleUsed: UInt32 = 0
-            guard CMIOObjectGetPropertyData(plugInID, &bundleAddr, 0, nil, cfStringSize, &bundleUsed, &bundleRef) == noErr,
-                  let bundleID = bundleRef?.takeRetainedValue() as String? else {
-                return nil
-            }
-            return bundleID
+        var plugInAddr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyPlugIn),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        guard CMIOObjectHasProperty(deviceID, &plugInAddr) else { return nil }
+        var plugInID: CMIOObjectID = 0
+        var plugInUsed: UInt32 = 0
+        guard CMIOObjectGetPropertyData(deviceID, &plugInAddr, 0, nil, objectIDSize, &plugInUsed, &plugInID) == noErr,
+              plugInUsed == objectIDSize,
+              plugInID != 0 else {
+            return nil
         }
-        return nil
+        return Self.readCFStringProperty(
+            objectID: plugInID,
+            selector: CMIOObjectPropertySelector(kCMIOPlugInPropertyBundleID)
+        )
+    }
+
+    func manufacturer(for uniqueID: String) -> String? {
+        guard let deviceID = objectIDsByUniqueID[uniqueID],
+              let raw = Self.readCFStringProperty(
+                  objectID: deviceID,
+                  selector: CMIOObjectPropertySelector(kCMIOObjectPropertyManufacturer)
+              ) else {
+            return nil
+        }
+        return ExternalCameraMatchIdentity.normalizedManufacturer(raw)
+    }
+
+    func metadata(for device: AVCaptureDevice) -> CMIODeviceMetadata {
+        let uid = device.uniqueID
+        let resolvedManufacturer = manufacturer(for: uid)
+            ?? ExternalCameraMatchIdentity.normalizedManufacturer(device.manufacturer)
+        return CMIODeviceMetadata(
+            plugInBundleID: plugInBundleID(for: uid),
+            manufacturer: resolvedManufacturer
+        )
+    }
+}
+
+/// Selects built-in Mac cameras preferentially, permits Apple first-party external display cameras
+/// (e.g. Studio Display) without extra consent, and only permits an explicitly approved third-party
+/// physical external camera for lock-screen authentication.
+nonisolated enum CameraDeviceSelector {
+    /// CoreAudio `kAudioDeviceTransportTypeVirtual` (`'virt'`).
+    private static let virtualTransportType: Int32 = 0x76697274
+    /// Wireless transport (`'wifi'`).
+    private static let wirelessTransportType: Int32 = 0x77696669
+    /// Bluetooth transport (`'blue'`).
+    private static let bluetoothTransportType: Int32 = 0x626c7565
+    /// AirPlay transport (`'airp'`).
+    private static let airPlayTransportType: Int32 = 0x61697270
+
+    private static let disallowedAppleDisplayTransportTypes: Set<Int32> = [
+        virtualTransportType,
+        wirelessTransportType,
+        bluetoothTransportType,
+        airPlayTransportType,
+    ]
+
+    private static let physicalExternalTransportTypes: Set<Int32> = [
+        0x75736220, // USB ('usb ')
+        0x7468756e, // Thunderbolt ('thun')
+    ]
+
+    /// Apple-signed physical UVC/display camera CMIO providers and their system bundle locations.
+    /// `com.apple.cmio.DAL.VDC-4` is Apple's legacy UVC/display camera DAL plug-in (NOT a virtual/screen-capture plug-in).
+    private static let approvedExternalPlugInPathsByBundleID: [String: [URL]] = [
+        "com.apple.cmio.uvcassistantextension": [
+            URL(fileURLWithPath: "/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/Resources/UVCAssistant.systemextension"),
+            URL(fileURLWithPath: "/System/Library/ExtensionKit/Extensions/UVCAssistant.systemextension"),
+        ],
+        "com.apple.cmio.DAL.VDC-4": [
+            URL(fileURLWithPath: "/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/Resources/VDC.plugin"),
+            URL(fileURLWithPath: "/Library/CoreMediaIO/Plug-Ins/DAL/VDC.plugin"),
+        ],
+    ]
+
+    private static let approvedExternalPlugInBundleIDs: Set<String> = Set(approvedExternalPlugInPathsByBundleID.keys)
+
+    private static let disallowedPlugInBundleIDs: Set<String> = [
+        "com.apple.cmio.ContinuityCaptureAgent",
+        "com.apple.cmio.iOSScreenCaptureAssistant",
+        "com.apple.cmio.DAL.iOSScreenCapture",
+        "com.apple.cmio.videodriverkithostextension",
+    ]
+
+    /// Per-process cache for Apple system plug-in code-signature checks (SSV-immutable per boot).
+    private static let plugInSignatureValidityCache = Mutex<[String: Bool]>([:])
+
+    private static func makeDeviceIdentity(
+        for device: AVCaptureDevice,
+        source: CameraSourceKind,
+        manufacturer: String?
+    ) -> CameraDeviceIdentity {
+        CameraDeviceIdentity(
+            uniqueID: device.uniqueID,
+            localizedName: device.localizedName,
+            manufacturer: manufacturer,
+            modelID: device.modelID,
+            source: source
+        )
+    }
+
+    static func cmioPlugInBundleID(for uniqueID: String) -> String? {
+        CMIODeviceCatalog.current().plugInBundleID(for: uniqueID)
     }
 
     static func isVirtualCamera(_ device: AVCaptureDevice) -> Bool {
-        if device.transportType == virtualTransportType || device.deviceType == .continuityCamera {
+        isVirtualCamera(
+            transportType: device.transportType,
+            deviceType: device.deviceType,
+            plugInBundleID: cmioPlugInBundleID(for: device.uniqueID),
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        )
+    }
+
+    static func isVirtualCamera(
+        transportType: Int32,
+        deviceType: AVCaptureDevice.DeviceType,
+        plugInBundleID: String?,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        if transportType == virtualTransportType || deviceType == .continuityCamera {
             return true
         }
-        if let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID) {
-            if !plugInBundleID.hasPrefix("com.apple.") || disallowedApplePlugInBundleIDs.contains(plugInBundleID) {
+        if let plugInBundleID {
+            if !plugInBundleID.hasPrefix("com.apple.") || disallowedPlugInBundleIDs.contains(plugInBundleID) {
                 return true
             }
         }
-        let model = device.modelID.lowercased()
-        let name = device.localizedName.lowercased()
+        return hasVirtualName(modelID: modelID, localizedName: localizedName)
+    }
+
+    private static func hasVirtualName(modelID: String, localizedName: String) -> Bool {
+        let model = modelID.lowercased()
+        let name = localizedName.lowercased()
         return model.contains("virtual") || name.contains("virtual camera")
     }
 
-    static func isUsableAppleCamera(_ device: AVCaptureDevice) -> Bool {
-        guard device.isConnected, !device.isSuspended, !isVirtualCamera(device) else {
+    private static func isUsableBuiltInCamera(
+        _ device: AVCaptureDevice,
+        catalog: CMIODeviceCatalog
+    ) -> Bool {
+        guard device.isConnected,
+              !device.isSuspended,
+              device.deviceType == .builtInWideAngleCamera else {
             return false
         }
-        guard let plugInBundleID = cmioPlugInBundleID(for: device.uniqueID),
-              plugInBundleID.hasPrefix("com.apple."),
-              !disallowedApplePlugInBundleIDs.contains(plugInBundleID) else {
+        let plugInBundleID = catalog.plugInBundleID(for: device.uniqueID)
+        guard !isVirtualCamera(
+            transportType: device.transportType,
+            deviceType: device.deviceType,
+            plugInBundleID: plugInBundleID,
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        ) else {
             return false
         }
-        return device.deviceType == .builtInWideAngleCamera || device.manufacturer == "Apple Inc."
+        return plugInBundleID == "com.apple.cameracaptured"
     }
 
-    /// Lock-screen authentication strictly allows active, non-suspended built-in Mac / Apple display
-    /// hardware cameras backed by an Apple platform CMIO plug-in.
-    static func selectLockScreenCamera() -> AVCaptureDevice? {
+    /// Apple first-party external display cameras (e.g. Apple Studio Display, Thunderbolt Display)
+    /// that were directly usable via `manufacturer == "Apple Inc."` in v1.3.0 remain exempt from
+    /// extra consent/re-enrollment while still enforcing Apple-signed plug-in and non-virtual checks.
+    private static func isUsableAppleDisplayCamera(
+        _ device: AVCaptureDevice,
+        metadata: CMIODeviceMetadata
+    ) -> Bool {
+        isUsableAppleDisplayCamera(
+            deviceType: device.deviceType,
+            isConnected: device.isConnected,
+            isSuspended: device.isSuspended,
+            transportType: device.transportType,
+            plugInBundleID: metadata.plugInBundleID,
+            hasValidPluginSignature: hasValidExternalPlugInSignature(bundleID: metadata.plugInBundleID),
+            manufacturer: metadata.manufacturer,
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        )
+    }
+
+    static func isUsableAppleDisplayCamera(
+        deviceType: AVCaptureDevice.DeviceType,
+        isConnected: Bool,
+        isSuspended: Bool,
+        transportType: Int32,
+        plugInBundleID: String?,
+        hasValidPluginSignature: Bool,
+        manufacturer: String?,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        guard isConnected,
+              !isSuspended,
+              deviceType == .external,
+              ExternalCameraMatchIdentity.normalizedManufacturer(manufacturer) == "Apple Inc.",
+              !disallowedAppleDisplayTransportTypes.contains(transportType),
+              !hasVirtualName(modelID: modelID, localizedName: localizedName),
+              let plugInBundleID,
+              !disallowedPlugInBundleIDs.contains(plugInBundleID) else {
+            return false
+        }
+        return plugInBundleID == "com.apple.cameracaptured"
+            || isAllowedExternalPlugIn(bundleID: plugInBundleID, hasValidAppleSignature: hasValidPluginSignature)
+    }
+
+    /// External cameras require an Apple-signed physical UVC/display CMIO plug-in and physical transport.
+    static func isUsableExternalCamera(_ device: AVCaptureDevice) -> Bool {
+        let meta = CMIODeviceCatalog.current().metadata(for: device)
+        return isUsableExternalCamera(device, metadata: meta)
+    }
+
+    private static func isUsableExternalCamera(
+        _ device: AVCaptureDevice,
+        metadata: CMIODeviceMetadata
+    ) -> Bool {
+        isUsableExternalCamera(
+            deviceType: device.deviceType,
+            isConnected: device.isConnected,
+            isSuspended: device.isSuspended,
+            transportType: device.transportType,
+            plugInBundleID: metadata.plugInBundleID,
+            hasValidPluginSignature: hasValidExternalPlugInSignature(bundleID: metadata.plugInBundleID),
+            modelID: device.modelID,
+            localizedName: device.localizedName
+        )
+    }
+
+    static func isUsableExternalCamera(
+        deviceType: AVCaptureDevice.DeviceType,
+        isConnected: Bool,
+        isSuspended: Bool,
+        transportType: Int32,
+        plugInBundleID: String?,
+        hasValidPluginSignature: Bool,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        guard isConnected,
+              !isSuspended,
+              deviceType == .external,
+              let plugInBundleID,
+              isAllowedExternalPlugIn(
+                bundleID: plugInBundleID,
+                hasValidAppleSignature: hasValidPluginSignature
+              ),
+              physicalExternalTransportTypes.contains(transportType),
+              transportType != virtualTransportType,
+              !hasVirtualName(modelID: modelID, localizedName: localizedName) else {
+            return false
+        }
+        return true
+    }
+
+    static func isAllowedExternalPlugIn(bundleID: String, hasValidAppleSignature: Bool) -> Bool {
+        hasValidAppleSignature && approvedExternalPlugInBundleIDs.contains(bundleID)
+    }
+
+    static func hasValidExternalPlugInSignature(bundleID: String?) -> Bool {
+        guard let bundleID,
+              let candidateURLs = approvedExternalPlugInPathsByBundleID[bundleID] else {
+            return false
+        }
+        if let cached = plugInSignatureValidityCache.withLock({ $0[bundleID] }) {
+            return cached
+        }
+        let isValid = verifyExternalPlugInSignatureUncached(bundleID: bundleID, candidateURLs: candidateURLs)
+        plugInSignatureValidityCache.withLock { $0[bundleID] = isValid }
+        return isValid
+    }
+
+    private static func verifyExternalPlugInSignatureUncached(bundleID: String, candidateURLs: [URL]) -> Bool {
+        var requirement: SecRequirement?
+        let requirementText = "anchor apple and identifier \"\(bundleID)\"" as CFString
+        guard SecRequirementCreateWithString(requirementText, [], &requirement) == errSecSuccess,
+              let requirement else {
+            return false
+        }
+        for plugInURL in candidateURLs where FileManager.default.fileExists(atPath: plugInURL.path) {
+            guard Bundle(url: plugInURL)?.bundleIdentifier == bundleID else { continue }
+            var staticCode: SecStaticCode?
+            guard SecStaticCodeCreateWithPath(plugInURL as CFURL, [], &staticCode) == errSecSuccess,
+                  let staticCode else {
+                continue
+            }
+            if SecStaticCodeCheckValidity(staticCode, [], requirement) == errSecSuccess {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Re-verifies a previously chosen camera right before opening its `AVCaptureDeviceInput`
+    /// using a single CMIO catalog snapshot.
+    static func revalidateSelectedDevice(
+        _ device: AVCaptureDevice,
+        expectedSource: CameraSourceKind,
+        expectedExternalIdentity: ExternalCameraMatchIdentity?
+    ) -> Bool {
+        let catalog = CMIODeviceCatalog.current()
+        switch expectedSource {
+        case .builtIn:
+            return isUsableBuiltInCamera(device, catalog: catalog)
+        case .appleDisplay:
+            return isUsableAppleDisplayCamera(device, metadata: catalog.metadata(for: device))
+        case .external:
+            guard let expectedExternalIdentity else { return false }
+            let meta = catalog.metadata(for: device)
+            return isUsableExternalCamera(device, metadata: meta)
+                && expectedExternalIdentity.matches(
+                    uniqueID: device.uniqueID,
+                    modelID: device.modelID,
+                    manufacturer: meta.manufacturer
+                )
+        }
+    }
+
+    private static func selectBuiltInCamera(using catalog: CMIODeviceCatalog) -> AVCaptureDevice? {
         if let builtIn = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified),
-           isUsableAppleCamera(builtIn) {
+           isUsableBuiltInCamera(builtIn, catalog: catalog) {
             return builtIn
         }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external],
+            deviceTypes: [.builtInWideAngleCamera],
             mediaType: .video,
             position: .unspecified
         )
-        return discovery.devices.first { isUsableAppleCamera($0) }
+        return discovery.devices.first { isUsableBuiltInCamera($0, catalog: catalog) }
     }
 
-    /// Enrollment uses the exact same trusted Apple camera policy as lock-screen authentication so an
-    /// unsupported external/Continuity camera can never enroll and then silently fail on the lock screen.
-    static func selectDefaultCamera() -> AVCaptureDevice? {
-        selectLockScreenCamera()
+    /// Single-pass discovery of Apple display and eligible third-party external cameras using one
+    /// `AVCaptureDevice.DiscoverySession` and one `CMIODeviceCatalog` snapshot.
+    private static func discoverExternalCandidates(
+        using catalog: CMIODeviceCatalog
+    ) -> (appleDisplay: CameraDeviceSelection?, externals: [CameraDeviceSelection]) {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.external],
+            mediaType: .video,
+            position: .unspecified
+        )
+        var appleDisplay: CameraDeviceSelection?
+        var externals: [CameraDeviceSelection] = []
+        for device in discovery.devices {
+            let meta = catalog.metadata(for: device)
+            if isUsableAppleDisplayCamera(device, metadata: meta) {
+                if appleDisplay == nil {
+                    appleDisplay = CameraDeviceSelection(
+                        device: device,
+                        identity: makeDeviceIdentity(for: device, source: .appleDisplay, manufacturer: meta.manufacturer)
+                    )
+                }
+            } else if isUsableExternalCamera(device, metadata: meta) {
+                externals.append(
+                    CameraDeviceSelection(
+                        device: device,
+                        identity: makeDeviceIdentity(for: device, source: .external, manufacturer: meta.manufacturer)
+                    )
+                )
+            }
+        }
+        return (appleDisplay, externals)
+    }
+
+    /// Runs strictly off `@MainActor` (on `sessionQueue`): discovers enrollment camera candidates
+    /// using a single CMIO snapshot and at most one external `DiscoverySession`.
+    static func discoverEnrollmentCandidates(
+        preferredExternalApproval: ExternalCameraMatchIdentity?
+    ) -> EnrollmentCameraCandidates<CameraDeviceSelection> {
+        let catalog = CMIODeviceCatalog.current()
+        if let builtIn = selectBuiltInCamera(using: catalog) {
+            let meta = catalog.metadata(for: builtIn)
+            return EnrollmentCameraCandidates(
+                builtIn: CameraDeviceSelection(
+                    device: builtIn,
+                    identity: makeDeviceIdentity(for: builtIn, source: .builtIn, manufacturer: meta.manufacturer)
+                ),
+                appleDisplay: nil,
+                external: nil
+            )
+        }
+        let (appleDisplay, externals) = discoverExternalCandidates(using: catalog)
+        if let appleDisplay {
+            return EnrollmentCameraCandidates(
+                builtIn: nil,
+                appleDisplay: appleDisplay,
+                external: nil
+            )
+        }
+        let selectedExternal: CameraDeviceSelection?
+        if let preferredExternalApproval,
+           let preferred = externals.first(where: { preferredExternalApproval.matches($0.identity.matchIdentity) }) {
+            selectedExternal = preferred
+        } else {
+            selectedExternal = externals.first
+        }
+        return EnrollmentCameraCandidates(
+            builtIn: nil,
+            appleDisplay: nil,
+            external: selectedExternal
+        )
+    }
+
+    enum SelectionPlan: Equatable, Sendable {
+        case builtIn
+        case appleDisplay
+        case approvedExternal(String)
+        case confirmationRequired(String)
+        case unavailable
+    }
+
+    static func selectionPlan(
+        builtInUniqueID: String?,
+        externalUniqueID: String?,
+        approvedExternalUniqueID: String?,
+        allowsConfirmation: Bool
+    ) -> SelectionPlan {
+        selectionPlan(
+            builtInUniqueID: builtInUniqueID,
+            appleDisplayUniqueID: nil,
+            externalCandidate: externalUniqueID.map {
+                ExternalCameraMatchIdentity(uniqueID: $0, modelID: "", manufacturer: nil)
+            },
+            approvedExternalCamera: approvedExternalUniqueID.map {
+                ExternalCameraMatchIdentity(uniqueID: $0, modelID: "", manufacturer: nil)
+            },
+            allowsConfirmation: allowsConfirmation
+        )
+    }
+
+    static func selectionPlan(
+        builtInUniqueID: String?,
+        appleDisplayUniqueID: String? = nil,
+        externalCandidate: ExternalCameraMatchIdentity?,
+        approvedExternalCamera: ExternalCameraMatchIdentity?,
+        allowsConfirmation: Bool
+    ) -> SelectionPlan {
+        if builtInUniqueID != nil {
+            return .builtIn
+        }
+        if appleDisplayUniqueID != nil {
+            return .appleDisplay
+        }
+        guard let externalCandidate else {
+            return .unavailable
+        }
+        if let approvedExternalCamera, approvedExternalCamera.matches(externalCandidate) {
+            return .approvedExternal(externalCandidate.uniqueID)
+        }
+        return allowsConfirmation ? .confirmationRequired(externalCandidate.uniqueID) : .unavailable
+    }
+
+    static func selectedExternalUniqueID(
+        for plan: SelectionPlan,
+        userConfirmed: Bool
+    ) -> String? {
+        switch plan {
+        case .approvedExternal(let uniqueID):
+            return uniqueID
+        case .confirmationRequired(let uniqueID):
+            return userConfirmed ? uniqueID : nil
+        case .builtIn, .appleDisplay, .unavailable:
+            return nil
+        }
+    }
+
+    /// Lock-screen capture never prompts: built-in Mac camera is preferred, followed by Apple first-party
+    /// external display cameras (exempt from approval), and finally an external camera matching the stored
+    /// Keychain approval record (`uniqueID`, `modelID`, and `manufacturer`).
+    /// Returns both the `AVCaptureDevice` and its pre-resolved `CameraDeviceIdentity` from a single CMIO pass.
+    static func selectLockScreenCameraSelection(
+        approvedExternalCamera: ExternalCameraMatchIdentity? = nil
+    ) -> CameraDeviceSelection? {
+        let catalog = CMIODeviceCatalog.current()
+        if let builtIn = selectBuiltInCamera(using: catalog) {
+            let meta = catalog.metadata(for: builtIn)
+            return CameraDeviceSelection(
+                device: builtIn,
+                identity: makeDeviceIdentity(for: builtIn, source: .builtIn, manufacturer: meta.manufacturer)
+            )
+        }
+        let (appleDisplay, externals) = discoverExternalCandidates(using: catalog)
+        if let appleDisplay {
+            return appleDisplay
+        }
+        guard let approvedExternalCamera else {
+            return nil
+        }
+        return externals.first { selection in
+            let candidate = selection.identity.matchIdentity
+            guard case .approvedExternal(let approvedID) = selectionPlan(
+                builtInUniqueID: nil,
+                appleDisplayUniqueID: nil,
+                externalCandidate: candidate,
+                approvedExternalCamera: approvedExternalCamera,
+                allowsConfirmation: false
+            ) else {
+                return false
+            }
+            return candidate.uniqueID == approvedID
+        }
+    }
+
+    /// Single-pass non-secret camera diagnostic metadata for `RecognizeMeDiagnosticExporter`
+    /// (zero Keychain reads; one `CMIODeviceCatalog` snapshot across all discovered devices).
+    nonisolated struct DiagnosticCameraRecord: @unchecked Sendable {
+        let device: AVCaptureDevice
+        let plugInBundleID: String?
+        let isVirtual: Bool
+        let isUsableAppleCamera: Bool
+        let isSelectedDefault: Bool
+    }
+
+    static func collectDiagnosticCameraRecords() -> [DiagnosticCameraRecord] {
+        let catalog = CMIODeviceCatalog.current()
+        let defaultSelectedID: String?
+        if let builtIn = selectBuiltInCamera(using: catalog) {
+            defaultSelectedID = builtIn.uniqueID
+        } else {
+            defaultSelectedID = discoverExternalCandidates(using: catalog).appleDisplay?.device.uniqueID
+        }
+
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        return discovery.devices.map { device in
+            let meta = catalog.metadata(for: device)
+            let isVirtual = isVirtualCamera(
+                transportType: device.transportType,
+                deviceType: device.deviceType,
+                plugInBundleID: meta.plugInBundleID,
+                modelID: device.modelID,
+                localizedName: device.localizedName
+            )
+            let isAppleUsable = isUsableBuiltInCamera(device, catalog: catalog)
+                || isUsableAppleDisplayCamera(device, metadata: meta)
+            return DiagnosticCameraRecord(
+                device: device,
+                plugInBundleID: meta.plugInBundleID,
+                isVirtual: isVirtual,
+                isUsableAppleCamera: isAppleUsable,
+                isSelectedDefault: (defaultSelectedID != nil && device.uniqueID == defaultSelectedID)
+            )
+        }
+    }
+
+}
+
+nonisolated struct EnrollmentCameraCandidates<Candidate: Sendable>: Sendable {
+    let builtIn: Candidate?
+    let appleDisplay: Candidate?
+    let external: Candidate?
+
+    init(
+        builtIn: Candidate?,
+        appleDisplay: Candidate? = nil,
+        external: Candidate?
+    ) {
+        self.builtIn = builtIn
+        self.appleDisplay = appleDisplay
+        self.external = external
+    }
+}
+
+nonisolated enum EnrollmentCameraSelection<Candidate: Sendable>: Sendable {
+    case builtIn(Candidate)
+    case appleDisplay(Candidate)
+    case external(Candidate, uniqueID: String)
+    case cancelled
+    case noCamera
+    case unavailable
+}
+
+/// Shared enrollment camera-selection flow used by the capture engine and its verification tests.
+nonisolated enum EnrollmentCameraSelectionFlow {
+    static func resolve<Candidate: Sendable>(
+        candidates: EnrollmentCameraCandidates<Candidate>,
+        approvedExternalUniqueID: String?,
+        uniqueID: @Sendable (Candidate) -> String,
+        confirmExternal: (@MainActor @Sendable (Candidate) async -> Bool)?,
+        revalidate: @Sendable (String) async -> EnrollmentCameraCandidates<Candidate>
+    ) async -> EnrollmentCameraSelection<Candidate> {
+        await resolve(
+            candidates: candidates,
+            approvedExternalCamera: approvedExternalUniqueID.map {
+                ExternalCameraMatchIdentity(uniqueID: $0, modelID: "", manufacturer: nil)
+            },
+            matchIdentity: {
+                ExternalCameraMatchIdentity(uniqueID: uniqueID($0), modelID: "", manufacturer: nil)
+            },
+            confirmExternal: confirmExternal,
+            revalidate: { await revalidate($0.uniqueID) }
+        )
+    }
+
+    static func resolve<Candidate: Sendable>(
+        candidates: EnrollmentCameraCandidates<Candidate>,
+        approvedExternalCamera: ExternalCameraMatchIdentity?,
+        matchIdentity: @Sendable (Candidate) -> ExternalCameraMatchIdentity,
+        confirmExternal: (@MainActor @Sendable (Candidate) async -> Bool)?,
+        revalidate: @Sendable (ExternalCameraMatchIdentity) async -> EnrollmentCameraCandidates<Candidate>
+    ) async -> EnrollmentCameraSelection<Candidate> {
+        if let builtIn = candidates.builtIn {
+            return .builtIn(builtIn)
+        }
+        if let appleDisplay = candidates.appleDisplay {
+            return .appleDisplay(appleDisplay)
+        }
+        guard let external = candidates.external else {
+            return .noCamera
+        }
+
+        let candidateIdentity = matchIdentity(external)
+        let plan = CameraDeviceSelector.selectionPlan(
+            builtInUniqueID: nil,
+            appleDisplayUniqueID: nil,
+            externalCandidate: candidateIdentity,
+            approvedExternalCamera: approvedExternalCamera,
+            allowsConfirmation: confirmExternal != nil
+        )
+        switch plan {
+        case .builtIn, .appleDisplay:
+            return .unavailable
+        case .approvedExternal(let approvedUniqueID):
+            return .external(external, uniqueID: approvedUniqueID)
+        case .confirmationRequired:
+            guard let confirmExternal, await confirmExternal(external) else {
+                return .cancelled
+            }
+            let currentCandidates = await revalidate(candidateIdentity)
+            if let builtIn = currentCandidates.builtIn {
+                return .builtIn(builtIn)
+            }
+            if let appleDisplay = currentCandidates.appleDisplay {
+                return .appleDisplay(appleDisplay)
+            }
+            guard let currentExternal = currentCandidates.external,
+                  candidateIdentity.matches(matchIdentity(currentExternal)) else {
+                return .unavailable
+            }
+            return .external(currentExternal, uniqueID: candidateIdentity.uniqueID)
+        case .unavailable:
+            return .unavailable
+        }
     }
 }
 
@@ -599,6 +1364,12 @@ nonisolated struct FaceCaptureFrameTelemetry: Sendable {
 
 /// Pure event stream emitted by `FaceCaptureEngine` to the UI coordinator.
 nonisolated enum FaceCaptureEvent: @unchecked Sendable {
+    /// Camera identity selected after policy checks and, for external devices, user consent.
+    case cameraSelected(CameraDeviceIdentity)
+    /// A camera was disconnected while external-camera consent was pending.
+    case externalCameraDisconnected
+    /// The user explicitly cancelled external-camera consent.
+    case enrollmentCancelled
     /// Shared preview layer ready (same `AVCaptureSession` as frame capture).
     case previewLayerReady(AVCaptureVideoPreviewLayer)
     /// First real video buffer arrived from the camera.

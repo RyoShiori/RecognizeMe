@@ -5,7 +5,7 @@
 //
 //  Root App window host managing all enrollment presentation states:
 //    - `.tutorial(.welcome / .howToSetUp)`: Page 1 tutorial (zero camera startup)
-//    - `.capturing`: App window dimmed & frozen in Waiting State while Notch Black Panel runs capture
+//    - `.capturing`: App window shows Waiting State until camera setup completes and the Notch panel opens
 //    - `.completed`: Wake-up completion state after Notch checkmark & retract
 //    - `.cardinalTimeout`: 60.0 s timeout full-page recovery (Try Again / Fewer Angles / Cancel)
 //    - `.failed`: Failure full-page recovery (Try Again / Cancel)
@@ -97,6 +97,15 @@ struct ContentView: View {
                 )
                 .transition(.opacity)
 
+            case .confirmingExternalCamera:
+                ExternalCameraConfirmationView(
+                    identity: coordinator.externalCameraIdentity,
+                    language: coordinator.language,
+                    onUseCamera: coordinator.approveExternalCameraUse,
+                    onCancel: coordinator.rejectExternalCameraUse
+                )
+                .transition(.opacity)
+
             case .capturing:
                 AppWaitingView(
                     language: coordinator.language,
@@ -141,6 +150,7 @@ struct ContentView: View {
             case .failed(let reason):
                 EnrollmentFailureView(
                     reason: reason,
+                    showsCameraIcon: reason == .noCameraDetected,
                     language: coordinator.language,
                     onTryAgain: {
                         coordinator.startCapture()

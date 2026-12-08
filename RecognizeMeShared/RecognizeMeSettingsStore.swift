@@ -261,6 +261,14 @@ nonisolated struct EnrolledFaceSlotSnapshot: Codable, Equatable, Hashable, Ident
     }
 }
 
+/// Non-secret camera identity shown in Settings; the unique device identifier stays in Keychain.
+nonisolated struct ExternalCameraApprovalSummary: Codable, Equatable, Sendable {
+    let localizedName: String
+    let manufacturer: String?
+    let modelID: String
+    let approvedAtISO8601: String
+}
+
 // MARK: - Non-Secret Runtime Status Snapshot (Agent Writes, Panel Reads)
 
 nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable {
@@ -276,6 +284,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var cameraAuthorized: Bool = false
     var accessibilityTrusted: Bool = false
     var loginItemState: String = "notRegistered"
+    var approvedExternalCamera: ExternalCameraApprovalSummary? = nil
 
     var enrolledUserCount: Int = 0
     /// Ordered per-face status snapshots (`primary` first, optional `alternate` second).
@@ -310,6 +319,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraAuthorized: Bool = false,
         accessibilityTrusted: Bool = false,
         loginItemState: String = "notRegistered",
+        approvedExternalCamera: ExternalCameraApprovalSummary? = nil,
         enrolledUserCount: Int = 0,
         enrolledFaces: [EnrolledFaceSlotSnapshot] = [],
         hasEscrowedSecret: Bool = false,
@@ -335,6 +345,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         self.cameraAuthorized = cameraAuthorized
         self.accessibilityTrusted = accessibilityTrusted
         self.loginItemState = loginItemState
+        self.approvedExternalCamera = approvedExternalCamera
         self.enrolledUserCount = enrolledUserCount
         self.enrolledFaces = enrolledFaces
         self.hasEscrowedSecret = hasEscrowedSecret
@@ -352,7 +363,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
 
     private enum CodingKeys: String, CodingKey {
         case updatedAtISO8601, appVersion, appBundlePath, agentPID, isAgentRunning, agentEnabled, phase
-        case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState
+        case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState, approvedExternalCamera
         case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
         case hasDynamicObservations, confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
         case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
@@ -371,6 +382,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraAuthorized = try c.decodeIfPresent(Bool.self, forKey: .cameraAuthorized) ?? false
         accessibilityTrusted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityTrusted) ?? false
         loginItemState = try c.decodeIfPresent(String.self, forKey: .loginItemState) ?? "notRegistered"
+        approvedExternalCamera = try c.decodeIfPresent(ExternalCameraApprovalSummary.self, forKey: .approvedExternalCamera)
         enrolledUserCount = try c.decodeIfPresent(Int.self, forKey: .enrolledUserCount) ?? 0
         enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
         hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
@@ -433,6 +445,7 @@ nonisolated enum RecognizeMeIPC {
         case openReenroll = "openReenroll"
         case openAddAlternateFace = "openAddAlternateFace"
         case deleteTemplate = "deleteTemplate"
+        case revokeExternalCameraApproval = "revokeExternalCameraApproval"
         /// Triggers `resetDynamic` (wipes `confirmedDynamic` + `inferredDynamic` without touching `static`).
         case rollbackEvolution = "rollbackEvolution"
         case clearEscrowSecret = "clearEscrowSecret"
@@ -480,18 +493,52 @@ nonisolated enum RecognizeMeIPC {
             timeoutSeconds: timeoutSeconds
         )
     }
+
+    /// Sends an authenticated control command and returns a detailed outcome distinguishing
+    /// connection failures from explicit server rejections (`err` / `denied`).
+    @discardableResult
+    static func sendCommandAndWaitResult(
+        _ command: Command,
+        extra: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 2.5
+    ) async -> RecognizeMeIPCResult {
+        await RecognizeMeCommandClient.sendAndWaitDetailed(
+            command: command.rawValue,
+            extra: extra,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
 }
 
 // MARK: - Atomic Settings & Status Store
 
+private nonisolated struct RecognizeMeSettingsDecodeEnvelope: Decodable {
+    let settings: RecognizeMeSettings
+    let hadLegacyExternalCameraApproval: Bool
+
+    private enum LegacyKey: String, CodingKey {
+        case approvedExternalCameraID
+    }
+
+    init(from decoder: Decoder) throws {
+        self.settings = try RecognizeMeSettings(from: decoder)
+        let legacyContainer = try decoder.container(keyedBy: LegacyKey.self)
+        self.hadLegacyExternalCameraApproval = legacyContainer.contains(.approvedExternalCameraID)
+    }
+}
+
 nonisolated enum RecognizeMeSettingsStore {
-    static func loadSettings() -> RecognizeMeSettings {
+    static func loadSettings(stripLegacyFields: Bool = true) -> RecognizeMeSettings {
         let url = RecognizeMeSharedPaths.settingsFileURL
         guard let data = try? Data(contentsOf: url),
-              var decoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: data) else {
+              let envelope = try? JSONDecoder().decode(RecognizeMeSettingsDecodeEnvelope.self, from: data) else {
             return RecognizeMeSettings()
         }
+        var decoded = envelope.settings
         decoded.sanitize()
+        if stripLegacyFields, envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, notify: false) {
+            NSLog("RecognizeMe: failed to remove legacy external camera approval from settings.json")
+        }
         return decoded
     }
 

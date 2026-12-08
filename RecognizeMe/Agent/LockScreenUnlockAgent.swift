@@ -161,6 +161,7 @@ final class LockScreenUnlockAgent {
     private(set) var isEdgeLightActive: Bool = false
     private(set) var lastSpaceAudit: SpaceLifecycleAuditReport? = nil
     private(set) var lastUnlockTotalDurationMs: Double? = nil
+    private(set) var externalCameraApprovalRecord: ExternalCameraApprovalRecord?
 
     var primaryTemplateEvolutionStatus: TemplateEvolutionStatus? {
         templateEvolutionStatuses.first(where: { $0.faceRole == .primary }) ?? templateEvolutionStatuses.first
@@ -179,6 +180,7 @@ final class LockScreenUnlockAgent {
 
     @ObservationIgnored var configuration: LockScreenUnlockAgentConfiguration
     @ObservationIgnored let pipelineRuntime: RecognitionPipelineRuntime
+    @ObservationIgnored private let externalCameraApprovalStore: ExternalCameraApprovalStore
     @ObservationIgnored let permissions: AgentSystemPermissions
     @ObservationIgnored let islandController: LockScreenIslandController
     @ObservationIgnored let sessionMonitor: LockScreenSessionMonitor
@@ -227,6 +229,8 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var isHandlingAttemptOutcome: Bool = false
     @ObservationIgnored private var isFrameInFlight: Bool = false
+    @ObservationIgnored private var pendingCameraSourceAuditAttempt: Int?
+    @ObservationIgnored private var pendingAuthAttemptStartAudit: (attemptNumber: Int, preserveCarouselVisual: Bool, operationID: UUID)?
     @ObservationIgnored private var previousLockPresented: Bool = false
     @ObservationIgnored private var readinessRefreshTask: Task<Void, Never>? = nil
     @ObservationIgnored private var pendingReadinessFollowUp: Bool = false
@@ -240,6 +244,7 @@ final class LockScreenUnlockAgent {
         initialSettings: RecognizeMeSettings? = nil,
         preserveConfigurationLimits: Bool = false,
         pipelineRuntime: RecognitionPipelineRuntime = RecognitionPipelineRuntime(),
+        externalCameraApprovalStore: ExternalCameraApprovalStore = ExternalCameraApprovalStore(),
         permissions: AgentSystemPermissions? = nil,
         passwordInjector: LockScreenPasswordInjector = LockScreenPasswordInjector(),
         cameraFeed: LockScreenCameraFeed = LockScreenCameraFeed(),
@@ -260,6 +265,7 @@ final class LockScreenUnlockAgent {
             self.configuration.reauthTimeoutSeconds = loadedSettings.reauthTimeoutSeconds
         }
         self.pipelineRuntime = pipelineRuntime
+        self.externalCameraApprovalStore = externalCameraApprovalStore
         self.permissions = permissions ?? AgentSystemPermissions()
         self.passwordInjector = passwordInjector
         self.cameraFeed = cameraFeed
@@ -395,6 +401,19 @@ final class LockScreenUnlockAgent {
             self.cancelSystemEdgeLightObservation = self.systemEdgeLightProvider.observeActiveChanges { [weak self] active in
                 self?.handleSystemEdgeLightActiveChanged(active)
             }
+
+            // Pre-load external camera approval before activating lock-screen listeners so an immediate lock
+            // never observes a cold `nil` cache on Macs relying on an approved external camera.
+            let startupApprovalStore = self.externalCameraApprovalStore
+            do {
+                self.externalCameraApprovalRecord = try await Task.detached(priority: .utility) {
+                    try startupApprovalStore.load()
+                }.value
+            } catch {
+                self.externalCameraApprovalRecord = nil
+                NSLog("RecognizeMe: failed to load external camera approval during startup: \(error)")
+            }
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
 
             // Start three-channel lock-screen / screensaver monitor strictly after policy is ready.
             self.previousLockPresented = false
@@ -641,6 +660,15 @@ final class LockScreenUnlockAgent {
 
                 await self.waitForPolicyReady()
                 await self.permissions.refreshAsync()
+                let approvalStore = self.externalCameraApprovalStore
+                do {
+                    self.externalCameraApprovalRecord = try await Task.detached(priority: .utility) {
+                        try approvalStore.load()
+                    }.value
+                } catch {
+                    self.externalCameraApprovalRecord = nil
+                    NSLog("RecognizeMe: failed to load external camera approval: \(error)")
+                }
                 let summary = await self.pipelineRuntime.adjudicator.readinessSummary()
 
                 if self.readinessState != summary.readinessState {
@@ -708,6 +736,7 @@ final class LockScreenUnlockAgent {
             cameraAuthorized: permissions.cameraState.isGranted,
             accessibilityTrusted: permissions.isAccessibilityTrusted,
             loginItemState: permissions.loginItemState.rawValue,
+            approvedExternalCamera: externalCameraApprovalRecord?.summary,
             enrolledUserCount: enrolledUserCount,
             enrolledFaces: faceSnapshots,
             hasEscrowedSecret: hasEscrowedSecret,
@@ -760,6 +789,9 @@ final class LockScreenUnlockAgent {
     func removeEnrolledTemplate(userID: UUID) async {
         await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: userID)
         recordEvent(event: "template_removed", detail: "userID=\(userID.uuidString.prefix(8))")
+        if await pipelineRuntime.adjudicator.enrolledUserIDs().isEmpty {
+            await revokeExternalCameraApprovalAfterTemplateRemoval()
+        }
         await refreshReadinessState(forcePublish: true)
     }
 
@@ -768,8 +800,100 @@ final class LockScreenUnlockAgent {
         for id in ids {
             await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: id)
         }
+        await revokeExternalCameraApprovalAfterTemplateRemoval()
         recordEvent(event: "templates_cleared", detail: "removedCount=\(ids.count)")
         await refreshReadinessState(forcePublish: true)
+    }
+
+    private func performExternalCameraApprovalRevocation() async -> (revokedDetail: String, error: Error?) {
+        let approvalStore = externalCameraApprovalStore
+        let cachedRecord = externalCameraApprovalRecord
+        let outcome: (revokedRecord: ExternalCameraApprovalRecord?, error: Error?) = await Task.detached(priority: .utility) {
+            let prior = cachedRecord ?? (try? approvalStore.load())
+            do {
+                try approvalStore.revoke()
+                return (prior, nil)
+            } catch {
+                return (prior, error)
+            }
+        }.value
+        let revokedDetail = outcome.revokedRecord.map {
+            "revokedModelID=\($0.sanitizedModelID) revokedUidHash=\($0.uniqueIDAuditHash)"
+        } ?? "revoked=none"
+        return (revokedDetail, outcome.error)
+    }
+
+    func revokeExternalCameraApproval() async -> Bool {
+        let (revokedDetail, revocationError) = await performExternalCameraApprovalRevocation()
+        let activeIdentity = cameraFeed.activeCameraIdentity
+        let activeDetail = activeIdentity.map {
+            "activeSource=\($0.source.rawValue) activeModelID=\($0.sanitizedModelID) activeUidHash=\($0.uniqueIDAuditHash)"
+        } ?? "activeSource=none"
+        let stateLabel = isScreenLocked ? "locked" : "unlocked"
+
+        if let error = revocationError {
+            recordEvent(
+                event: "external_camera_approval_revoke_failed",
+                detail: "state=\(stateLabel) error=\(error) \(activeDetail) \(revokedDetail)"
+            )
+            return false
+        }
+
+        externalCameraApprovalRecord = nil
+        if isScreenLocked && (isObservingUnlockGate || isScanningActive) {
+            if activeIdentity?.source == .external {
+                failClosedYield(
+                    cycleID: lockCycleID,
+                    phase: .yieldedToPasscode,
+                    event: "external_camera_approval_revoked",
+                    detail: "state=locked yielded=true \(activeDetail) \(revokedDetail)"
+                )
+            } else {
+                // Built-in or Apple external display camera is active (not approval-gated), or async startup
+                // has not selected hardware yet (caught by `handleLockCameraSelected` if `.external` resolves):
+                // record the actual active camera source without interrupting non-external sessions.
+                recordEvent(
+                    event: "external_camera_approval_revoked",
+                    detail: "state=locked yielded=false \(activeDetail) \(revokedDetail)",
+                    includeLockElapsed: true
+                )
+            }
+        } else {
+            cameraFeed.stop()
+            recordEvent(
+                event: "external_camera_approval_revoked",
+                detail: "state=\(stateLabel) yielded=false \(activeDetail) \(revokedDetail)",
+                includeLockElapsed: isScreenLocked
+            )
+        }
+        await refreshReadinessState(forcePublish: true)
+        return true
+    }
+
+    private func revokeExternalCameraApprovalAfterTemplateRemoval() async {
+        let (revokedDetail, revocationError) = await performExternalCameraApprovalRevocation()
+        if let error = revocationError {
+            recordEvent(
+                event: "external_camera_approval_clear_failed",
+                detail: "error=\(error) \(revokedDetail)"
+            )
+        } else {
+            externalCameraApprovalRecord = nil
+            recordEvent(
+                event: "external_camera_approval_cleared",
+                detail: "reason=no_enrolled_templates \(revokedDetail)"
+            )
+        }
+        if isScreenLocked && (isObservingUnlockGate || isScanningActive) {
+            failClosedYield(
+                cycleID: lockCycleID,
+                phase: .yieldedToPasscode,
+                event: "template_removal_yield",
+                detail: "reason=no_enrolled_templates"
+            )
+        } else {
+            cameraFeed.stop()
+        }
     }
 
     func resetLockout() async {
@@ -963,6 +1087,13 @@ final class LockScreenUnlockAgent {
         activeAttemptTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
+            // If a readiness refresh is currently in flight (e.g., right after enrollment), wait for it
+            // so `externalCameraApprovalRecord` reflects the latest Keychain state before camera startup.
+            if let pendingRefresh = self.readinessRefreshTask {
+                await pendingRefresh.value
+                guard self.isCycleActive(cycleID) else { return }
+            }
+
             if isFreshLockSession {
                 await self.pipelineRuntime.adjudicator.beginLockSession(sessionID: cycleID)
                 guard self.isCycleActive(cycleID) else { return }
@@ -1114,8 +1245,14 @@ final class LockScreenUnlockAgent {
         if !cameraFeed.isRunning {
             let detector = facePresenceDetector
             cameraFeed.start(
+                approvedExternalCamera: externalCameraApprovalRecord?.matchIdentity,
                 onFrame: { [weak self] frame in
                     self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
+                },
+                onCameraSelected: { [weak self] identity in
+                    Task { @MainActor [weak self] in
+                        self?.handleLockCameraSelected(identity, cycleID: cycleID)
+                    }
                 },
                 onError: { [weak self] camError in
                     Task { @MainActor [weak self] in
@@ -1274,11 +1411,27 @@ final class LockScreenUnlockAgent {
 
         self.authSession = session
         beginEdgeLightMonitoringForActiveAuth(cycleID: cycleID)
-        recordEvent(
-            event: "auth_attempt_started",
-            detail: "attempt=\(attemptNumber)/\(configuration.maxFailedAttempts) continuous=true carouselBg=\(preserveCarouselVisual) op=\(operationID.uuidString.prefix(8))",
-            includeLockElapsed: true
-        )
+        if let knownIdentity = initialFrame?.cameraIdentity ?? cameraFeed.activeCameraIdentity {
+            pendingAuthAttemptStartAudit = nil
+            pendingCameraSourceAuditAttempt = nil
+            recordAuthAttemptStartedAudit(
+                attemptNumber: attemptNumber,
+                preserveCarouselVisual: preserveCarouselVisual,
+                operationID: operationID,
+                identity: knownIdentity
+            )
+            recordEvent(
+                event: "auth_camera_source",
+                detail: "attempt=\(attemptNumber) \(knownIdentity.auditSummary)",
+                includeLockElapsed: true
+            )
+        } else {
+            // Wake-passthrough path starts authentication before `cameraFeed` selects hardware on `sessionQueue`.
+            // Defer `auth_attempt_started` and `auth_camera_source` until `onCameraSelected` fires so the
+            // first attempt audit line records the real camera source + sanitized device metadata instead of `unknown`.
+            pendingAuthAttemptStartAudit = (attemptNumber, preserveCarouselVisual, operationID)
+            pendingCameraSourceAuditAttempt = attemptNumber
+        }
 
         // Start generous unattended-screen idle ceiling (resets whenever a face is seen;
         // NEVER shakes or interrupts normal scanning with a short 4 s failure timeout).
@@ -1289,8 +1442,14 @@ final class LockScreenUnlockAgent {
         if !cameraFeed.isRunning {
             let detector = facePresenceDetector
             cameraFeed.start(
+                approvedExternalCamera: externalCameraApprovalRecord?.matchIdentity,
                 onFrame: { [weak self] frame in
                     self?.handleCameraFeedFrameOnVideoQueue(frame, cycleID: cycleID, detector: detector)
+                },
+                onCameraSelected: { [weak self] identity in
+                    Task { @MainActor [weak self] in
+                        self?.handleLockCameraSelected(identity, cycleID: cycleID)
+                    }
                 },
                 onError: { [weak self] camError in
                     Task { @MainActor [weak self] in
@@ -1306,6 +1465,89 @@ final class LockScreenUnlockAgent {
             try? await Task.sleep(for: .milliseconds(180))
             guard isCycleActive(cycleID), self.authSession === session else { return }
             cameraFeed.setConsumerBusy(false)
+        }
+    }
+
+    private func recordAuthAttemptStartedAudit(
+        attemptNumber: Int,
+        preserveCarouselVisual: Bool,
+        operationID: UUID,
+        identity: CameraDeviceIdentity?
+    ) {
+        let cameraDetail: String
+        if let identity {
+            cameraDetail = "cameraSource=\(identity.source.rawValue) modelID=\(identity.sanitizedModelID) uidHash=\(identity.uniqueIDAuditHash)"
+        } else {
+            cameraDetail = "cameraSource=unknown"
+        }
+        recordEvent(
+            event: "auth_attempt_started",
+            detail: "attempt=\(attemptNumber)/\(configuration.maxFailedAttempts) \(cameraDetail) continuous=true carouselBg=\(preserveCarouselVisual) op=\(operationID.uuidString.prefix(8))",
+            includeLockElapsed: true
+        )
+    }
+
+    /// Defense-in-depth guard ensuring `.external` callbacks and frames fail closed if
+    /// approval was revoked concurrently with asynchronous `sessionQueue` / `videoQueue` delivery.
+    private func ensureExternalCameraApprovedIfNeeded(
+        source: CameraSourceKind,
+        identity: CameraDeviceIdentity?,
+        cycleID: UUID,
+        reason: String
+    ) -> Bool {
+        guard source == .external else { return true }
+        let effectiveIdentity = identity ?? cameraFeed.activeCameraIdentity
+        guard let approved = externalCameraApprovalRecord?.matchIdentity,
+              let effectiveIdentity,
+              approved.matches(effectiveIdentity.matchIdentity) else {
+            let activeDetail = effectiveIdentity.map {
+                "activeSource=\($0.source.rawValue) activeModelID=\($0.sanitizedModelID) activeUidHash=\($0.uniqueIDAuditHash)"
+            } ?? "activeSource=\(source.rawValue)"
+            failClosedYield(
+                cycleID: cycleID,
+                phase: .yieldedToPasscode,
+                event: "external_camera_approval_revoked",
+                detail: "state=locked yielded=true \(activeDetail) reason=\(reason)"
+            )
+            return false
+        }
+        return true
+    }
+
+    private func handleLockCameraSelected(_ identity: CameraDeviceIdentity, cycleID: UUID) {
+        guard isCycleActive(cycleID) else { return }
+
+        guard ensureExternalCameraApprovedIfNeeded(
+            source: identity.source,
+            identity: identity,
+            cycleID: cycleID,
+            reason: "revoked_during_startup"
+        ) else {
+            return
+        }
+
+        recordEvent(
+            event: "lock_camera_source_selected",
+            detail: identity.auditSummary,
+            includeLockElapsed: true
+        )
+
+        if let pendingStart = pendingAuthAttemptStartAudit {
+            pendingAuthAttemptStartAudit = nil
+            recordAuthAttemptStartedAudit(
+                attemptNumber: pendingStart.attemptNumber,
+                preserveCarouselVisual: pendingStart.preserveCarouselVisual,
+                operationID: pendingStart.operationID,
+                identity: identity
+            )
+        }
+        if let attemptNumber = pendingCameraSourceAuditAttempt {
+            pendingCameraSourceAuditAttempt = nil
+            recordEvent(
+                event: "auth_camera_source",
+                detail: "attempt=\(attemptNumber) \(identity.auditSummary)",
+                includeLockElapsed: true
+            )
         }
     }
 
@@ -1357,10 +1599,14 @@ final class LockScreenUnlockAgent {
         if frame.image == nil, let pixelBuffer = frame.pixelBuffer {
             let facePresent = detector.detectFacePresent(in: pixelBuffer, orientation: .upMirrored)
             let mediaTimestamp = frame.mediaTimestamp
+            let cameraSource = frame.cameraSource
+            let cameraIdentity = frame.cameraIdentity
             Task { @MainActor [weak self] in
                 self?.handleUnlockGateObservationResult(
                     facePresent: facePresent,
                     mediaTimestamp: mediaTimestamp,
+                    cameraSource: cameraSource,
+                    cameraIdentity: cameraIdentity,
                     cycleID: cycleID
                 )
             }
@@ -1374,12 +1620,23 @@ final class LockScreenUnlockAgent {
     private func handleUnlockGateObservationResult(
         facePresent: Bool,
         mediaTimestamp: CFTimeInterval,
+        cameraSource: CameraSourceKind,
+        cameraIdentity: CameraDeviceIdentity?,
         cycleID: UUID
     ) {
         guard isCycleActive(cycleID),
               isObservingUnlockGate,
               unlockGate.isObserving,
               !isHandlingAttemptOutcome else {
+            return
+        }
+
+        guard ensureExternalCameraApprovedIfNeeded(
+            source: cameraSource,
+            identity: cameraIdentity,
+            cycleID: cycleID,
+            reason: "revoked_before_observation"
+        ) else {
             return
         }
 
@@ -1433,6 +1690,33 @@ final class LockScreenUnlockAgent {
               !isFrameInFlight else {
             return
         }
+        guard ensureExternalCameraApprovedIfNeeded(
+            source: frame.cameraSource,
+            identity: frame.cameraIdentity,
+            cycleID: cycleID,
+            reason: "revoked_before_frame"
+        ) else {
+            return
+        }
+        if let pendingStart = pendingAuthAttemptStartAudit {
+            pendingAuthAttemptStartAudit = nil
+            recordAuthAttemptStartedAudit(
+                attemptNumber: pendingStart.attemptNumber,
+                preserveCarouselVisual: pendingStart.preserveCarouselVisual,
+                operationID: pendingStart.operationID,
+                identity: frame.cameraIdentity ?? cameraFeed.activeCameraIdentity
+            )
+        }
+        if let attemptNumber = pendingCameraSourceAuditAttempt {
+            pendingCameraSourceAuditAttempt = nil
+            let detail = (frame.cameraIdentity ?? cameraFeed.activeCameraIdentity)?.auditSummary
+                ?? "source=\(frame.cameraSource.rawValue)"
+            recordEvent(
+                event: "auth_camera_source",
+                detail: "attempt=\(attemptNumber) \(detail)",
+                includeLockElapsed: true
+            )
+        }
 
         // Strictly reject any frame captured prior to the current lock moment.
         guard let lockStart = lockSessionStartMediaTime,
@@ -1452,6 +1736,8 @@ final class LockScreenUnlockAgent {
             let expectedObsGen = observationGeneration
             let detector = facePresenceDetector
 
+            let frameCameraSource = frame.cameraSource
+            let frameCameraIdentity = frame.cameraIdentity
             Task.detached(priority: .userInitiated) { [weak self] in
                 let facePresent = detector.detectFacePresent(in: image)
                 await MainActor.run { [weak self] in
@@ -1459,6 +1745,8 @@ final class LockScreenUnlockAgent {
                     self.handleUnlockGateObservationResult(
                         facePresent: facePresent,
                         mediaTimestamp: frame.mediaTimestamp,
+                        cameraSource: frameCameraSource,
+                        cameraIdentity: frameCameraIdentity,
                         cycleID: cycleID
                     )
                 }
@@ -1487,10 +1775,15 @@ final class LockScreenUnlockAgent {
             applyEdgeLightTransition(transition)
         }
 
+        let frameCameraSource = frame.cameraSource
         isFrameInFlight = true
         cameraFeed.setConsumerBusy(true)
         Task.detached(priority: .userInitiated) { [weak self] in
-            let verdict = await session.submitFrame(image, timestamp: frame.timestamp)
+            let verdict = await session.submitFrame(
+                image,
+                timestamp: frame.timestamp,
+                cameraSource: frameCameraSource
+            )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 guard self.isCycleActive(cycleID),
@@ -1899,7 +2192,8 @@ final class LockScreenUnlockAgent {
     /// Commits post-unlock `.certain` success donation (`inferredDynamic`, `<= 1` per unlock session)
     /// asynchronously so it never blocks desktop unlock or Notch island retraction.
     private func scheduleAsyncTemplateEvolution(matchInfo: IdentityMatchInfo) {
-        guard currentSettings.templateEvolutionEnabled else {
+        guard currentSettings.templateEvolutionEnabled,
+              matchInfo.cameraSource.allowsInferredDynamicEvolution else {
             return
         }
         let adjudicator = pipelineRuntime.adjudicator
@@ -1954,6 +2248,8 @@ final class LockScreenUnlockAgent {
         unlockGate.reset()
         isScanningActive = false
         isFrameInFlight = false
+        pendingCameraSourceAuditAttempt = nil
+        pendingAuthAttemptStartAudit = nil
         attemptTimeoutTask?.cancel()
         attemptTimeoutTask = nil
         reauthTimeoutTask?.cancel()
@@ -1988,6 +2284,8 @@ final class LockScreenUnlockAgent {
         unlockGate.reset()
         isScanningActive = false
         isFrameInFlight = false
+        pendingCameraSourceAuditAttempt = nil
+        pendingAuthAttemptStartAudit = nil
         activeAttemptTask?.cancel()
         activeAttemptTask = nil
         attemptTimeoutTask?.cancel()

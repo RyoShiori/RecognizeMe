@@ -363,9 +363,15 @@ nonisolated final class FaceCropExtractor {
             )
         case .exifFallback:
             let reasonStr = fallbackReason?.rawValue ?? ALSFallbackReason.eventReadFailed.rawValue
-            Self.lightingLogger.notice(
-                "[Lighting] Supply source active: source=\(source.rawValue, privacy: .public) prev=\(previous, privacy: .public) reason=\(reasonStr, privacy: .public) exifLux=\(exifStr, privacy: .public) meanLuma=\(lumaStr, privacy: .public)"
-            )
+            if fallbackReason == .sensorServiceNotFound {
+                Self.lightingLogger.info(
+                    "[Lighting] Supply source active: source=\(source.rawValue, privacy: .public) prev=\(previous, privacy: .public) reason=\(reasonStr, privacy: .public) exifLux=\(exifStr, privacy: .public) meanLuma=\(lumaStr, privacy: .public)"
+                )
+            } else {
+                Self.lightingLogger.notice(
+                    "[Lighting] Supply source active: source=\(source.rawValue, privacy: .public) prev=\(previous, privacy: .public) reason=\(reasonStr, privacy: .public) exifLux=\(exifStr, privacy: .public) meanLuma=\(lumaStr, privacy: .public)"
+                )
+            }
         }
     }
 

@@ -45,6 +45,7 @@ final class PrefPaneViewModel {
     )
     var statusBannerMessage: String? = nil
     private(set) var isPerformingUninstall: Bool = false
+    private(set) var isRevokingExternalCameraApproval: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
     var pendingConfirmation: PrefPaneConfirmation? = nil
 
@@ -325,6 +326,7 @@ final class PrefPaneViewModel {
 
     func deactivate() {
         isActive = false
+        isRevokingExternalCameraApproval = false
         pendingConfirmation = nil
         stopObserving()
     }
@@ -658,6 +660,79 @@ final class PrefPaneViewModel {
             runningBanner: runningMsg,
             launchingBanner: L10n.string("pane.banner.faceTemplateRemoving")
         )
+    }
+
+    func revokeExternalCameraApproval() {
+        guard !isRevokingExternalCameraApproval else { return }
+        isRevokingExternalCameraApproval = true
+        statusBannerMessage = nil
+        let command = RecognizeMeIPC.Command.revokeExternalCameraApproval
+
+        if RecognizeMeSettingsStore.isMainAppRunning() {
+            runCameraApprovalRevocation(command)
+            return
+        }
+
+        RecognizeMeSettingsStore.launchMainApp(
+            arguments: ["--background"],
+            lastReportedPath: status?.appBundlePath
+        ) { [weak self] launched in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.isActive else {
+                    self.isRevokingExternalCameraApproval = false
+                    return
+                }
+                guard launched else {
+                    self.isRevokingExternalCameraApproval = false
+                    self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+                    return
+                }
+                self.runCameraApprovalRevocation(command, retryUntilConnected: true)
+            }
+        }
+    }
+
+    private func runCameraApprovalRevocation(
+        _ command: RecognizeMeIPC.Command,
+        retryUntilConnected: Bool = false
+    ) {
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isRevokingExternalCameraApproval = false }
+            let attempts = retryUntilConnected ? 15 : 1
+            for attempt in 0..<attempts {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                guard !Task.isCancelled else { return }
+                // Unbound Unix sockets fail `connect()` immediately (< 1 ms), so a full 2.0 s
+                // read timeout never slows down cold-launch polling while avoiding premature read
+                // timeouts while the freshly launched agent finishes startup policy initialization.
+                let result = await RecognizeMeIPC.sendCommandAndWaitResult(
+                    command,
+                    timeoutSeconds: 2.0
+                )
+                switch result {
+                case .ok:
+                    guard self.isActive else { return }
+                    self.statusBannerMessage = nil
+                    self.refreshNow()
+                    return
+                case .serverError, .denied:
+                    if self.isActive {
+                        self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+                    }
+                    return
+                case .connectionFailed:
+                    break
+                }
+            }
+            if self.isActive {
+                self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+            }
+        }
+        trackFollowUpTask(task)
     }
 
     func rollbackEvolution(for userID: UUID? = nil) {

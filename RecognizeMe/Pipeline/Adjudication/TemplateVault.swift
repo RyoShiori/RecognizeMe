@@ -366,6 +366,17 @@ nonisolated struct TemplateVault: Sendable {
         return template
     }
 
+    /// Restores a previously sealed `static` template snapshot during transactional enrollment rollback
+    /// (e.g., if persisting an external camera Keychain approval fails right after template replacement).
+    func restoreStaticTemplate(_ template: SealedIdentityTemplate) throws {
+        try persistEncryptedPayload(
+            template,
+            fileURL: staticTemplateFileURL(for: template.userID),
+            keyRef: staticKeyReference(for: template.userID),
+            aad: staticTemplateAAD(userID: template.userID)
+        )
+    }
+
     // MARK: - Dynamic Observation Persistence (NEVER Touches `static`)
 
     /// Persists the `confirmedDynamic` observation list for `userID` to its isolated encrypted file.
