@@ -17,13 +17,21 @@ RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别�
 
 ## 界面预览
 
-![RecognizeMe 桌面录入界面总览](docs/screenshots/enrollment-desktop.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/Enrollment_Desktop_Dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/Enrollment_Desktop_Light.png">
+  <img src="docs/screenshots/Enrollment_Desktop_Light.png" alt="RecognizeMe 桌面录入界面总览">
+</picture>
 
 | 刘海录入 HUD | 配置引导窗口 |
 | :---: | :---: |
-| <img src="docs/screenshots/notch-enrollment-hud.png" alt="刘海录入 HUD" width="356"> | <img src="docs/screenshots/setup-window.png" alt="配置引导窗口" width="300"> |
+| <img src="docs/screenshots/Notch.png" alt="刘海录入 HUD" width="356"> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/Setup_Window_Dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/Setup_Window_Light.png"><img src="docs/screenshots/Setup_Window_Light.png" alt="配置引导窗口" width="300"></picture> |
 
-![系统设置中的 RecognizeMe 偏好设置面板](docs/screenshots/system-settings.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/System_Settings_Dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/System_Settings_Light.png">
+  <img src="docs/screenshots/System_Settings_Light.png" alt="系统设置中的 RecognizeMe 偏好设置面板">
+</picture>
 
 ## 系统要求
 

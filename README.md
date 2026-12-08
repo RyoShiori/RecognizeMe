@@ -40,17 +40,21 @@ macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; m
 
 ## Screenshots
 
-![RecognizeMe face enrollment overview on macOS](docs/screenshots/enrollment-desktop.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/Enrollment_Desktop_Dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/Enrollment_Desktop_Light.png">
+  <img src="docs/screenshots/Enrollment_Desktop_Light.png" alt="RecognizeMe face enrollment overview on macOS">
+</picture>
 
 | Notch Enrollment HUD | Setup Window |
 | :---: | :---: |
-| <img src="docs/screenshots/notch-enrollment-hud.png" alt="Notch enrollment HUD" width="330"> | <img src="docs/screenshots/setup-window.png" alt="Setup window" width="300"> |
+| <img src="docs/screenshots/Notch.png" alt="Notch enrollment HUD" width="330"> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/Setup_Window_Dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/Setup_Window_Light.png"><img src="docs/screenshots/Setup_Window_Light.png" alt="Setup window" width="300"></picture> |
 
 <div align="center">
 
 | RecognizeMe preference pane in System Settings |
 | :---: |
-| <img src="docs/screenshots/system-settings.png" alt="RecognizeMe preference pane in System Settings"> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/System_Settings_Dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/System_Settings_Light.png"><img src="docs/screenshots/System_Settings_Light.png" alt="RecognizeMe preference pane in System Settings"></picture> |
 
 </div>
 
