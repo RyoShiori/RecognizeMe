@@ -75,6 +75,9 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
     let captureQuality: Double?
     /// Whether head pose exceeded the V4 outer envelope (`PoseBucketClassifier.isExtremePose`).
     let isExtremePose: Bool
+    /// Origin camera source (`builtIn`, `appleDisplay`, or `external`). External sources disable
+    /// automatic `inferredDynamic` donations while keeping `confirmedDynamic` manual confirmation.
+    let cameraSource: CameraSourceKind
 
     init(
         operationID: UUID,
@@ -88,7 +91,8 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
         captureQuality: Double? = nil,
         isExtremePose: Bool = false,
         detectedFaceCount: Int = 1,
-        perFrameLivenessPassed: Bool? = nil
+        perFrameLivenessPassed: Bool? = nil,
+        cameraSource: CameraSourceKind = .builtIn
     ) {
         self.operationID = operationID
         self.frameIndex = frameIndex
@@ -102,6 +106,7 @@ nonisolated struct AdjudicationProbeFrame: Sendable {
         self.detectionConfidence = detectionConfidence
         self.captureQuality = captureQuality
         self.isExtremePose = isExtremePose
+        self.cameraSource = cameraSource
     }
 }
 

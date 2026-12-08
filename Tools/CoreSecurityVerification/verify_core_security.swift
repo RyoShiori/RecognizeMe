@@ -15,9 +15,12 @@
 //    S4. FeedbackArbiter fails closed (`.lowCaptureQuality`) when Vision `captureQuality` is `nil`.
 //
 
+import AppKit
 import AVFoundation
 import Darwin
 import Foundation
+import Security
+import SwiftUI
 
 private nonisolated enum CoreSecurityTestError: Error, CustomStringConvertible {
     case failed(String)
@@ -347,8 +350,8 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
 
     for bypassBundleID in [
         "com.apple.cmio.DAL.iOSScreenCapture",
+        "com.apple.cmio.iOSScreenCaptureAssistant",
         "com.apple.cmio.videodriverkithostextension",
-        "com.apple.cmio.DAL.VDC-4",
         "com.apple.cmio.ContinuityCaptureAgent",
     ] {
         try check(
@@ -372,6 +375,174 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
             "Known virtual/screen-capture CMIO identifier \(bypassBundleID) must be rejected"
         )
     }
+
+    // Maintainer Ruling 2: `com.apple.cmio.DAL.VDC-4` is Apple's traditional UVC/display DAL plug-in
+    // (NOT a virtual/screen-capture plug-in) and Apple first-party external display cameras (`Apple Inc.`)
+    // remain directly usable without extra consent or re-enrollment.
+    try check(
+        CameraDeviceSelector.isAllowedExternalPlugIn(
+            bundleID: "com.apple.cmio.DAL.VDC-4",
+            hasValidAppleSignature: true
+        ),
+        "Apple-signed com.apple.cmio.DAL.VDC-4 must be recognized as a physical UVC/display DAL plug-in"
+    )
+    try check(
+        !CameraDeviceSelector.isAllowedExternalPlugIn(
+            bundleID: "com.apple.cmio.DAL.VDC-4",
+            hasValidAppleSignature: false
+        ),
+        "com.apple.cmio.DAL.VDC-4 must still require valid Apple code signature"
+    )
+    try check(
+        CameraDeviceSelector.hasValidExternalPlugInSignature(bundleID: "com.apple.cmio.DAL.VDC-4"),
+        "The installed Apple VDC.plugin (com.apple.cmio.DAL.VDC-4) must pass its Apple code-signing check"
+    )
+    // Verify per-process signature cache consistency.
+    try check(
+        CameraDeviceSelector.hasValidExternalPlugInSignature(bundleID: "com.apple.cmio.uvcassistantextension")
+            && CameraDeviceSelector.hasValidExternalPlugInSignature(bundleID: "com.apple.cmio.DAL.VDC-4"),
+        "Cached Apple plug-in signature checks must remain consistent"
+    )
+    try check(
+        !CameraDeviceSelector.isVirtualCamera(
+            transportType: 0x75736220,
+            deviceType: .external,
+            plugInBundleID: "com.apple.cmio.DAL.VDC-4",
+            modelID: "Apple Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        ),
+        "com.apple.cmio.DAL.VDC-4 physical display camera must not be classified as virtual"
+    )
+
+    try check(
+        CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Apple Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        ),
+        "Apple Studio Display camera (UVC extension, Apple Inc.) must be exempt from external consent"
+    )
+    try check(
+        CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cmio.DAL.VDC-4",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Apple Thunderbolt Display Camera",
+            localizedName: "Display iSight"
+        ),
+        "Legacy Apple display camera backed by VDC-4 (Apple Inc.) must be exempt from external consent"
+    )
+    try check(
+        !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            manufacturer: "Logitech",
+            modelID: "C920",
+            localizedName: "HD Pro Webcam C920"
+        ),
+        "Third-party external camera must NOT qualify for Apple display consent exemption"
+    )
+    try check(
+        !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x76697274,
+            plugInBundleID: "com.apple.cmio.uvcassistantextension",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Studio Display Camera",
+            localizedName: "Studio Display Camera"
+        ),
+        "Virtual transport must remain rejected even if manufacturer claims Apple Inc."
+    )
+    try check(
+        !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cmio.DAL.iOSScreenCapture",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Screen Capture",
+            localizedName: "Screen Capture"
+        ),
+        "Screen-capture plug-in must remain rejected even if manufacturer claims Apple Inc."
+    )
+
+    // Item 14: Approval identity re-verification compares uniqueID, modelID, and manufacturer.
+    let approvedMatch = ExternalCameraMatchIdentity(
+        uniqueID: "uvc-001",
+        modelID: "UVC-Cam-Pro",
+        manufacturer: "Logitech"
+    )
+    let exactMatchPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: nil,
+        appleDisplayUniqueID: nil,
+        externalCandidate: ExternalCameraMatchIdentity(uniqueID: "uvc-001", modelID: "UVC-Cam-Pro", manufacturer: "Logitech"),
+        approvedExternalCamera: approvedMatch,
+        allowsConfirmation: false
+    )
+    try check(exactMatchPlan == .approvedExternal("uvc-001"), "Exact (uniqueID, modelID, manufacturer) match must be approved")
+
+    let wrongModelPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: nil,
+        appleDisplayUniqueID: nil,
+        externalCandidate: ExternalCameraMatchIdentity(uniqueID: "uvc-001", modelID: "Cloned-Model", manufacturer: "Logitech"),
+        approvedExternalCamera: approvedMatch,
+        allowsConfirmation: false
+    )
+    try check(wrongModelPlan == .unavailable, "Mismatched modelID with same uniqueID must fail closed on lock screen")
+
+    let wrongMfgPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: nil,
+        appleDisplayUniqueID: nil,
+        externalCandidate: ExternalCameraMatchIdentity(uniqueID: "uvc-001", modelID: "UVC-Cam-Pro", manufacturer: "OtherVendor"),
+        approvedExternalCamera: approvedMatch,
+        allowsConfirmation: true
+    )
+    try check(wrongMfgPlan == .confirmationRequired("uvc-001"), "Mismatched manufacturer with same uniqueID must require fresh confirmation")
+
+    let appleDisplayPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: nil,
+        appleDisplayUniqueID: "apple-studio-display-1",
+        externalCandidate: ExternalCameraMatchIdentity(uniqueID: "uvc-001", modelID: "UVC-Cam-Pro", manufacturer: "Logitech"),
+        approvedExternalCamera: nil,
+        allowsConfirmation: false
+    )
+    try check(appleDisplayPlan == .appleDisplay, "Apple display camera must be selected on lock screen without approval")
+
+    let builtInBeatsDisplayPlan = CameraDeviceSelector.selectionPlan(
+        builtInUniqueID: "built-in-1",
+        appleDisplayUniqueID: "apple-studio-display-1",
+        externalCandidate: nil,
+        approvedExternalCamera: nil,
+        allowsConfirmation: false
+    )
+    try check(builtInBeatsDisplayPlan == .builtIn, "Built-in camera must retain highest priority over Apple external display")
+
+    var mismatchConsentFlow = ExternalCameraConsentFlow()
+    mismatchConsentFlow.confirm(CameraDeviceIdentity(uniqueID: "uvc-001", localizedName: "Cam", manufacturer: "Logitech", modelID: "Model-A", source: .external))
+    mismatchConsentFlow.recordSelection(CameraDeviceIdentity(uniqueID: "uvc-001", localizedName: "Cam", manufacturer: "Logitech", modelID: "Model-B", source: .external))
+    try check(
+        mismatchConsentFlow.approvalIdentity(enrollmentSucceeded: true) == nil,
+        "ExternalCameraConsentFlow must reject approval if selected modelID differs from confirmed modelID"
+    )
 
     try check(
         !CameraDeviceSelector.isUsableExternalCamera(
@@ -558,7 +729,341 @@ private func testS3EnrollmentCameraSelectionFlow() async throws {
         "Previously approved camera must not prompt during enrollment"
     )
 
-    print("[PASS] S3b: engine enrollment selection, consent cancellation, and post-consent revalidation verified.")
+    // Apple display exemption & full (uniqueID, modelID, manufacturer) revalidation flow.
+    struct FullTestCameraCandidate: Sendable {
+        let matchIdentity: ExternalCameraMatchIdentity
+    }
+    let appleDisplayCand = FullTestCameraCandidate(
+        matchIdentity: ExternalCameraMatchIdentity(uniqueID: "studio-display-1", modelID: "Apple Studio Display", manufacturer: "Apple Inc.")
+    )
+    let extA = FullTestCameraCandidate(
+        matchIdentity: ExternalCameraMatchIdentity(uniqueID: "usb-cam-1", modelID: "C920", manufacturer: "Logitech")
+    )
+    let extSpoofedModel = FullTestCameraCandidate(
+        matchIdentity: ExternalCameraMatchIdentity(uniqueID: "usb-cam-1", modelID: "Spoofed-C920", manufacturer: "Logitech")
+    )
+
+    let displayProbe = CameraSelectionFlowProbe()
+    let displaySelection = await EnrollmentCameraSelectionFlow.resolve(
+        candidates: EnrollmentCameraCandidates(builtIn: nil, appleDisplay: appleDisplayCand, external: extA),
+        approvedExternalCamera: nil,
+        matchIdentity: { $0.matchIdentity },
+        confirmExternal: { _ in
+            displayProbe.recordConfirmation()
+            return true
+        },
+        revalidate: { _ in
+            displayProbe.recordRevalidation()
+            return EnrollmentCameraCandidates(builtIn: nil, appleDisplay: nil, external: nil)
+        }
+    )
+    guard case .appleDisplay(let chosenDisplay) = displaySelection else {
+        throw CoreSecurityTestError.failed("Apple display camera must be selected directly without confirmation")
+    }
+    try check(chosenDisplay.matchIdentity == appleDisplayCand.matchIdentity, "Wrong Apple display selected")
+    try check(displayProbe.counts().confirmations == 0 && displayProbe.counts().revalidations == 0, "Apple display must not prompt or revalidate")
+
+    let modelSwapSelection = await EnrollmentCameraSelectionFlow.resolve(
+        candidates: EnrollmentCameraCandidates(builtIn: nil, appleDisplay: nil, external: extA),
+        approvedExternalCamera: nil,
+        matchIdentity: { $0.matchIdentity },
+        confirmExternal: { _ in true },
+        revalidate: { _ in
+            EnrollmentCameraCandidates(builtIn: nil, appleDisplay: nil, external: extSpoofedModel)
+        }
+    )
+    guard case .unavailable = modelSwapSelection else {
+        throw CoreSecurityTestError.failed("Post-consent revalidation must reject a device whose modelID changed despite identical uniqueID")
+    }
+
+    let mfgMismatchApprovedSelection = await EnrollmentCameraSelectionFlow.resolve(
+        candidates: EnrollmentCameraCandidates(builtIn: nil, appleDisplay: nil, external: extA),
+        approvedExternalCamera: ExternalCameraMatchIdentity(uniqueID: "usb-cam-1", modelID: "C920", manufacturer: "DifferentMfg"),
+        matchIdentity: { $0.matchIdentity },
+        confirmExternal: nil,
+        revalidate: { _ in EnrollmentCameraCandidates(builtIn: nil, appleDisplay: nil, external: nil) }
+    )
+    guard case .unavailable = mfgMismatchApprovedSelection else {
+        throw CoreSecurityTestError.failed("Previously approved record with mismatched manufacturer must not auto-approve")
+    }
+
+    print("[PASS] S3b: engine enrollment selection, Apple display exemption, full identity revalidation & consent cancellation verified.")
+}
+
+private nonisolated func testS5ExternalCameraKeychainStoreAndIPC(tempRoot: URL) async throws {
+    // 1. Mock Keychain store CRUD, error propagation, and Data Protection fallback (ZERO real Keychain touches).
+    let mockBackend = InMemoryKeychainBackend()
+    let store = ExternalCameraApprovalStore(keychainBackend: mockBackend)
+    let emptyLoaded = try store.load()
+    try check(emptyLoaded == nil, "Empty mock Keychain must return nil approval record")
+
+    let camIdentity = CameraDeviceIdentity(
+        uniqueID: "USB-VID046D-PID082D-SN123456",
+        localizedName: "HD Pro Webcam C920",
+        manufacturer: "Logitech",
+        modelID: "UVC Camera VendorID_1133 ProductID_2093",
+        source: .external
+    )
+    let record = ExternalCameraApprovalRecord(identity: camIdentity)
+    try store.save(record)
+    let loaded = try store.load()
+    try check(loaded == record, "ExternalCameraApprovalStore save/load round-trip mismatch")
+    try check(loaded?.matchIdentity == camIdentity.matchIdentity, "Stored matchIdentity must preserve uniqueID, modelID, and manufacturer")
+    try check(
+        !camIdentity.auditSummary.contains(camIdentity.uniqueID)
+            && camIdentity.auditSummary.contains("modelID=")
+            && camIdentity.auditSummary.contains("uidHash="),
+        "Audit summary must include sanitized modelID + hashed uniqueID without leaking raw uniqueID"
+    )
+
+    // Fail-closed on write / read / corrupted payload / empty uniqueID.
+    mockBackend.failDPUpsert = true
+    var writeFailed = false
+    do { try store.save(record) }
+    catch ExternalCameraApprovalStoreError.keychainWriteFailed { writeFailed = true }
+    try check(writeFailed, "Keychain upsert failure must throw .keychainWriteFailed")
+    mockBackend.failDPUpsert = false
+
+    mockBackend.failDPLoad = true
+    var readFailed = false
+    do { _ = try store.load() }
+    catch ExternalCameraApprovalStoreError.keychainReadFailed { readFailed = true }
+    try check(readFailed, "Keychain load failure must throw .keychainReadFailed")
+    mockBackend.failDPLoad = false
+
+    mockBackend.seed(
+        service: ExternalCameraApprovalStore.defaultService,
+        account: ExternalCameraApprovalStore.defaultAccount,
+        data: Data("{not-valid-json".utf8),
+        label: "Corrupt",
+        dataProtection: true
+    )
+    var invalidRecordThrown = false
+    do { _ = try store.load() }
+    catch ExternalCameraApprovalStoreError.invalidRecord { invalidRecordThrown = true }
+    try check(invalidRecordThrown, "Corrupted Keychain approval payload must fail closed with .invalidRecord")
+
+    // Unprofiled build fallback (`errSecMissingEntitlement` -> legacy slot).
+    mockBackend.simulateMissingEntitlement = true
+    try store.save(record)
+    let legacyLoaded = try store.load()
+    try check(legacyLoaded == record, "Fallback legacy Keychain slot must round-trip when DP entitlement is missing")
+    try store.revoke()
+    let afterLegacyRevoke = try store.load()
+    try check(afterLegacyRevoke == nil, "Revoking approval must clear legacy slot cleanly")
+    mockBackend.simulateMissingEntitlement = false
+    try store.save(record)
+
+    // 2. Authenticated Unix domain socket IPC revocation + detailed result codes (Item 15 & Item 16).
+    let sockDir = URL(fileURLWithPath: "/tmp/rm-cs-\(getpid())-\(UInt32.random(in: 1000...9999))", isDirectory: true)
+    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sockDir) }
+    let socketURL = sockDir.appendingPathComponent("a.sock")
+
+    let missingResult = await RecognizeMeCommandClient.sendAndWaitDetailed(
+        command: RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue,
+        timeoutSeconds: 0.5,
+        socketURL: socketURL
+    )
+    try check(
+        missingResult == .connectionFailed && missingResult.isRetryableConnectionFailure,
+        "Unbound IPC socket must report retryable .connectionFailed, got \(missingResult)"
+    )
+
+    let server = RecognizeMeCommandServer(socketURL: socketURL)
+    let started = server.start { envelope in
+        guard envelope.command == RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue else {
+            return false
+        }
+        do {
+            try store.revoke()
+            return true
+        } catch {
+            return false
+        }
+    }
+    defer { server.stop() }
+    try check(started, "RecognizeMeCommandServer failed to bind test socket at \(socketURL.path)")
+
+    let revokeOK = await RecognizeMeCommandClient.sendAndWaitDetailed(
+        command: RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue,
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    try check(revokeOK == .ok, "Authenticated IPC revocation must succeed with .ok, got \(revokeOK)")
+    let afterIPCRevoke = try store.load()
+    try check(afterIPCRevoke == nil, "IPC revokeExternalCameraApproval must remove approval record from mock Keychain")
+
+    // Explicit server failure (`err\n`) MUST return `.serverError` (`!isRetryableConnectionFailure`) so PrefPane stops immediately.
+    mockBackend.failDPDelete = true
+    let revokeServerErr = await RecognizeMeCommandClient.sendAndWaitDetailed(
+        command: RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue,
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    mockBackend.failDPDelete = false
+    try check(
+        revokeServerErr == .serverError && !revokeServerErr.isRetryableConnectionFailure,
+        "Explicit server err reply must return non-retryable .serverError, got \(revokeServerErr)"
+    )
+
+    let unknownCmdErr = await RecognizeMeCommandClient.sendAndWaitDetailed(
+        command: "unknownCommand",
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    try check(
+        unknownCmdErr == .serverError && !unknownCmdErr.isRetryableConnectionFailure,
+        "Unknown IPC command must return non-retryable .serverError, got \(unknownCmdErr)"
+    )
+
+    _ = tempRoot
+    print("[PASS] S5: ExternalCameraApprovalStore (mock Keychain) & authenticated IPC revocation/error codes verified.")
+}
+
+@MainActor
+private func testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath: String?) throws {
+    _ = NSApplication.shared
+
+    let sampleIdentity = CameraDeviceIdentity(
+        uniqueID: "USB-046D-082D-TEST",
+        localizedName: "Logitech Brio 4K Ultra HD Stream Edition",
+        manufacturer: "Logitech Inc.",
+        modelID: "UVC Camera VendorID_1133 ProductID_2142",
+        source: .external
+    )
+
+    struct LocalizedCopy {
+        let lang: String
+        let title: String
+        let message: String
+        let warning: String
+        let useButton: String
+        let cancelButton: String
+    }
+
+    var casesToCheck: [LocalizedCopy] = []
+    if let xcstringsPath,
+       let rawData = try? Data(contentsOf: URL(fileURLWithPath: xcstringsPath)),
+       let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+       let strings = root["strings"] as? [String: Any] {
+        func value(_ key: String, _ lang: String) -> String? {
+            guard let entry = strings[key] as? [String: Any],
+                  let locs = entry["localizations"] as? [String: Any],
+                  let loc = locs[lang] as? [String: Any],
+                  let unit = loc["stringUnit"] as? [String: Any] else {
+                return nil
+            }
+            return unit["value"] as? String
+        }
+        if let titleEntry = strings["camera.external.confirm.title"] as? [String: Any],
+           let locs = titleEntry["localizations"] as? [String: Any] {
+            for lang in locs.keys.sorted() {
+                if let t = value("camera.external.confirm.title", lang),
+                   let m = value("camera.external.confirm.message", lang),
+                   let w = value("camera.external.confirm.securityWarning", lang),
+                   let u = value("camera.external.confirm.use", lang),
+                   let c = value("enroll.action.cancel", lang) {
+                    casesToCheck.append(LocalizedCopy(lang: lang, title: t, message: m, warning: w, useButton: u, cancelButton: c))
+                }
+            }
+        }
+    }
+    if casesToCheck.isEmpty {
+        casesToCheck.append(LocalizedCopy(
+            lang: "en",
+            title: "External Camera Detected",
+            message: "Built-in camera not detected.\n\nRecognizeMe found an external camera. Using an external camera for authentication may be less reliable than using the built-in camera.\n\nUse the external camera?",
+            warning: "USB camera identifiers can be copied by another device. Continue only if you trust this camera.",
+            useButton: "Use Camera",
+            cancelButton: "Cancel"
+        ))
+    }
+
+    func findFirstScrollView(in view: NSView) -> NSScrollView? {
+        if let sv = view as? NSScrollView { return sv }
+        for sub in view.subviews {
+            if let found = findFirstScrollView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    let windowSize = NSSize(
+        width: TutorialLayoutConstants.macWindowWidth,
+        height: TutorialLayoutConstants.macWindowHeight
+    )
+    let renderDir = ProcessInfo.processInfo.environment["RECOGNIZEME_RENDER_CONFIRM_DIR"]
+    var worstOverflow: CGFloat = -.greatestFiniteMagnitude
+    var worstLang = ""
+    var overflowingLangs: [(String, CGFloat, CGFloat)] = []
+
+    for item in casesToCheck {
+        let rootView = ExternalCameraConfirmationView(
+            identity: sampleIdentity,
+            language: AppLocaleOverride(identifier: item.lang),
+            onUseCamera: {},
+            onCancel: {},
+            titleOverride: item.title,
+            messageOverride: item.message,
+            securityWarningOverride: item.warning,
+            useButtonTitleOverride: item.useButton,
+            cancelButtonTitleOverride: item.cancelButton
+        )
+        .frame(width: windowSize.width, height: windowSize.height)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: windowSize),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(origin: .zero, size: windowSize)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        hosting.layoutSubtreeIfNeeded()
+
+        guard let scrollView = findFirstScrollView(in: hosting),
+              let docView = scrollView.documentView else {
+            throw CoreSecurityTestError.failed("ExternalCameraConfirmationView missing NSScrollView for locale \(item.lang)")
+        }
+        let viewportHeight = scrollView.contentView.bounds.height
+        let docHeight = docView.frame.height
+        let overflow = docHeight - viewportHeight
+        if overflow > worstOverflow {
+            worstOverflow = overflow
+            worstLang = item.lang
+        }
+        if overflow > 1.0 {
+            overflowingLangs.append((item.lang, docHeight, viewportHeight))
+        }
+
+        if let renderDir, ["en", "de", "zh-Hans"].contains(item.lang) {
+            let outDirURL = URL(fileURLWithPath: renderDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: outDirURL, withIntermediateDirectories: true)
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: outDirURL.appendingPathComponent("confirm-\(item.lang).png"))
+                }
+            }
+        }
+    }
+
+    try check(
+        overflowingLangs.isEmpty,
+        "ExternalCameraConfirmationView overflowed 416x560 first screen (securityWarning cut off): \(overflowingLangs.map { "\($0.0): doc=\(Int($0.1)) > view=\(Int($0.2))" }.joined(separator: ", "))"
+    )
+    print(String(
+        format: "[PASS] S6: ExternalCameraConfirmationView fits 416x560 first screen across %d locales (max doc-viewport delta=%.1f pt in %@).",
+        casesToCheck.count,
+        worstOverflow,
+        worstLang
+    ))
 }
 
 private nonisolated func testS4FeedbackArbiterFailClosedQuality() throws {
@@ -594,12 +1099,15 @@ struct VerifyCoreSecurityMain {
             try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tempRoot) }
 
+            let xcstringsPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : nil
             try testS1SessionMonitorSpoofResistance()
             try testS2SecureFileIOAndMemoryScrubbing(tempRoot: tempRoot)
             try testS3CameraSelectorAlignment()
             try await testS3EnrollmentCameraSelectionFlow()
             try testS4FeedbackArbiterFailClosedQuality()
-            print("\nALL CORE SECURITY VERIFICATION CHECKS PASSED (S1-S4).")
+            try await testS5ExternalCameraKeychainStoreAndIPC(tempRoot: tempRoot)
+            try testS6ExternalCameraConfirmationFirstScreenVisibility(xcstringsPath: xcstringsPath)
+            print("\nALL CORE SECURITY VERIFICATION CHECKS PASSED (S1-S6).")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

@@ -56,19 +56,23 @@ final class CaptureCoordinator {
     // MARK: - Private Services & Tasks
 
     @ObservationIgnored let pipelineRuntime: RecognitionPipelineRuntime
+    @ObservationIgnored let externalCameraApprovalStore: ExternalCameraApprovalStore
     @ObservationIgnored let notchController = NotchPanelController()
     @ObservationIgnored private let soundPlayer = SoundEffectPlayer()
     @ObservationIgnored private var captureEngine: FaceCaptureEngine?
     @ObservationIgnored private var lazyRuntimeConsumer: LazyRuntimeEnrollmentConsumer?
     @ObservationIgnored private var sampleConsumer: (any FaceEnrollmentSampleConsumer)?
     @ObservationIgnored private(set) weak var hostAppWindow: NSWindow?
+    /// Direct in-process status refresh callback wired by `RecognizeMeAppDelegate` (avoids self-IPC round-trips).
+    @ObservationIgnored var onStatusRefreshNeeded: (@MainActor () -> Void)?
 
     @ObservationIgnored var activeRunID = UUID()
     @ObservationIgnored var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var keyDownMonitor: Any?
     @ObservationIgnored private var savingStartedAt: CFAbsoluteTime?
+    @ObservationIgnored private var isNotchPresented: Bool = false
     @ObservationIgnored private var externalCameraConfirmationContinuation: CheckedContinuation<Bool, Never>?
-    @ObservationIgnored private var externalCameraConsentFlow = ExternalCameraConsentFlow()
+    @ObservationIgnored private(set) var externalCameraConsentFlow = ExternalCameraConsentFlow()
 
     // MARK: - Init
 
@@ -76,13 +80,19 @@ final class CaptureCoordinator {
         initialStep: EnrollmentFlowStep = .tutorial(.welcome),
         language: AppLocaleOverride? = nil,
         pipelineRuntime: RecognitionPipelineRuntime = RecognitionPipelineRuntime(),
+        externalCameraApprovalStore: ExternalCameraApprovalStore = ExternalCameraApprovalStore(),
         sampleConsumer: (any FaceEnrollmentSampleConsumer)? = nil,
-        initialTarget: FaceEnrollmentTarget = .newPrimary
+        captureEngine: FaceCaptureEngine? = nil,
+        initialTarget: FaceEnrollmentTarget = .newPrimary,
+        onStatusRefreshNeeded: (@MainActor () -> Void)? = nil
     ) {
         self.step = initialStep
         self.language = language
         self.pipelineRuntime = pipelineRuntime
+        self.externalCameraApprovalStore = externalCameraApprovalStore
+        self.captureEngine = captureEngine
         self.enrollmentTarget = initialTarget
+        self.onStatusRefreshNeeded = onStatusRefreshNeeded
         if let sampleConsumer {
             self.lazyRuntimeConsumer = nil
             self.sampleConsumer = sampleConsumer
@@ -94,30 +104,41 @@ final class CaptureCoordinator {
     }
 
     private func completeEnrollment(_ batch: EnrollmentSampleBatch, runID: UUID) {
+        let targetUserID = enrollmentTarget.replacingUserID ?? batch.enrollmentID
         guard let approvalIdentity = externalCameraConsentFlow.approvalIdentity(enrollmentSucceeded: true) else {
+            let adjudicator = pipelineRuntime.adjudicator
+            Task { await adjudicator.commitEnrolledTemplate(userID: targetUserID) }
             finishEnrollmentPresentation(batch, runID: runID)
             return
         }
         let approval = ExternalCameraApprovalRecord(identity: approvalIdentity)
+        let approvalStore = externalCameraApprovalStore
+        let adjudicator = pipelineRuntime.adjudicator
 
         lifecycleTask?.cancel()
         lifecycleTask = Task { @MainActor [weak self] in
             let didSave = await Task.detached(priority: .utility) {
                 do {
-                    try ExternalCameraApprovalStore().save(approval)
+                    try approvalStore.save(approval)
                     return true
                 } catch {
                     NSLog("RecognizeMe: failed to save external camera approval: \(error)")
                     return false
                 }
             }.value
-            guard let self, self.activeRunID == runID, !Task.isCancelled else { return }
             guard didSave else {
+                // Transactional rollback: never leave a silent half-baked state where a face template
+                // was persisted to TemplateVault while persisting its Keychain camera approval failed.
+                await adjudicator.rollbackEnrolledTemplate(userID: targetUserID)
+                guard let self, self.activeRunID == runID, !Task.isCancelled else { return }
+                self.onStatusRefreshNeeded?()
                 self.transitionToFailure(.sessionInterrupted)
                 return
             }
+            await adjudicator.commitEnrolledTemplate(userID: targetUserID)
+            guard let self, self.activeRunID == runID, !Task.isCancelled else { return }
             self.finishEnrollmentPresentation(batch, runID: runID)
-            RecognizeMeIPC.postCommand(.refreshStatus)
+            self.onStatusRefreshNeeded?()
         }
     }
 
@@ -223,31 +244,32 @@ final class CaptureCoordinator {
             }
             self.captureEngine = engine
 
-            let approvedExternalCameraID = await Task.detached(priority: .utility) {
+            let approvalStore = self.externalCameraApprovalStore
+            let approvedExternalCamera = await Task.detached(priority: .utility) {
                 do {
-                    return try ExternalCameraApprovalStore().load()?.uniqueID
+                    return try approvalStore.load()?.matchIdentity
                 } catch {
                     NSLog("RecognizeMe: failed to read external camera approval: \(error)")
                     return nil
                 }
             }.value
             await engine.start(
-                approvedExternalCameraID: approvedExternalCameraID,
-                confirmExternalCamera: { [weak self] device in
+                approvedExternalCamera: approvedExternalCamera,
+                confirmExternalCamera: { [weak self] identity in
                     guard let self else { return false }
-                    return await self.confirmExternalCameraUse(device)
+                    return await self.confirmExternalCameraUse(identity)
                 }
             )
         }
     }
 
-    private func confirmExternalCameraUse(_ device: AVCaptureDevice) async -> Bool {
+    func confirmExternalCameraUse(_ identity: CameraDeviceIdentity) async -> Bool {
         guard externalCameraConfirmationContinuation == nil else {
             return false
         }
 
         return await withCheckedContinuation { continuation in
-            externalCameraIdentity = CameraDeviceIdentity(device: device, source: .external)
+            externalCameraIdentity = identity
             externalCameraConfirmationContinuation = continuation
             step = .confirmingExternalCamera
         }
@@ -305,7 +327,9 @@ final class CaptureCoordinator {
     /// Calls `FaceCaptureEngine.forceComplete()` so retained samples are finalized, persisted, and delivered
     /// to `sampleConsumer` before transitioning through the Notch saving/checkmark confirmation.
     func continueWithFewerAngles() {
-        cancelTasksAndMonitors()
+        // Preserve confirmed external-camera consent across the 60 s cardinal timeout -> fewer-angles path
+        // so Keychain approval is still persisted when `forceComplete()` finishes enrollment.
+        cancelTasksAndMonitors(resetExternalCameraConsent: false)
         soundPlayer.stopAll()
 
         let runID = UUID()
@@ -334,6 +358,7 @@ final class CaptureCoordinator {
         soundPlayer.stopAll()
         stopEngine(clearRetainedSamples: true)
         notchController.orderOut()
+        isNotchPresented = false
         isNotchExpanded = false
         isNotchContentVisible = false
         step = .tutorial(page)
@@ -348,6 +373,7 @@ final class CaptureCoordinator {
         captureEngine = nil
         previewLayer = nil
         notchController.closeAndRelease()
+        isNotchPresented = false
         isNotchExpanded = false
         isNotchContentVisible = false
         step = .tutorial(.welcome)
@@ -366,7 +392,8 @@ final class CaptureCoordinator {
         case .externalCameraDisconnected:
             guard step == .confirmingExternalCamera else { return }
             finishExternalCameraConfirmation(accepted: false)
-            transitionToFailure(.cameraUnavailable)
+            // Confirmation-screen disconnect lands directly on `.noCameraDetected` without error audio.
+            transitionToFailure(.noCameraDetected, playErrorSound: false)
 
         case .enrollmentCancelled:
             guard step == .confirmingExternalCamera else { return }
@@ -567,7 +594,8 @@ final class CaptureCoordinator {
     private func transitionToCardinalTimeout() {
         let runID = UUID()
         activeRunID = runID
-        cancelTasksAndMonitors()
+        // Retain external-camera consent state so choosing "Continue with Fewer Angles" persists Keychain approval.
+        cancelTasksAndMonitors(resetExternalCameraConsent: false)
         // Engine already stopped camera while retaining samples for `forceComplete()`;
         // clear only our local preview references.
         previewLayer = nil
@@ -582,12 +610,27 @@ final class CaptureCoordinator {
         }
     }
 
-    private func transitionToFailure(_ reason: EnrollmentFailureReason) {
+    private func transitionToFailure(_ reason: EnrollmentFailureReason, playErrorSound: Bool = true) {
+        let shouldRetractNotch = isNotchExpanded || isNotchContentVisible
         let runID = UUID()
         activeRunID = runID
         cancelTasksAndMonitors()
         stopEngine(clearRetainedSamples: true)
-        soundPlayer.play(.enrollmentError)
+        if playErrorSound {
+            soundPlayer.play(.enrollmentError)
+        }
+
+        // Skip the 470 ms notch retract animation whenever the notch panel was never expanded.
+        guard shouldRetractNotch else {
+            if isNotchPresented {
+                notchController.orderOut()
+                isNotchPresented = false
+            }
+            isNotchExpanded = false
+            isNotchContentVisible = false
+            step = .failed(reason)
+            return
+        }
 
         lifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -600,6 +643,7 @@ final class CaptureCoordinator {
     // MARK: - Notch Panel Expand / Retract Choreography
 
     func presentAndExpandNotchPanel(runID: UUID) {
+        isNotchPresented = true
         isNotchExpanded = false
         isNotchContentVisible = false
 
@@ -622,6 +666,13 @@ final class CaptureCoordinator {
 
     private func retractAndHideNotchPanel(runID: UUID) async {
         guard !Task.isCancelled, activeRunID == runID else { return }
+        guard isNotchExpanded || isNotchContentVisible else {
+            if isNotchPresented {
+                notchController.orderOut()
+                isNotchPresented = false
+            }
+            return
+        }
         isNotchContentVisible = false
         try? await Task.sleep(for: .milliseconds(110))
         guard !Task.isCancelled, activeRunID == runID else { return }
@@ -629,6 +680,7 @@ final class CaptureCoordinator {
         try? await Task.sleep(for: .milliseconds(360))
         guard !Task.isCancelled, activeRunID == runID else { return }
         notchController.orderOut()
+        isNotchPresented = false
     }
 
     // MARK: - Helpers & Keyboard Esc Cancellation
@@ -639,9 +691,11 @@ final class CaptureCoordinator {
         hasLiveCameraFrame = false
     }
 
-    private func cancelTasksAndMonitors() {
+    private func cancelTasksAndMonitors(resetExternalCameraConsent: Bool = true) {
         finishExternalCameraConfirmation(accepted: false)
-        externalCameraConsentFlow.reset()
+        if resetExternalCameraConsent {
+            externalCameraConsentFlow.reset()
+        }
         lifecycleTask?.cancel()
         lifecycleTask = nil
         removeCancelKeyMonitor()
@@ -650,7 +704,10 @@ final class CaptureCoordinator {
     func installCancelKeyMonitor() {
         removeCancelKeyMonitor()
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.step == .capturing else { return event }
+            guard let self,
+                  self.step == .capturing || self.step == .confirmingExternalCamera else {
+                return event
+            }
             let isEscape = event.keyCode == 53
             let isCommandPeriod = event.modifierFlags.contains(.command)
                 && event.charactersIgnoringModifiers == "."

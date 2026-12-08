@@ -119,7 +119,8 @@ nonisolated final class IdentityMatcher: Sendable {
         poseDirection: FacePoseDirection? = nil,
         precomputedObservation: VNFaceObservation? = nil,
         precomputedCaptureQuality: Double? = nil,
-        precomputedFaceCount: Int = 1
+        precomputedFaceCount: Int = 1,
+        cameraSource: CameraSourceKind = .builtIn
     ) async throws -> MatcherFrameStepOutcome? {
         guard let operationID = state.withLock({ $0.activeOperationID }) else { return nil }
 
@@ -233,7 +234,8 @@ nonisolated final class IdentityMatcher: Sendable {
             captureQuality: captureQuality,
             isExtremePose: isExtreme,
             detectedFaceCount: detectedFaceCount,
-            perFrameLivenessPassed: antiSpoofStep.frameLivePassed
+            perFrameLivenessPassed: antiSpoofStep.frameLivePassed,
+            cameraSource: cameraSource
         )
 
         let response = try await adjudicator.submitProbeFrame(probeFrame)

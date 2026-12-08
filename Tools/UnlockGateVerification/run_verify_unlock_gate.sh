@@ -32,12 +32,22 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Tutorial/TutorialLayoutConstants.swift" \
     "$ROOT/RecognizeMe/Tutorial/TutorialStrings.swift" \
     "$ROOT/RecognizeMe/Capture/CaptureModels.swift" \
+    "$ROOT/RecognizeMe/Capture/SoundEffectPlayer.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/AmbientLightSensorReader.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureTypes.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FaceCropExtractor.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FeedbackArbiter.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/PoseBucketClassifier.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/PoseBucketStore.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FaceCapturePipelineWorker.swift" \
+    "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureEngine.swift" \
     "$ROOT/RecognizeMe/Tutorial/CAPackageBridge.swift" \
+    "$ROOT/RecognizeMe/Notch/CaptureRingAndCheckmarkView.swift" \
+    "$ROOT/RecognizeMe/Notch/NotchCaptureView.swift" \
+    "$ROOT/RecognizeMe/Notch/NotchPanelController.swift" \
     "$ROOT/RecognizeMe/Notch/NotchPanelShape.swift" \
     "$ROOT/RecognizeMe/Notch/NotchScreenGeometry.swift" \
+    "$ROOT/RecognizeMe/Capture/CaptureCoordinator.swift" \
     "$ROOT/RecognizeMe/LockScreen/BiometricCarouselTiming.swift" \
     "$ROOT/RecognizeMe/LockScreen/LAUIBreathingEngine.swift" \
     "$ROOT/RecognizeMe/LockScreen/LAUIShakeAnimationBuilder.swift" \
@@ -80,8 +90,9 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Agent/LockScreenPasswordInjector.swift" \
     "$ROOT/RecognizeMe/Agent/LockScreenUnlockAgent.swift" \
     "$ROOT/Tools/SharedTestSupport/InMemoryTestKeyStore.swift" \
+    "$ROOT/Tools/SharedTestSupport/InMemoryKeychainBackend.swift" \
     "$ROOT/Tools/UnlockGateVerification/verify_unlock_gate.swift" \
     -o "$BIN"
 
-echo "==> Running T1-T23 unlock-gate, reauth-clock, startup-policy & keychain verification suite..."
+echo "==> Running T1-T25 unlock-gate, reauth-clock, startup-policy, keychain & external-camera verification suite..."
 "$BIN"

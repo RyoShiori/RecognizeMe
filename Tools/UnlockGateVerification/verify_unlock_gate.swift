@@ -1996,6 +1996,7 @@ private struct UnlockGateVerificationRunner {
                     initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 2700.0),
                     preserveConfigurationLimits: true,
                     pipelineRuntime: runtime,
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
                     sessionMonitor: fakeMonitor,
                     legacyKeychainMigrationHandler: {
                         migrationGate.markEnteredAndBlock()
@@ -2080,6 +2081,7 @@ private struct UnlockGateVerificationRunner {
                     initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
                     preserveConfigurationLimits: true,
                     pipelineRuntime: RecognitionPipelineRuntime(adjudicator: failMigAdj),
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
                     sessionMonitor: LockScreenSessionMonitor(
                         deferInitialQuery: true,
                         sessionLockedProvider: { false },
@@ -2184,6 +2186,7 @@ private struct UnlockGateVerificationRunner {
                     initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 2700.0),
                     preserveConfigurationLimits: true,
                     pipelineRuntime: RecognitionPipelineRuntime(adjudicator: restartAdj),
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
                     sessionMonitor: LockScreenSessionMonitor(
                         deferInitialQuery: true,
                         sessionLockedProvider: { false },
@@ -2245,165 +2248,8 @@ private struct UnlockGateVerificationRunner {
 
             // ---------------------------------------------------------------------
             // T22 & T23: Explicit One-Time Legacy Keychain Migration & Pure Read-Only `--status` Path
+            // (Uses shared `Tools/SharedTestSupport/InMemoryKeychainBackend.swift` — zero real Keychain I/O)
             // ---------------------------------------------------------------------
-            nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @unchecked Sendable {
-                struct Key: Hashable, Equatable {
-                    let service: String
-                    let account: String
-                }
-                struct StoredItem: Equatable {
-                    let data: Data
-                    let label: String
-                }
-                struct Snapshot: Equatable {
-                    let dpItems: [Key: StoredItem]
-                    let legacyItems: [Key: StoredItem]
-                }
-
-                private let lock = NSLock()
-                private var dpItems: [Key: StoredItem] = [:]
-                private var legacyItems: [Key: StoredItem] = [:]
-
-                var simulateMissingEntitlement: Bool = false
-                var failDPUpsert: Bool = false
-                var failDPLoad: Bool = false
-                var corruptDPVerifyRead: Bool = false
-                var failLegacyDelete: Bool = false
-
-                private var _dpLoadCount = 0
-                private var _legacyLoadCount = 0
-                private var _dpExistsCount = 0
-                private var _legacyExistsCount = 0
-                private var _dpUpsertCount = 0
-                private var _legacyUpsertCount = 0
-                private var _dpDeleteCount = 0
-                private var _legacyDeleteCount = 0
-                private var _listAccountsCount = 0
-
-                var totalWriteOps: Int {
-                    lock.withLock { _dpUpsertCount + _legacyUpsertCount + _dpDeleteCount + _legacyDeleteCount }
-                }
-                var totalReadOps: Int {
-                    lock.withLock { _dpLoadCount + _legacyLoadCount + _dpExistsCount + _legacyExistsCount + _listAccountsCount }
-                }
-                var totalOps: Int {
-                    totalWriteOps + totalReadOps
-                }
-
-                func seed(service: String, account: String, data: Data, label: String, dataProtection: Bool) {
-                    lock.withLock {
-                        let key = Key(service: service, account: account)
-                        if dataProtection {
-                            dpItems[key] = StoredItem(data: data, label: label)
-                        } else {
-                            legacyItems[key] = StoredItem(data: data, label: label)
-                        }
-                    }
-                }
-
-                func snapshot() -> Snapshot {
-                    lock.withLock { Snapshot(dpItems: dpItems, legacyItems: legacyItems) }
-                }
-
-                func resetCounters() {
-                    lock.withLock {
-                        _dpLoadCount = 0
-                        _legacyLoadCount = 0
-                        _dpExistsCount = 0
-                        _legacyExistsCount = 0
-                        _dpUpsertCount = 0
-                        _legacyUpsertCount = 0
-                        _dpDeleteCount = 0
-                        _legacyDeleteCount = 0
-                        _listAccountsCount = 0
-                    }
-                }
-
-                func loadData(service: String, account: String, dataProtection: Bool) -> (status: OSStatus, data: Data?) {
-                    lock.withLock {
-                        if dataProtection {
-                            _dpLoadCount += 1
-                            if simulateMissingEntitlement { return (errSecMissingEntitlement, nil) }
-                            if failDPLoad { return (errSecAuthFailed, nil) }
-                            guard let item = dpItems[Key(service: service, account: account)] else {
-                                return (errSecItemNotFound, nil)
-                            }
-                            if corruptDPVerifyRead {
-                                return (errSecSuccess, Data("CORRUPTED".utf8))
-                            }
-                            return (errSecSuccess, item.data)
-                        } else {
-                            _legacyLoadCount += 1
-                            guard let item = legacyItems[Key(service: service, account: account)] else {
-                                return (errSecItemNotFound, nil)
-                            }
-                            return (errSecSuccess, item.data)
-                        }
-                    }
-                }
-
-                func exists(service: String, account: String, dataProtection: Bool) -> OSStatus {
-                    lock.withLock {
-                        if dataProtection {
-                            _dpExistsCount += 1
-                            if simulateMissingEntitlement { return errSecMissingEntitlement }
-                            return dpItems[Key(service: service, account: account)] != nil ? errSecSuccess : errSecItemNotFound
-                        } else {
-                            _legacyExistsCount += 1
-                            return legacyItems[Key(service: service, account: account)] != nil ? errSecSuccess : errSecItemNotFound
-                        }
-                    }
-                }
-
-                func upsert(service: String, account: String, data: Data, label: String, dataProtection: Bool) -> OSStatus {
-                    lock.withLock {
-                        if dataProtection {
-                            _dpUpsertCount += 1
-                            if simulateMissingEntitlement { return errSecMissingEntitlement }
-                            if failDPUpsert { return errSecAuthFailed }
-                            dpItems[Key(service: service, account: account)] = StoredItem(data: data, label: label)
-                            return errSecSuccess
-                        } else {
-                            _legacyUpsertCount += 1
-                            legacyItems[Key(service: service, account: account)] = StoredItem(data: data, label: label)
-                            return errSecSuccess
-                        }
-                    }
-                }
-
-                func delete(service: String, account: String, dataProtection: Bool) -> OSStatus {
-                    lock.withLock {
-                        if dataProtection {
-                            _dpDeleteCount += 1
-                            if simulateMissingEntitlement { return errSecMissingEntitlement }
-                            return dpItems.removeValue(forKey: Key(service: service, account: account)) != nil
-                                ? errSecSuccess
-                                : errSecItemNotFound
-                        } else {
-                            _legacyDeleteCount += 1
-                            if failLegacyDelete { return errSecAuthFailed }
-                            return legacyItems.removeValue(forKey: Key(service: service, account: account)) != nil
-                                ? errSecSuccess
-                                : errSecItemNotFound
-                        }
-                    }
-                }
-
-                func listAccounts(service: String, dataProtection: Bool) -> (status: OSStatus, entries: [RecognizeMeKeychainAccountEntry]) {
-                    lock.withLock {
-                        _listAccountsCount += 1
-                        if dataProtection && simulateMissingEntitlement {
-                            return (errSecMissingEntitlement, [])
-                        }
-                        let map = dataProtection ? dpItems : legacyItems
-                        let entries = map
-                            .filter { $0.key.service == service }
-                            .sorted { $0.key.account < $1.key.account }
-                            .map { RecognizeMeKeychainAccountEntry(account: $0.key.account, label: $0.value.label) }
-                        return (errSecSuccess, entries)
-                    }
-                }
-            }
 
             // T22: Explicit one-time legacy Keychain migration, pure read-only load(), and fail-closed migration rollback.
             do {
@@ -2890,6 +2736,324 @@ private struct UnlockGateVerificationRunner {
                         && guiStateAfterStatus == .ready(enrolledUserCount: 1)
                         && guiRemAfterStatus == 2100.0,
                     "writes=\(writeOpsDuringStatus) snapEq=\(snapshotAfter == snapshotBefore) filesEq=\(filesAfter == filesBefore) roBlocked=\(allROMutatorsBlocked) sameGUI=\(summarySameGUI.readinessState) ssh=\(summarySSHTokenNil.readinessState) diffAudit=\(summaryDiffAudit.readinessState) guiAfter=\(guiStateAfterStatus)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T24 (Item 13): Unlocked External Camera Approval Revocation Writes
+            //   Sanitized Audit Event to `agent-events.jsonl` (Zero Real Keychain)
+            // ---------------------------------------------------------------------
+            do {
+                let auditTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-ext-revoke-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: auditTmp) }
+                let eventLogURL = auditTmp.appendingPathComponent("agent-events.jsonl")
+
+                let mockApprovalKC = InMemoryKeychainBackend()
+                let mockApprovalStore = ExternalCameraApprovalStore(keychainBackend: mockApprovalKC)
+                let seededIdentity = CameraDeviceIdentity(
+                    uniqueID: "RAW-USB-SERIAL-SECRET-998877",
+                    localizedName: "Logitech C920",
+                    manufacturer: "Logitech",
+                    modelID: "UVC Camera C920",
+                    source: .external
+                )
+                let seededRecord = ExternalCameraApprovalRecord(identity: seededIdentity)
+                try! mockApprovalStore.save(seededRecord)
+
+                let revokeAdj = UnlockAdjudicator(
+                    templateVault: tVault,
+                    escrowVault: eVault,
+                    calibrator: cal,
+                    lockoutStore: InMemoryLockoutStore(),
+                    reauthPolicy: .disabled,
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-EXT|audit:901" }
+                )
+                let revokeAgent = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        maxFailedAttempts: 5,
+                        attemptTimeoutSeconds: 120.0,
+                        reauthTimeoutSeconds: 0.0,
+                        eventLogURL: eventLogURL
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
+                    preserveConfigurationLimits: true,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: revokeAdj),
+                    externalCameraApprovalStore: mockApprovalStore,
+                    sessionMonitor: LockScreenSessionMonitor(
+                        deferInitialQuery: true,
+                        sessionLockedProvider: { false },
+                        lockUIShowingProvider: { false },
+                        screenSaverRunningProvider: { false }
+                    ),
+                    legacyKeychainMigrationHandler: { .alreadyCompleted }
+                )
+
+                await revokeAgent.refreshReadinessState()
+                let loadedBeforeRevoke = (revokeAgent.externalCameraApprovalRecord == seededRecord)
+                let revokeOK = await revokeAgent.revokeExternalCameraApproval()
+                let clearedInMemory = (revokeAgent.externalCameraApprovalRecord == nil)
+                let clearedInMockKC = ((try? mockApprovalStore.load()) == nil)
+
+                // Wait briefly for asynchronous JSONL appender queue flush.
+                var logText = ""
+                for _ in 0..<40 {
+                    if let content = try? String(contentsOf: eventLogURL, encoding: .utf8),
+                       content.contains("external_camera_approval_revoked") {
+                        logText = content
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+
+                let hasRevokeEvent = logText.contains("\"event\":\"external_camera_approval_revoked\"")
+                let hasUnlockedNoYield = logText.contains("state=unlocked yielded=false")
+                let hasSanitizedMeta = logText.contains("revokedModelID=\(seededRecord.sanitizedModelID)")
+                    && logText.contains("revokedUidHash=\(seededRecord.uniqueIDAuditHash)")
+                let noRawUIDLeak = !logText.contains(seededIdentity.uniqueID)
+                let noFalseSourceExternal = !logText.contains("source=external")
+
+                check(
+                    "T24 Unlocked External Camera Revocation Writes Sanitized Audit Event to agent-events.jsonl",
+                    loadedBeforeRevoke
+                        && revokeOK
+                        && clearedInMemory
+                        && clearedInMockKC
+                        && hasRevokeEvent
+                        && hasUnlockedNoYield
+                        && hasSanitizedMeta
+                        && noRawUIDLeak
+                        && noFalseSourceExternal,
+                    "loaded=\(loadedBeforeRevoke) ok=\(revokeOK) cleared=(\(clearedInMemory),\(clearedInMockKC)) event=\(hasRevokeEvent) unlocked=\(hasUnlockedNoYield) meta=\(hasSanitizedMeta) noRawUID=\(noRawUIDLeak) noFalseExt=\(noFalseSourceExternal)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T25 (Items 5, 7, 9, 11, 17): Real `CaptureCoordinator` External Camera
+            //   Fewer-Angles Approval Persistence, Keychain Failure Template Rollback,
+            //   and Confirmation Disconnect -> `.noCameraDetected` Without 470 ms Wait
+            // ---------------------------------------------------------------------
+            do {
+                nonisolated final class StubEnrollmentConsumer: FaceEnrollmentSampleConsumer, Sendable {
+                    func consumeEnrollmentBatch(_ batch: EnrollmentSampleBatch) async -> Bool {
+                        true
+                    }
+                }
+                let coordTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-coord-ext-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: coordTmp) }
+
+                let coordVault = TemplateVault(
+                    vaultDirectoryURL: coordTmp.appendingPathComponent("vault", isDirectory: true),
+                    keychainService: "ryo.RecognizeMe.test.coord.vault",
+                    keyStore: InMemoryTestKeyStore()
+                )
+                let coordKeychain = InMemoryKeychainBackend()
+                let coordEscrow = EscrowSecretVault(
+                    service: "ryo.RecognizeMe.test.coord.escrow",
+                    account: "escrow",
+                    keychainBackend: coordKeychain
+                )
+                try! coordEscrow.storeSecret(Data("coord-pw".utf8))
+                let coordAdj = UnlockAdjudicator(
+                    templateVault: coordVault,
+                    escrowVault: coordEscrow,
+                    calibrator: cal,
+                    lockoutStore: InMemoryLockoutStore(),
+                    reauthPolicy: .disabled,
+                    nowProvider: { clock.now() },
+                    monotonicNowProvider: { clock.monotonicNow() },
+                    loginSessionTokenProvider: { "boot:BOOT-COORD|audit:902" }
+                )
+                let coordRuntime = RecognitionPipelineRuntime(adjudicator: coordAdj)
+                let extIdentity = CameraDeviceIdentity(
+                    uniqueID: "USB-FEWER-ANGLES-01",
+                    localizedName: "Elgato Facecam",
+                    manufacturer: "Corsair",
+                    modelID: "Elgato Facecam MK.2",
+                    source: .external
+                )
+
+                // 25a (Item 5 & Item 17): 60 s cardinal timeout -> Continue with Fewer Angles -> Keychain approval persisted + direct refresh callback.
+                let fewerAnglesKC = InMemoryKeychainBackend()
+                let fewerAnglesStore = ExternalCameraApprovalStore(keychainBackend: fewerAnglesKC)
+                var refreshCallbacks = 0
+                let stubConsumer = StubEnrollmentConsumer()
+                let engine = FaceCaptureEngine(configuration: .defaultMac, sampleConsumer: stubConsumer)
+                let coordinator = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: fewerAnglesStore,
+                    sampleConsumer: stubConsumer,
+                    captureEngine: engine,
+                    onStatusRefreshNeeded: {
+                        refreshCallbacks += 1
+                    }
+                )
+                let runID = coordinator.activeRunID
+                let confirmTask = Task { @MainActor in
+                    await coordinator.confirmExternalCameraUse(extIdentity)
+                }
+                await Task.yield()
+                coordinator.approveExternalCameraUse()
+                let confirmResult = await confirmTask.value
+                coordinator.handleEngineEvent(.cameraSelected(extIdentity), runID: runID)
+                coordinator.handleEngineEvent(
+                    .cardinalTimeoutReached(collectedSampleCount: 10, filledCardinalCount: 2),
+                    runID: runID
+                )
+                await Task.yield()
+                let consentSurvivedTimeout = (coordinator.externalCameraConsentFlow.approvalIdentity(enrollmentSucceeded: true) == extIdentity)
+                let reachedTimeoutStep = (coordinator.step == .cardinalTimeout)
+
+                // Click "Continue with Fewer Angles": triggers `engine.forceComplete()` -> `.enrollmentCompleted(usedFewerAngles: true)` -> saves approval!
+                coordinator.continueWithFewerAngles()
+                var persistedAfterFewerAngles: ExternalCameraApprovalRecord? = nil
+                for _ in 0..<60 {
+                    if let rec = try? fewerAnglesStore.load() {
+                        persistedAfterFewerAngles = rec
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let fewerAnglesOK = confirmResult
+                    && consentSurvivedTimeout
+                    && reachedTimeoutStep
+                    && persistedAfterFewerAngles?.matchIdentity == extIdentity.matchIdentity
+                    && refreshCallbacks >= 1
+                coordinator.shutdown()
+
+                // 25b (Items 7 & 9): Confirmation disconnect lands immediately on `.failed(.noCameraDetected)` without 470 ms notch retract wait.
+                let discStore = ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend())
+                let discCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: discStore,
+                    sampleConsumer: stubConsumer
+                )
+                let discRunID = discCoord.activeRunID
+                let discConfirmTask = Task { @MainActor in
+                    await discCoord.confirmExternalCameraUse(extIdentity)
+                }
+                await Task.yield()
+                let tBeforeDisconnect = CACurrentMediaTime()
+                discCoord.handleEngineEvent(.externalCameraDisconnected, runID: discRunID)
+                let disconnectElapsedMs = (CACurrentMediaTime() - tBeforeDisconnect) * 1000.0
+                let discAccepted = await discConfirmTask.value
+                let disconnectOK = (!discAccepted
+                    && discCoord.step == .failed(.noCameraDetected)
+                    && disconnectElapsedMs < 100.0
+                    && ((try? discStore.load()) == nil))
+                discCoord.shutdown()
+
+                // 25c (Item 11): Keychain approval write failure rolls back BOTH new enrollment AND replacement enrollment.
+                let failKC = InMemoryKeychainBackend()
+                failKC.failDPUpsert = true
+                let failStore = ExternalCameraApprovalStore(keychainBackend: failKC)
+                let failCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: failStore,
+                    sampleConsumer: stubConsumer
+                )
+                let freshUserID = UUID()
+                let vecNew = (0..<512).map { $0 == 1 ? Float(1.0) : Float(0.0) }
+                _ = try! await coordAdj.registerEnrolledTemplate(
+                    userID: freshUserID,
+                    samples: [EnrollmentFeatureSample(direction: .center, embedding: vecNew, rawQualityScore: 0.9, captureQuality: 0.9, detectionConfidence: 0.98)],
+                    providerID: "test",
+                    usedFewerAngles: false
+                )
+                let failRunID = failCoord.activeRunID
+                let failConfirmTask = Task { @MainActor in
+                    await failCoord.confirmExternalCameraUse(extIdentity)
+                }
+                await Task.yield()
+                failCoord.approveExternalCameraUse()
+                _ = await failConfirmTask.value
+                failCoord.handleEngineEvent(.cameraSelected(extIdentity), runID: failRunID)
+                let freshBatch = EnrollmentSampleBatch(
+                    enrollmentID: freshUserID,
+                    createdAt: Date(),
+                    usedFewerAngles: false,
+                    configurationDisplayAngle: 15.0,
+                    effectivePitchOffsetDegrees: -6.5,
+                    samplesByDirection: [:]
+                )
+                failCoord.handleEngineEvent(.enrollmentCompleted(freshBatch), runID: failRunID)
+                for _ in 0..<60 {
+                    if failCoord.step == .failed(.sessionInterrupted) { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let usersAfterFreshRollback = await coordAdj.enrolledUserIDs()
+                let freshRollbackOK = (failCoord.step == .failed(.sessionInterrupted)
+                    && usersAfterFreshRollback.isEmpty
+                    && ((try? failStore.load()) == nil))
+                failCoord.shutdown()
+
+                // Replacement enrollment rollback preserves the prior enrolled template bit-for-bit!
+                let existingID = UUID()
+                let vecOrig = (0..<512).map { $0 == 2 ? Float(1.0) : Float(0.0) }
+                let vecReplacement = (0..<512).map { $0 == 3 ? Float(1.0) : Float(0.0) }
+                _ = try! await coordAdj.registerEnrolledTemplate(
+                    userID: existingID,
+                    samples: [EnrollmentFeatureSample(direction: .center, embedding: vecOrig, rawQualityScore: 0.9, captureQuality: 0.9, detectionConfidence: 0.98)],
+                    providerID: "test",
+                    usedFewerAngles: false
+                )
+                await coordAdj.commitEnrolledTemplate(userID: existingID)
+                let origDigest = await coordAdj.staticTemplateBitwiseDigestHex(userID: existingID)
+
+                let replaceCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: coordRuntime,
+                    externalCameraApprovalStore: failStore,
+                    sampleConsumer: stubConsumer,
+                    initialTarget: .replace(userID: existingID, role: .primary)
+                )
+                _ = try! await coordAdj.registerEnrolledTemplate(
+                    userID: existingID,
+                    samples: [EnrollmentFeatureSample(direction: .center, embedding: vecReplacement, rawQualityScore: 0.9, captureQuality: 0.9, detectionConfidence: 0.98)],
+                    providerID: "test",
+                    usedFewerAngles: false
+                )
+                let repRunID = replaceCoord.activeRunID
+                let repConfirmTask = Task { @MainActor in
+                    await replaceCoord.confirmExternalCameraUse(extIdentity)
+                }
+                await Task.yield()
+                replaceCoord.approveExternalCameraUse()
+                _ = await repConfirmTask.value
+                replaceCoord.handleEngineEvent(.cameraSelected(extIdentity), runID: repRunID)
+                let repBatch = EnrollmentSampleBatch(
+                    enrollmentID: UUID(),
+                    createdAt: Date(),
+                    usedFewerAngles: false,
+                    configurationDisplayAngle: 15.0,
+                    effectivePitchOffsetDegrees: -6.5,
+                    samplesByDirection: [:]
+                )
+                replaceCoord.handleEngineEvent(.enrollmentCompleted(repBatch), runID: repRunID)
+                for _ in 0..<60 {
+                    if replaceCoord.step == .failed(.sessionInterrupted) { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                let digestAfterReplaceRollback = await coordAdj.staticTemplateBitwiseDigestHex(userID: existingID)
+                let replaceRollbackOK = (replaceCoord.step == .failed(.sessionInterrupted)
+                    && origDigest != nil
+                    && digestAfterReplaceRollback == origDigest)
+                replaceCoord.shutdown()
+
+                check(
+                    "T25 CaptureCoordinator Fewer-Angles Approval Persistence, Disconnect (.noCameraDetected, <100ms), & Keychain Failure Template Rollback",
+                    fewerAnglesOK && disconnectOK && freshRollbackOK && replaceRollbackOK,
+                    "fewerAngles=\(fewerAnglesOK) (survivedTimeout=\(consentSurvivedTimeout),refresh=\(refreshCallbacks)) disconnect=\(disconnectOK) (ms=\(String(format: "%.1f", disconnectElapsedMs))) freshRollback=\(freshRollbackOK) replaceRollback=\(replaceRollbackOK)"
                 )
             }
         }

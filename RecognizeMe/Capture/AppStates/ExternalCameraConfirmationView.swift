@@ -13,29 +13,38 @@ struct ExternalCameraConfirmationView: View {
     let language: AppLocaleOverride?
     let onUseCamera: () -> Void
     let onCancel: () -> Void
+    /// Optional resolved copy overrides used only by standalone layout verification outside `.app` bundles.
+    var titleOverride: String? = nil
+    var messageOverride: String? = nil
+    var securityWarningOverride: String? = nil
+    var useButtonTitleOverride: String? = nil
+    var cancelButtonTitleOverride: String? = nil
+
+    private static let horizontalPadding: CGFloat = 36.0
+    private static let sectionSpacing: CGFloat = 12.0
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView(.vertical) {
                 VStack(spacing: 0) {
                     Image(systemName: "camera.fill")
-                        .font(.system(size: 72, weight: .regular))
+                        .font(.system(size: 40, weight: .regular))
                         .foregroundStyle(Color(nsColor: .labelColor))
                         .frame(maxWidth: .infinity)
-                        .frame(height: TutorialLayoutConstants.iconContainerHeight)
-                        .padding(.top, TutorialLayoutConstants.iconPaddingTop)
-                        .padding(.bottom, TutorialLayoutConstants.iconPaddingBottom)
+                        .frame(height: 52)
+                        .padding(.top, 24)
+                        .padding(.bottom, 10)
                         .accessibilityHidden(true)
 
-                    Text(CaptureStrings.externalCameraConfirmationTitle(language: language))
+                    Text(titleOverride ?? CaptureStrings.externalCameraConfirmationTitle(language: language))
                         .font(.system(size: TutorialLayoutConstants.titleFontSize, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .labelColor))
                         .accessibilityAddTraits(.isHeader)
 
                     if let identity {
-                        VStack(spacing: 3) {
+                        VStack(spacing: 2) {
                             Text(identity.localizedName)
-                                .font(.system(size: TutorialLayoutConstants.messageFontSize, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(Color(nsColor: .labelColor))
                             if let manufacturer = identity.manufacturer,
                                manufacturer != identity.localizedName {
@@ -51,43 +60,71 @@ struct ExternalCameraConfirmationView: View {
                                     .foregroundStyle(Color.secondary)
                             }
                         }
-                        .padding(.top, TutorialLayoutConstants.titleMessageSpacing)
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.25))
+                        )
+                        .padding(.top, Self.sectionSpacing)
                         .textSelection(.enabled)
                     }
 
-                    Text(CaptureStrings.externalCameraConfirmationMessage(language: language))
-                        .font(.system(size: TutorialLayoutConstants.messageFontSize, weight: .regular))
-                        .foregroundStyle(Color(nsColor: .gray))
-                        .padding(.top, TutorialLayoutConstants.titleMessageSpacing)
-
-                    Text(CaptureStrings.externalCameraSecurityWarning(language: language))
-                        .font(.system(size: TutorialLayoutConstants.messageFontSize, weight: .medium))
+                    Text(messageOverride ?? CaptureStrings.externalCameraConfirmationMessage(language: language))
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .padding(.top, TutorialLayoutConstants.titleMessageSpacing)
+                        .padding(.top, Self.sectionSpacing)
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+
+                        Text(securityWarningOverride ?? CaptureStrings.externalCameraSecurityWarning(language: language))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.orange.opacity(0.11))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+                    )
+                    .padding(.top, Self.sectionSpacing)
+                    .padding(.bottom, 8)
                 }
                 .dynamicTypeSize(...TutorialLayoutConstants.maxDynamicTypeSize)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, TutorialLayoutConstants.standardHorizontalPadding)
+                .padding(.horizontal, Self.horizontalPadding)
             }
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.visible)
 
-            VStack(alignment: .center, spacing: TutorialLayoutConstants.buttonsVerticalSpacing) {
+            VStack(alignment: .center, spacing: 12) {
                 FullWidthPillButton(
-                    title: CaptureStrings.externalCameraUseButton(language: language),
+                    title: useButtonTitleOverride ?? CaptureStrings.externalCameraUseButton(language: language),
                     isProminent: true,
                     action: onUseCamera
                 )
 
                 FullWidthPillButton(
-                    title: CaptureStrings.externalCameraCancelButton(language: language),
+                    title: cancelButtonTitleOverride ?? CaptureStrings.externalCameraCancelButton(language: language),
                     isProminent: false,
                     action: onCancel
                 )
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, TutorialLayoutConstants.buttonsTopPadding)
+            .padding(.top, 16)
             .padding(.horizontal, TutorialLayoutConstants.standardHorizontalPadding)
             .padding(.bottom, TutorialLayoutConstants.splitLayoutBottomPadding)
         }

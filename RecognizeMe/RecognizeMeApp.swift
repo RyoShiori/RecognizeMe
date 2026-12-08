@@ -554,7 +554,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let coordinator = CaptureCoordinator(
             initialStep: .tutorial(ContentView.resolveInitialTutorialPage()),
             language: ContentView.resolveEnvironmentLanguage(),
-            pipelineRuntime: runtime
+            pipelineRuntime: runtime,
+            onStatusRefreshNeeded: { [weak self] in
+                guard let agent = self?.agent else { return }
+                Task { await agent.refreshReadinessState(forcePublish: true) }
+            }
         )
         self.captureCoordinator = coordinator
         return coordinator

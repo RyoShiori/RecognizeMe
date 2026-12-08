@@ -654,15 +654,23 @@ final class PrefPaneViewModel {
                     try? await Task.sleep(for: .milliseconds(200))
                 }
                 guard !Task.isCancelled else { return }
-                let delivered = await RecognizeMeIPC.sendCommandAndWait(
+                let result = await RecognizeMeIPC.sendCommandAndWaitResult(
                     command,
                     timeoutSeconds: retryUntilConnected ? 0.6 : 2.0
                 )
-                if delivered {
+                switch result {
+                case .ok:
                     guard self.isActive else { return }
                     self.statusBannerMessage = nil
                     self.refreshNow()
                     return
+                case .serverError, .denied:
+                    if self.isActive {
+                        self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+                    }
+                    return
+                case .connectionFailed:
+                    break
                 }
             }
             if self.isActive {

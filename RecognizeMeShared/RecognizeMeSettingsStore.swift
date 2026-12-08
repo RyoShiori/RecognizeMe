@@ -491,23 +491,50 @@ nonisolated enum RecognizeMeIPC {
             timeoutSeconds: timeoutSeconds
         )
     }
+
+    /// Sends an authenticated control command and returns a detailed outcome distinguishing
+    /// connection failures from explicit server rejections (`err` / `denied`).
+    @discardableResult
+    static func sendCommandAndWaitResult(
+        _ command: Command,
+        extra: [String: String] = [:],
+        timeoutSeconds: TimeInterval = 2.5
+    ) async -> RecognizeMeIPCResult {
+        await RecognizeMeCommandClient.sendAndWaitDetailed(
+            command: command.rawValue,
+            extra: extra,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
 }
 
 // MARK: - Atomic Settings & Status Store
 
+private nonisolated struct RecognizeMeSettingsDecodeEnvelope: Decodable {
+    let settings: RecognizeMeSettings
+    let hadLegacyExternalCameraApproval: Bool
+
+    private enum LegacyKey: String, CodingKey {
+        case approvedExternalCameraID
+    }
+
+    init(from decoder: Decoder) throws {
+        self.settings = try RecognizeMeSettings(from: decoder)
+        let legacyContainer = try decoder.container(keyedBy: LegacyKey.self)
+        self.hadLegacyExternalCameraApproval = legacyContainer.contains(.approvedExternalCameraID)
+    }
+}
+
 nonisolated enum RecognizeMeSettingsStore {
     static func loadSettings() -> RecognizeMeSettings {
         let url = RecognizeMeSharedPaths.settingsFileURL
-        guard let data = try? Data(contentsOf: url) else {
+        guard let data = try? Data(contentsOf: url),
+              let envelope = try? JSONDecoder().decode(RecognizeMeSettingsDecodeEnvelope.self, from: data) else {
             return RecognizeMeSettings()
         }
-        let legacyApprovalPresent = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?
-            .keys.contains("approvedExternalCameraID") == true
-        guard var decoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: data) else {
-            return RecognizeMeSettings()
-        }
+        var decoded = envelope.settings
         decoded.sanitize()
-        if legacyApprovalPresent, !saveSettings(decoded, notify: false) {
+        if envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, notify: false) {
             NSLog("RecognizeMe: failed to remove legacy external camera approval from settings.json")
         }
         return decoded

@@ -49,6 +49,7 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/TemplateEvolutionAlgorithms.swift" \
     "$ROOT/RecognizeMe/Pipeline/Adjudication/UnlockAdjudicator.swift" \
     "$ROOT/Tools/SharedTestSupport/InMemoryTestKeyStore.swift" \
+    "$ROOT/Tools/SharedTestSupport/InMemoryKeychainBackend.swift" \
     "$ROOT/Tools/TemplateEvolutionVerification/verify_evolution.swift" \
     -o "$BIN"
 

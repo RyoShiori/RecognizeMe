@@ -51,6 +51,7 @@ final class FaceCaptureEngine {
     private let videoQueue = DispatchQueue(label: "ryo.RecognizeMe.videoPipeline", qos: .userInitiated)
 
     private var runtimeErrorObserver: NSObjectProtocol?
+    private var deviceDisconnectedObserver: NSObjectProtocol?
     private var overallTimeoutTask: Task<Void, Never>?
     private var cardinalTimeoutTask: Task<Void, Never>?
     private var isActiveEnrollment = false
@@ -82,8 +83,8 @@ final class FaceCaptureEngine {
     /// shared 1080p `AVCaptureSession` + `AVCaptureVideoPreviewLayer` off `@MainActor`, starts
     /// Vision face/pose/quality/bucket ingestion, and starts the 120 s overall enrollment timer.
     func start(
-        approvedExternalCameraID: String? = nil,
-        confirmExternalCamera: (@MainActor (AVCaptureDevice) async -> Bool)? = nil
+        approvedExternalCamera: ExternalCameraMatchIdentity? = nil,
+        confirmExternalCamera: (@MainActor (CameraDeviceIdentity) async -> Bool)? = nil
     ) async {
         stop(clearRetainedSamples: true)
 
@@ -99,16 +100,17 @@ final class FaceCaptureEngine {
             return
         }
 
-        // 2. Prefer the built-in camera. External cameras require an explicit user decision unless
-        //    this exact device was approved previously for lock-screen authentication.
+        // 2. Prefer built-in Mac camera, then Apple first-party external display cameras (no extra consent).
+        //    Third-party physical external cameras require explicit user consent unless this exact device
+        //    (matching uniqueID, modelID, and manufacturer) was previously approved.
+        //    All CMIO device metadata extraction runs strictly off `@MainActor` on `sessionQueue`.
         let genBox = self.generationBox
-        let cameraCandidates = await withCheckedContinuation { continuation in
+        let cameraCandidates: EnrollmentCameraCandidates<EngineCameraDeviceBox> = await withCheckedContinuation { continuation in
             sessionQueue.async {
-                let builtIn = CameraDeviceSelector.selectBuiltInCamera()
-                let external = builtIn == nil
-                    ? CameraDeviceSelector.selectExternalCamera(preferredUniqueID: approvedExternalCameraID)
-                    : nil
-                continuation.resume(returning: EngineCameraCandidatesBox(builtIn: builtIn, external: external))
+                let candidates = Self.discoverEnrollmentCandidatesOffMain(
+                    preferredExternalApproval: approvedExternalCamera
+                )
+                continuation.resume(returning: candidates)
             }
         }
         guard generationBox.current() == startGen, !Task.isCancelled else {
@@ -129,8 +131,14 @@ final class FaceCaptureEngine {
                         self.emit(.externalCameraDisconnected)
                     }
                 }
-                let accepted = await confirmExternalCamera(candidate.device)
-                NotificationCenter.default.removeObserver(disconnectObserver)
+                defer {
+                    NotificationCenter.default.removeObserver(disconnectObserver)
+                }
+                guard candidate.device.isConnected else {
+                    self.emit(.externalCameraDisconnected)
+                    return false
+                }
+                let accepted = await confirmExternalCamera(candidate.identity)
                 guard self.generationBox.current() == startGen, !Task.isCancelled else {
                     return false
                 }
@@ -142,26 +150,17 @@ final class FaceCaptureEngine {
 
         let selectionQueue = sessionQueue
         let selection = await EnrollmentCameraSelectionFlow.resolve(
-            candidates: EnrollmentCameraCandidates(
-                builtIn: cameraCandidates.builtIn.map { EngineCameraDeviceBox(device: $0) },
-                external: cameraCandidates.external.map { EngineCameraDeviceBox(device: $0) }
-            ),
-            approvedExternalUniqueID: approvedExternalCameraID,
-            uniqueID: { $0.device.uniqueID },
+            candidates: cameraCandidates,
+            approvedExternalCamera: approvedExternalCamera,
+            matchIdentity: { $0.identity.matchIdentity },
             confirmExternal: confirmExternal,
-            revalidate: { requestedUniqueID in
+            revalidate: { requestedIdentity in
                 await withCheckedContinuation { continuation in
                     selectionQueue.async {
-                        let builtIn = CameraDeviceSelector.selectBuiltInCamera()
-                        let external = builtIn == nil
-                            ? CameraDeviceSelector.selectExternalCamera(preferredUniqueID: requestedUniqueID)
-                            : nil
-                        continuation.resume(
-                            returning: EnrollmentCameraCandidates(
-                                builtIn: builtIn.map { EngineCameraDeviceBox(device: $0) },
-                                external: external.map { EngineCameraDeviceBox(device: $0) }
-                            )
+                        let current = Self.discoverEnrollmentCandidatesOffMain(
+                            preferredExternalApproval: requestedIdentity
                         )
+                        continuation.resume(returning: current)
                     }
                 }
             }
@@ -171,14 +170,14 @@ final class FaceCaptureEngine {
         }
 
         let selectedCamera: EngineCameraDeviceBox
-        let selectedExternalCameraID: String?
+        let selectedExternalMatchIdentity: ExternalCameraMatchIdentity?
         switch selection {
-        case .builtIn(let camera):
+        case .builtIn(let camera), .appleDisplay(let camera):
             selectedCamera = camera
-            selectedExternalCameraID = nil
-        case .external(let camera, let uniqueID):
+            selectedExternalMatchIdentity = nil
+        case .external(let camera, _):
             selectedCamera = camera
-            selectedExternalCameraID = uniqueID
+            selectedExternalMatchIdentity = camera.identity.matchIdentity
         case .cancelled:
             emit(.enrollmentCancelled)
             return
@@ -189,14 +188,7 @@ final class FaceCaptureEngine {
             emit(.enrollmentFailed(.cameraUnavailable))
             return
         }
-        emit(
-            .cameraSelected(
-                CameraDeviceIdentity(
-                    device: selectedCamera.device,
-                    source: selectedCamera.device.deviceType == .builtInWideAngleCamera ? .builtIn : .external
-                )
-            )
-        )
+        emit(.cameraSelected(selectedCamera.identity))
 
         // 3. Construct fresh bucket store + non-isolated Vision pipeline worker and pre-warm Vision.
         let store = PoseBucketStore(configuration: configuration)
@@ -239,13 +231,22 @@ final class FaceCaptureEngine {
 
                 let device = selectedCamera.device
                 let deviceIsUsable: Bool
-                if device.deviceType == .builtInWideAngleCamera {
+                switch selectedCamera.identity.source {
+                case .builtIn:
                     deviceIsUsable = CameraDeviceSelector.isUsableBuiltInCamera(device)
-                } else if let selectedExternalCameraID {
-                    deviceIsUsable = CameraDeviceSelector.isUsableExternalCamera(device)
-                        && device.uniqueID == selectedExternalCameraID
-                } else {
-                    deviceIsUsable = false
+                case .appleDisplay:
+                    deviceIsUsable = CameraDeviceSelector.isUsableAppleDisplayCamera(device)
+                case .external:
+                    if let expectedIdentity = selectedExternalMatchIdentity {
+                        deviceIsUsable = CameraDeviceSelector.isUsableExternalCamera(device)
+                            && expectedIdentity.matches(
+                                uniqueID: device.uniqueID,
+                                modelID: device.modelID,
+                                manufacturer: CameraDeviceSelector.deviceManufacturer(for: device)
+                            )
+                    } else {
+                        deviceIsUsable = false
+                    }
                 }
                 guard deviceIsUsable else {
                     continuation.resume(returning: .failure(.cameraUnavailable))
@@ -354,7 +355,8 @@ final class FaceCaptureEngine {
         emit(.previewLayerReady(configured.previewLayer))
         emit(.targetBucketChanged(.center))
 
-        // 5. Observe runtime session errors.
+        // 5. Observe runtime session errors and mid-capture device disconnect so unplugging an
+        //    external camera fails closed immediately instead of hanging until enrollment timeout.
         runtimeErrorObserver = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification,
             object: configured.session,
@@ -366,29 +368,46 @@ final class FaceCaptureEngine {
                 self.emit(.enrollmentFailed(.sessionInterrupted))
             }
         }
+        deviceDisconnectedObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification,
+            object: selectedCamera.device,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generationBox.current() == startGen, self.isActiveEnrollment else { return }
+                self.stop(clearRetainedSamples: true)
+                self.emit(.enrollmentFailed(.cameraUnavailable))
+            }
+        }
 
         // 6. Start the 120.0 s overall enrollment timeout.
         startOverallTimeoutTimer(generation: startGen)
 
         // 7. Start `AVCaptureSession` off `@MainActor`.
         let sessionBox = EngineSessionBox(session: configured.session)
-        let started: Bool = await withCheckedContinuation { continuation in
+        let startedAndConnected: Bool = await withCheckedContinuation { continuation in
             sessionQueue.async {
                 guard genBox.current() == startGen else {
                     continuation.resume(returning: false)
                     return
                 }
                 sessionBox.session.startRunning()
-                continuation.resume(returning: true)
+                let stillConnected = selectedCamera.device.isConnected && !selectedCamera.device.isSuspended
+                continuation.resume(returning: stillConnected)
             }
         }
 
-        guard started, generationBox.current() == startGen, !Task.isCancelled else {
+        guard generationBox.current() == startGen, !Task.isCancelled else {
             sessionQueue.async {
                 if sessionBox.session.isRunning {
                     sessionBox.session.stopRunning()
                 }
             }
+            return
+        }
+        guard startedAndConnected else {
+            stop(clearRetainedSamples: true)
+            emit(.enrollmentFailed(.cameraUnavailable))
             return
         }
 
@@ -535,6 +554,10 @@ final class FaceCaptureEngine {
             NotificationCenter.default.removeObserver(obs)
             runtimeErrorObserver = nil
         }
+        if let obs = deviceDisconnectedObserver {
+            NotificationCenter.default.removeObserver(obs)
+            deviceDisconnectedObserver = nil
+        }
 
         worker?.invalidate()
         worker = nil
@@ -567,6 +590,38 @@ final class FaceCaptureEngine {
     }
 
     // MARK: - Camera Authorization & Off-Main 1080p Format Selection
+
+    private nonisolated static func discoverEnrollmentCandidatesOffMain(
+        preferredExternalApproval: ExternalCameraMatchIdentity?
+    ) -> EnrollmentCameraCandidates<EngineCameraDeviceBox> {
+        let builtInDevice = CameraDeviceSelector.selectBuiltInCamera()
+        let appleDisplayDevice = builtInDevice == nil
+            ? CameraDeviceSelector.selectAppleDisplayCamera()
+            : nil
+        let externalDevice = (builtInDevice == nil && appleDisplayDevice == nil)
+            ? CameraDeviceSelector.selectExternalCamera(preferredApproval: preferredExternalApproval)
+            : nil
+        return EnrollmentCameraCandidates(
+            builtIn: builtInDevice.map {
+                EngineCameraDeviceBox(
+                    device: $0,
+                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .builtIn)
+                )
+            },
+            appleDisplay: appleDisplayDevice.map {
+                EngineCameraDeviceBox(
+                    device: $0,
+                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .appleDisplay)
+                )
+            },
+            external: externalDevice.map {
+                EngineCameraDeviceBox(
+                    device: $0,
+                    identity: CameraDeviceSelector.makeDeviceIdentity(for: $0, source: .external)
+                )
+            }
+        )
+    }
 
     private func ensureCameraAuthorization() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -645,13 +700,9 @@ private nonisolated struct EnginePreviewLayerBox: @unchecked Sendable {
     let layer: AVCaptureVideoPreviewLayer?
 }
 
-private nonisolated struct EngineCameraCandidatesBox: @unchecked Sendable {
-    let builtIn: AVCaptureDevice?
-    let external: AVCaptureDevice?
-}
-
 private nonisolated struct EngineCameraDeviceBox: @unchecked Sendable {
     let device: AVCaptureDevice
+    let identity: CameraDeviceIdentity
 }
 
 private nonisolated struct EngineConfiguredSessionBox: @unchecked Sendable {

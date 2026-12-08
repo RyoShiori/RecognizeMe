@@ -16,12 +16,35 @@ nonisolated struct ExternalCameraApprovalRecord: Codable, Equatable, Sendable {
     let modelID: String
     let approvedAtISO8601: String
 
+    init(
+        uniqueID: String,
+        localizedName: String,
+        manufacturer: String? = nil,
+        modelID: String,
+        approvedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
+    ) {
+        self.uniqueID = uniqueID
+        self.localizedName = localizedName
+        self.manufacturer = ExternalCameraMatchIdentity.normalizedManufacturer(manufacturer)
+        self.modelID = modelID
+        self.approvedAtISO8601 = approvedAtISO8601
+    }
+
     init(identity: CameraDeviceIdentity) {
-        uniqueID = identity.uniqueID
-        localizedName = identity.localizedName
-        manufacturer = identity.manufacturer
-        modelID = identity.modelID
-        approvedAtISO8601 = RecognizeMeDateFormatting.iso8601String()
+        self.init(
+            uniqueID: identity.uniqueID,
+            localizedName: identity.localizedName,
+            manufacturer: identity.manufacturer,
+            modelID: identity.modelID
+        )
+    }
+
+    var matchIdentity: ExternalCameraMatchIdentity {
+        ExternalCameraMatchIdentity(
+            uniqueID: uniqueID,
+            modelID: modelID,
+            manufacturer: manufacturer
+        )
     }
 
     var summary: ExternalCameraApprovalSummary {
@@ -32,9 +55,17 @@ nonisolated struct ExternalCameraApprovalRecord: Codable, Equatable, Sendable {
             approvedAtISO8601: approvedAtISO8601
         )
     }
+
+    var sanitizedModelID: String {
+        CameraDeviceIdentity.sanitizeAuditToken(modelID)
+    }
+
+    var uniqueIDAuditHash: String {
+        CameraDeviceIdentity.auditHash(forUniqueID: uniqueID)
+    }
 }
 
-nonisolated enum ExternalCameraApprovalStoreError: Error, Equatable {
+nonisolated enum ExternalCameraApprovalStoreError: Error, Equatable, Sendable {
     case keychainReadFailed(OSStatus)
     case keychainWriteFailed(OSStatus)
     case keychainDeleteFailed(OSStatus)
@@ -43,12 +74,34 @@ nonisolated enum ExternalCameraApprovalStoreError: Error, Equatable {
 }
 
 /// Trust records are read and written only by `RecognizeMe.app`; Settings uses authenticated IPC.
+/// Supports injecting `RecognizeMeKeychainBackend` (matching `EscrowSecretVault` and `TemplateVault`)
+/// so automated verification suites run strictly against in-memory mocks without touching system Keychain.
 nonisolated struct ExternalCameraApprovalStore: Sendable {
-    static let service = "ryo.RecognizeMe.camera.external-approval"
-    static let account = "approved-camera.v1"
+    static let defaultService = "ryo.RecognizeMe.camera.external-approval"
+    static let defaultAccount = "approved-camera.v1"
+    static let service = defaultService
+    static let account = defaultAccount
+
+    let service: String
+    let account: String
+    private let keychainBackend: any RecognizeMeKeychainBackend
+
+    init(
+        service: String = defaultService,
+        account: String = defaultAccount,
+        keychainBackend: any RecognizeMeKeychainBackend = SystemRecognizeMeKeychainBackend.shared
+    ) {
+        self.service = service
+        self.account = account
+        self.keychainBackend = keychainBackend
+    }
 
     private var itemStore: RecognizeMeKeychainItemStore {
-        RecognizeMeKeychainItemStore(service: Self.service, account: Self.account)
+        RecognizeMeKeychainItemStore(
+            service: service,
+            account: account,
+            backend: keychainBackend
+        )
     }
 
     func load() throws -> ExternalCameraApprovalRecord? {

@@ -22,19 +22,25 @@ xcrun swiftc \
     -parse-as-library \
     -target arm64-apple-macos15.0 \
     "$ROOT/RecognizeMeShared/SharedUtilities.swift" \
+    "$ROOT/RecognizeMeShared/RecognizeMeCommandIPC.swift" \
+    "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \
     "$ROOT/RecognizeMe/Tutorial/TutorialLayoutConstants.swift" \
     "$ROOT/RecognizeMe/Tutorial/TutorialStrings.swift" \
+    "$ROOT/RecognizeMe/Tutorial/FullWidthPillButton.swift" \
     "$ROOT/RecognizeMe/FaceGlyph/FaceGlyphView.swift" \
     "$ROOT/RecognizeMe/Capture/CaptureModels.swift" \
+    "$ROOT/RecognizeMe/Capture/AppStates/ExternalCameraConfirmationView.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/AmbientLightSensorReader.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureTypes.swift" \
     "$ROOT/RecognizeMe/Capture/Engine/FeedbackArbiter.swift" \
+    "$ROOT/RecognizeMe/Pipeline/Adjudication/ExternalCameraApprovalStore.swift" \
     "$ROOT/RecognizeMeShared/Localization.swift" \
     "$ROOT/RecognizeMeShared/FaceGlyphPaths.swift" \
     "$ROOT/RecognizeMeShared/UniformCubicBSpline.swift" \
+    "$ROOT/Tools/SharedTestSupport/InMemoryKeychainBackend.swift" \
     "$ROOT/Tools/CoreSecurityVerification/verify_core_security.swift" \
     -o "$BIN"
 
-echo "==> Running S1-S4 core security verification suite..."
-"$BIN"
+echo "==> Running S1-S6 core security verification suite..."
+"$BIN" "$ROOT/RecognizeMeShared/Localizable.xcstrings"

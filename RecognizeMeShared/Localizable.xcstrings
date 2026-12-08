@@ -109,7 +109,7 @@
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nem található beépített kamera.\n\nA RecognizeMe külső kamerát talált. Külső kamera használata hitelesítéshez kevésbé megbízható lehet, mint a beépített kameráé.\n\nSzeretnéd használni a külső kamerát?"
+            "value" : "Nem található beépített kamera.\n\nA RecognizeMe külső kamerát talált. Külső kamera használata hitelesítéshez kevésbé megbízható lehet, mint a beépített kameráé.\n\nSzeretné használni a külső kamerát?"
           }
         },
         "id" : {
@@ -270,7 +270,7 @@
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En USB-kameras id kan kopieres til en anden enhed. Fortsæt kun, hvis du har tillid til dette kamera."
+            "value" : "Et USB-kameras id kan kopieres af en anden enhed. Fortsæt kun, hvis du har tillid til dette kamera."
           }
         },
         "de" : {
@@ -366,7 +366,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Un altro dispositivo può copiare l’identificativo di una videocamera USB. Continua solo se ti fidi di questa videocamera."
+            "value" : "Un altro dispositivo può copiare l’identificativo di una fotocamera USB. Continua solo se ti fidi di questa fotocamera."
           }
         },
         "ja" : {
@@ -390,7 +390,7 @@
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En USB-kameras identifikator kan kopieres av en annen enhet. Fortsett bare hvis du stoler på dette kameraet."
+            "value" : "Et USB-kameras identifikator kan kopieres av en annen enhet. Fortsett bare hvis du stoler på dette kameraet."
           }
         },
         "nl" : {
@@ -533,7 +533,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "External camera detected"
+            "value" : "External Camera Detected"
           }
         },
         "en-AU" : {
@@ -1101,7 +1101,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collega una videocamera supportata e riprova."
+            "value" : "Collega una fotocamera supportata e riprova."
           }
         },
         "ja" : {
@@ -1268,7 +1268,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No camera found"
+            "value" : "No Camera Found"
           }
         },
         "en-AU" : {
@@ -1346,7 +1346,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nessuna videocamera trovata"
+            "value" : "Nessuna fotocamera trovata"
           }
         },
         "ja" : {
@@ -1370,7 +1370,7 @@
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fant ingen kamera"
+            "value" : "Fant ikke noe kamera"
           }
         },
         "nl" : {
@@ -14976,7 +14976,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Freigabe der externen Kamera konnte nicht widerrufen werden. Versuche es erneut."
+            "value" : "Die Genehmigung der externen Kamera konnte nicht widerrufen werden. Versuche es erneut."
           }
         },
         "el" : {

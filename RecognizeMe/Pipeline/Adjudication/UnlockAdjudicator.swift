@@ -241,6 +241,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         var rawQualityScores: [Float] = []
         var antiSpoofAllFramesPassed: Bool = true
         var hadMultipleFaces: Bool = false
+        var allowsInferredDynamicDonation: Bool = true
         var framesEvaluated: Int = 0
         var lastDiscreteConfidence: UserIdentityConfidence = .unknown
         var lastMatchedUserID: UUID? = nil
@@ -346,7 +347,15 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     private var donationsInCurrentLockSession: Int = 0
     private var recordedOutcomes: [UUID: OperationOutcome] = [:]
     private var recordedOutcomeOrder: [UUID] = []
+    private var disallowedInferredDonationOperations: Set<UUID> = []
     private static let maxRecordedOutcomes: Int = 64
+    private struct EnrollmentRollbackSnapshot {
+        let userID: UUID
+        let previousStatic: SealedIdentityTemplate?
+        let previousConfirmed: [DynamicFaceObservation]
+        let previousInferred: [DynamicFaceObservation]
+    }
+    private var lastEnrollmentRollbackSnapshot: EnrollmentRollbackSnapshot? = nil
     private static let maxAllowedClockRollbackSeconds: TimeInterval = 60.0
     private var lockoutReason: AdjudicatorLockoutReason? = nil
     private var consecutiveFailures: Int = 0
@@ -741,6 +750,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             let overflow = recordedOutcomeOrder.count - Self.maxRecordedOutcomes
             for oldID in recordedOutcomeOrder.prefix(overflow) {
                 recordedOutcomes.removeValue(forKey: oldID)
+                disallowedInferredDonationOperations.remove(oldID)
             }
             recordedOutcomeOrder.removeFirst(overflow)
         }
@@ -906,6 +916,12 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         let effectiveRole: EnrolledFaceRole = (staticTemplatesByUserID.isEmpty || (staticTemplatesByUserID.count == 1 && staticTemplatesByUserID[userID] != nil))
             ? .primary
             : faceRole
+        let rollbackSnapshot = EnrollmentRollbackSnapshot(
+            userID: userID,
+            previousStatic: staticTemplatesByUserID[userID],
+            previousConfirmed: confirmedDynamicByUserID[userID] ?? [],
+            previousInferred: inferredDynamicByUserID[userID] ?? []
+        )
         let sealed = try templateVault.aggregateAndSaveTemplate(
             userID: userID,
             samples: samples,
@@ -913,6 +929,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             usedFewerAngles: usedFewerAngles,
             faceRole: effectiveRole
         )
+        lastEnrollmentRollbackSnapshot = rollbackSnapshot
         staticTemplatesByUserID[userID] = sealed
         confirmedDynamicByUserID[userID] = []
         inferredDynamicByUserID[userID] = []
@@ -922,9 +939,51 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         return userID
     }
 
+    /// Finalizes a recently persisted enrollment by releasing its in-memory rollback snapshot.
+    func commitEnrolledTemplate(userID: UUID) async {
+        if lastEnrollmentRollbackSnapshot?.userID == userID {
+            lastEnrollmentRollbackSnapshot = nil
+        }
+    }
+
+    /// Rolls back a freshly persisted enrollment when a required post-enrollment step fails
+    /// (e.g., external camera Keychain approval write failure), preventing a silent half-baked
+    /// "template saved without camera approval" state.
+    func rollbackEnrolledTemplate(userID: UUID) async {
+        guard !readOnly else { return }
+        ensureLoaded()
+        guard let snapshot = lastEnrollmentRollbackSnapshot, snapshot.userID == userID else {
+            return
+        }
+        lastEnrollmentRollbackSnapshot = nil
+
+        if let previousStatic = snapshot.previousStatic {
+            do {
+                try templateVault.restoreStaticTemplate(previousStatic)
+                staticTemplatesByUserID[userID] = previousStatic
+                let now = nowProvider()
+                try? templateVault.saveConfirmedDynamic(snapshot.previousConfirmed, for: userID, updatedAt: now)
+                try? templateVault.saveInferredDynamic(snapshot.previousInferred, for: userID, updatedAt: now)
+                confirmedDynamicByUserID[userID] = snapshot.previousConfirmed
+                inferredDynamicByUserID[userID] = snapshot.previousInferred
+                clearDirtyDynamicPersistKeys(for: userID)
+                closePendingDonationSessions(forUserID: userID)
+                discardPendingConfirmationWindowInternal(reason: "enrollment_rolled_back")
+            } catch {
+                // If restoring the previous template fails, leave in-memory state aligned with disk.
+                NSLog("RecognizeMe: failed to restore previous template during rollback: \(error)")
+            }
+        } else {
+            await removeEnrolledTemplate(userID: userID)
+        }
+    }
+
     func removeEnrolledTemplate(userID: UUID) async {
         guard !readOnly else { return }
         ensureLoaded()
+        if lastEnrollmentRollbackSnapshot?.userID == userID {
+            lastEnrollmentRollbackSnapshot = nil
+        }
         staticTemplatesByUserID.removeValue(forKey: userID)
         confirmedDynamicByUserID.removeValue(forKey: userID)
         inferredDynamicByUserID.removeValue(forKey: userID)
@@ -1133,8 +1192,20 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             op.updateWindow = window
         }
 
-        // Donation path ephemeral frame capture (only when master evolution switch is enabled).
+        // External camera sources disable automatic post-unlock `inferredDynamic` donations
+        // while keeping `confirmedDynamic` manual-unlock confirmation active.
+        if !frame.cameraSource.allowsInferredDynamicEvolution {
+            op.allowsInferredDynamicDonation = false
+            for idx in op.donationFrames.indices {
+                op.donationFrames[idx].zeroOutEmbedding()
+            }
+            op.donationFrames.removeAll(keepingCapacity: false)
+        }
+
+        // Donation path ephemeral frame capture (only when master evolution switch is enabled
+        // and the camera source allows automatic `inferredDynamic` donations).
         if evolutionPolicy.evolutionEnabled,
+           op.allowsInferredDynamicDonation,
            let bestUserID = frameBestUserID,
            let pose = frame.poseDirection,
            let detConf = frame.detectionConfidence,
@@ -1381,16 +1452,21 @@ actor UnlockAdjudicator: UnlockAdjudicating {
 
         // Hit renewal: if a dynamic observation served as the winning reference, extend its TTL by `+TTL/2`
         // capped strictly at `createdAt + 90d` (only when master evolution switch is enabled).
+        // External camera sources never write/renew `inferredDynamic`.
         if evolutionPolicy.evolutionEnabled {
             applyHitRenewalIfDynamicWinner(
                 userID: matchedUserID,
                 winningSource: winningSummary.winningSource,
+                allowsInferredDynamicWrite: op.allowsInferredDynamicDonation,
                 now: now
             )
         }
 
-        // 7. Arm async donation payload strictly for `.certain` + anti-spoof-verified unlocks when evolution is enabled.
-        if evolutionPolicy.evolutionEnabled
+        // 7. Arm async donation payload strictly for `.certain` + anti-spoof-verified unlocks from
+        //    camera sources permitted to write `inferredDynamic` when evolution is enabled.
+        if !op.allowsInferredDynamicDonation {
+            disallowedInferredDonationOperations.insert(operationID)
+        } else if evolutionPolicy.evolutionEnabled
             && op.lastDiscreteConfidence == .certain
             && antiSpoofingVerified
             && op.antiSpoofAllFramesPassed {
@@ -1654,6 +1730,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     ) async -> TemplateEvolutionCommitOutcome {
         guard !readOnly else { return .skipped(reason: "read_only_mode") }
         ensureLoaded()
+
+        if disallowedInferredDonationOperations.remove(operationID) != nil {
+            return .skipped(reason: "external_camera_source")
+        }
 
         guard var pending = takePendingDonationSession(operationID: operationID) else {
             return .skipped(reason: "donation_window_missing_or_expired")
@@ -2047,6 +2127,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     private func applyHitRenewalIfDynamicWinner(
         userID: UUID,
         winningSource: MatchedReferenceSource,
+        allowsInferredDynamicWrite: Bool,
         now: Date
     ) {
         switch winningSource {
@@ -2069,6 +2150,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             scheduleDeferredDynamicRenewalFlush()
 
         case .inferredDynamic(let obsID):
+            guard allowsInferredDynamicWrite else { return }
             guard var list = inferredDynamicByUserID[userID],
                   let idx = list.firstIndex(where: { $0.id == obsID }),
                   !list[idx].isExpired(at: now) else {
