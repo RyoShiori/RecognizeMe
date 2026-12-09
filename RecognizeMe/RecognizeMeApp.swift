@@ -958,15 +958,56 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func makeDiagnosticExportOptions(destinationURL: URL) -> DiagnosticExportOptions {
-        let displays = RecognizeMeDiagnosticExporter.captureDisplayDiagnosticsOnMain()
-        let perms = agent?.permissions ?? AgentSystemPermissions()
-        perms.refresh()
-        let permSnapshot = DiagnosticPermissionInfo(
-            cameraAuthorization: perms.cameraState.rawValue,
-            accessibilityTrusted: perms.isAccessibilityTrusted,
-            loginItemState: perms.loginItemState.rawValue
+    private func loadVerifiedLiveResidentStatusSnapshot() -> RecognizeMeAgentStatusSnapshot? {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        let myPID = getpid()
+        let liveResidentPIDs = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { app in
+                    app.processIdentifier != myPID
+                        && !app.isTerminated
+                        && app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == bundleURL
+                }
+                .map(\.processIdentifier)
         )
+        guard !liveResidentPIDs.isEmpty,
+              let snapshot = RecognizeMeSettingsStore.loadStatusSnapshot(),
+              snapshot.isAgentRunning,
+              liveResidentPIDs.contains(snapshot.agentPID),
+              !snapshot.appBundlePath.isEmpty,
+              snapshot.appBundlePath.hasPrefix("/"),
+              URL(fileURLWithPath: snapshot.appBundlePath).resolvingSymlinksInPath().standardizedFileURL == bundleURL else {
+            return nil
+        }
+        return snapshot
+    }
+
+    private func makeDiagnosticExportOptions(destinationURL: URL) async -> DiagnosticExportOptions {
+        let displays = RecognizeMeDiagnosticExporter.captureDisplayDiagnosticsOnMain()
+        let permSnapshot: DiagnosticPermissionInfo
+        if let agent {
+            await agent.permissions.refreshAsync()
+            permSnapshot = DiagnosticPermissionInfo(
+                cameraAuthorization: agent.permissions.cameraState.rawValue,
+                accessibilityTrusted: agent.permissions.isAccessibilityTrusted,
+                loginItemState: agent.permissions.loginItemState.rawValue
+            )
+        } else if let liveResident = loadVerifiedLiveResidentStatusSnapshot() {
+            permSnapshot = DiagnosticPermissionInfo(
+                cameraAuthorization: liveResident.cameraState,
+                accessibilityTrusted: liveResident.accessibilityTrusted,
+                loginItemState: liveResident.loginItemState
+            )
+        } else {
+            let perms = AgentSystemPermissions()
+            await perms.refreshAsync()
+            permSnapshot = DiagnosticPermissionInfo(
+                cameraAuthorization: perms.cameraState.rawValue,
+                accessibilityTrusted: perms.isAccessibilityTrusted,
+                loginItemState: perms.loginItemState.rawValue
+            )
+        }
         return DiagnosticExportOptions(
             destinationZipURL: destinationURL,
             displaysSnapshot: displays,
@@ -979,8 +1020,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         isDiagnosticExportRunning = true
         defer { isDiagnosticExportRunning = false }
 
+        let options = await makeDiagnosticExportOptions(destinationURL: destinationURL)
         agent?.publishStatusSnapshot(force: true, synchronous: true)
-        let options = makeDiagnosticExportOptions(destinationURL: destinationURL)
         do {
             let result = try await Task.detached(priority: .userInitiated) {
                 try RecognizeMeDiagnosticExporter.exportArchive(options: options)
@@ -1030,7 +1071,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 destinationURL = RecognizeMeDiagnosticExporter.defaultDesktopArchiveURL()
             }
 
-            let exportOptions = makeDiagnosticExportOptions(destinationURL: destinationURL)
+            let exportOptions = await makeDiagnosticExportOptions(destinationURL: destinationURL)
 
             do {
                 let result = try await Task.detached(priority: .userInitiated) {
@@ -1200,10 +1241,74 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    private nonisolated struct CLIEnrolledFaceEntry: Encodable, Sendable {
+        let userID: String
+        let role: String
+        let hasDynamicObservations: Bool
+        let confirmedDynamicCount: Int
+        let inferredDynamicCount: Int
+        let maxDynamicObservations: Int
+
+        init(from face: EnrolledFaceSlotSnapshot) {
+            userID = face.userID.uuidString
+            role = face.role.rawValue
+            hasDynamicObservations = face.hasDynamicObservations
+            confirmedDynamicCount = face.confirmedDynamicCount
+            inferredDynamicCount = face.inferredDynamicCount
+            maxDynamicObservations = face.maxDynamicObservations
+        }
+
+        init(from status: TemplateEvolutionStatus) {
+            userID = status.userID.uuidString
+            role = status.faceRole.rawValue
+            hasDynamicObservations = status.hasDynamicObservations
+            confirmedDynamicCount = status.confirmedDynamicCount
+            inferredDynamicCount = status.inferredDynamicCount
+            maxDynamicObservations = status.maxDynamicObservations
+        }
+    }
+
+    private nonisolated struct CLIStatusPayload: Encodable, Sendable {
+        let pid: Int32
+        let statusSource: String
+        let residentAgentPID: Int32?
+        let residentAgentStatusUpdatedAt: String?
+        let residentAgentVersion: String?
+        let tccAttributionNote: String?
+        let bundleIdentifier: String
+        let appVersion: String
+        let agentEnabled: Bool
+        let delayUnlockAfterLock: Bool
+        let unlockDistance: String
+        let maxFailedAttempts: Int
+        let reauthTimeoutSeconds: TimeInterval
+        let reauthRemainingSeconds: TimeInterval?
+        let templateEvolutionEnabled: Bool
+        let cameraAuthorization: String
+        let accessibilityTrusted: Bool
+        let loginItemStatus: String
+        let enrolledTemplateCount: Int
+        let enrolledFaces: [CLIEnrolledFaceEntry]
+        let hasEscrowedSecret: Bool
+        let adjudicatorReadiness: String
+        let totalUnlocked: UInt64
+        let totalNoMatch: UInt64
+        let lockoutReauthTimeout: UInt64
+        let approvedExternalCamera: ExternalCameraApprovalSummary?
+        let cameras: [DiagnosticCameraInfo]
+        let liveSpaceCount: Int
+        let liveDefaultLevelSpaceIDs: [UInt64]
+        let liveLevel400SpaceIDs: [UInt64]
+        let configuredDefaultSpaceLevel: Int32
+        let screenLockedNow: Bool
+    }
+
     private func runStatusCLIAndExit() {
         Task { @MainActor in
-            // Strictly read-only status/audit CLI path: never rewrite legacy fields in `settings.json`.
+            // Strictly read-only status/audit CLI path: never rewrite legacy fields in `settings.json`
+            // and never perform Keychain writes or IPC mutations.
             let settings = RecognizeMeSettingsStore.loadSettings(stripLegacyFields: false)
+            let liveResident = loadVerifiedLiveResidentStatusSnapshot()
             let runtime = RecognitionPipelineRuntime(
                 adjudicator: UnlockAdjudicator(readOnly: true)
             )
@@ -1212,63 +1317,120 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 templateEvolutionEnabled: settings.templateEvolutionEnabled,
                 reauthTimeoutSeconds: settings.reauthTimeoutSeconds
             )
-            let summary = await runtime.adjudicator.readinessSummary()
-            let approvedCameraSummary = (try? ExternalCameraApprovalStore().load())?.summary
-            let perms = AgentSystemPermissions()
+            async let summaryTask = runtime.adjudicator.readinessSummary()
+            async let camerasTask: [DiagnosticCameraInfo] = Task.detached(priority: .utility) {
+                RecognizeMeDiagnosticExporter.collectCameraDiagnostics()
+            }.value
+            async let localApprovedCameraTask: ExternalCameraApprovalSummary? = liveResident != nil
+                ? nil
+                : Task.detached(priority: .utility) {
+                    (try? ExternalCameraApprovalStore().load())?.summary
+                }.value
+            async let localLoginItemTask: AgentLoginItemState? = liveResident != nil
+                ? nil
+                : Task.detached(priority: .utility) {
+                    AgentSystemPermissions.currentLoginItemState()
+                }.value
+
+            let summary = await summaryTask
+            let cameras = await camerasTask
+            let localApprovedCameraSummary = await localApprovedCameraTask
+            let localLoginItemState = await localLoginItemTask
             let spaces = SkyLightSpaceBridge.shared.enumerateAllSpaces()
+            let currentAppVersion = RecognizeMeSettingsStore.currentBundleVersionString()
 
-            let enrolledFaceEntries: [[String: Any]] = summary.evolutionStatuses.map { evo in
-                [
-                    "userID": evo.userID.uuidString,
-                    "role": evo.faceRole.rawValue,
-                    "hasDynamicObservations": evo.hasDynamicObservations,
-                    "confirmedDynamicCount": evo.confirmedDynamicCount,
-                    "inferredDynamicCount": evo.inferredDynamicCount,
-                    "maxDynamicObservations": evo.maxDynamicObservations,
-                ]
+            let statusSource: String
+            let residentAgentPID: Int32?
+            let residentAgentStatusUpdatedAt: String?
+            let residentAgentVersion: String?
+            let tccAttributionNote: String?
+            let cameraAuthorization: String
+            let accessibilityTrusted: Bool
+            let loginItemStatus: String
+            let enrolledTemplateCount: Int
+            let enrolledFaces: [CLIEnrolledFaceEntry]
+            let hasEscrowedSecret: Bool
+            let adjudicatorReadiness: String
+            let totalUnlocked: UInt64
+            let totalNoMatch: UInt64
+            let approvedExternalCamera: ExternalCameraApprovalSummary?
+
+            if let liveResident {
+                statusSource = "residentAgentSnapshot"
+                residentAgentPID = liveResident.agentPID
+                residentAgentStatusUpdatedAt = liveResident.updatedAtISO8601
+                residentAgentVersion = (!liveResident.appVersion.isEmpty && liveResident.appVersion != currentAppVersion)
+                    ? liveResident.appVersion
+                    : nil
+                tccAttributionNote = nil
+                cameraAuthorization = liveResident.cameraState
+                accessibilityTrusted = liveResident.accessibilityTrusted
+                loginItemStatus = liveResident.loginItemState
+                enrolledTemplateCount = liveResident.enrolledUserCount
+                enrolledFaces = liveResident.enrolledFaces.map(CLIEnrolledFaceEntry.init(from:))
+                hasEscrowedSecret = liveResident.hasEscrowedSecret
+                adjudicatorReadiness = liveResident.readinessState
+                totalUnlocked = liveResident.totalUnlocked
+                totalNoMatch = liveResident.totalNoMatch
+                approvedExternalCamera = liveResident.approvedExternalCamera
+            } else {
+                statusSource = "localProcess"
+                residentAgentPID = nil
+                residentAgentStatusUpdatedAt = nil
+                residentAgentVersion = nil
+                tccAttributionNote = Self.isDirectCLILaunch()
+                    ? "Direct CLI invocation without a running LaunchServices RecognizeMe.app instance inherits the parent terminal's TCC permissions."
+                    : nil
+                cameraAuthorization = AgentSystemPermissions.currentCameraAuthorization().rawValue
+                accessibilityTrusted = AgentSystemPermissions.currentAccessibilityTrusted()
+                loginItemStatus = (localLoginItemState ?? .notRegistered).rawValue
+                enrolledTemplateCount = summary.enrolledUserCount
+                enrolledFaces = summary.evolutionStatuses.map(CLIEnrolledFaceEntry.init(from:))
+                hasEscrowedSecret = summary.hasEscrowedSecret
+                adjudicatorReadiness = String(describing: summary.readinessState)
+                totalUnlocked = summary.counters.totalUnlocked
+                totalNoMatch = summary.counters.totalNoMatch
+                approvedExternalCamera = localApprovedCameraSummary
             }
 
-            var payload: [String: Any] = [
-                "pid": getpid(),
-                "bundleIdentifier": Bundle.main.bundleIdentifier ?? "unknown",
-                "appVersion": RecognizeMeSettingsStore.currentBundleVersionString(),
-                "agentEnabled": settings.agentEnabled,
-                "delayUnlockAfterLock": settings.delayUnlockAfterLock,
-                "unlockDistance": settings.unlockDistance.rawValue,
-                "maxFailedAttempts": settings.maxFailedAttempts,
-                "reauthTimeoutSeconds": settings.reauthTimeoutSeconds,
-                "templateEvolutionEnabled": settings.templateEvolutionEnabled,
-                "cameraAuthorization": perms.cameraState.rawValue,
-                "accessibilityTrusted": perms.isAccessibilityTrusted,
-                "loginItemStatus": perms.loginItemState.rawValue,
-                "enrolledTemplateCount": summary.enrolledUserCount,
-                "enrolledFaces": enrolledFaceEntries,
-                "hasEscrowedSecret": summary.hasEscrowedSecret,
-                "adjudicatorReadiness": String(describing: summary.readinessState),
-                "totalUnlocked": summary.counters.totalUnlocked,
-                "totalNoMatch": summary.counters.totalNoMatch,
-                "lockoutReauthTimeout": summary.counters.lockoutReauthTimeout,
-                "liveSpaceCount": spaces.count,
-                "liveDefaultLevelSpaceIDs": spaces.filter { $0.absoluteLevel == LockScreenSpaceManager.defaultAbsoluteLevel }.map(\.spaceID),
-                "liveLevel400SpaceIDs": spaces.filter { $0.absoluteLevel == 400 }.map(\.spaceID),
-                "configuredDefaultSpaceLevel": LockScreenSpaceManager.defaultAbsoluteLevel,
-                "screenLockedNow": LockScreenSessionMonitor.queryCGSessionIsLocked(),
-            ]
-            if let remaining = summary.reauthRemainingSeconds {
-                payload["reauthRemainingSeconds"] = remaining
-            }
-            if let approvedCameraSummary {
-                var cameraDict: [String: Any] = [
-                    "localizedName": approvedCameraSummary.localizedName,
-                    "modelID": approvedCameraSummary.modelID,
-                    "approvedAtISO8601": approvedCameraSummary.approvedAtISO8601,
-                ]
-                if let manufacturer = approvedCameraSummary.manufacturer {
-                    cameraDict["manufacturer"] = manufacturer
-                }
-                payload["approvedExternalCamera"] = cameraDict
-            }
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+            let payload = CLIStatusPayload(
+                pid: getpid(),
+                statusSource: statusSource,
+                residentAgentPID: residentAgentPID,
+                residentAgentStatusUpdatedAt: residentAgentStatusUpdatedAt,
+                residentAgentVersion: residentAgentVersion,
+                tccAttributionNote: tccAttributionNote,
+                bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown",
+                appVersion: currentAppVersion,
+                agentEnabled: settings.agentEnabled,
+                delayUnlockAfterLock: settings.delayUnlockAfterLock,
+                unlockDistance: settings.unlockDistance.rawValue,
+                maxFailedAttempts: settings.maxFailedAttempts,
+                reauthTimeoutSeconds: settings.reauthTimeoutSeconds,
+                reauthRemainingSeconds: summary.reauthRemainingSeconds,
+                templateEvolutionEnabled: settings.templateEvolutionEnabled,
+                cameraAuthorization: cameraAuthorization,
+                accessibilityTrusted: accessibilityTrusted,
+                loginItemStatus: loginItemStatus,
+                enrolledTemplateCount: enrolledTemplateCount,
+                enrolledFaces: enrolledFaces,
+                hasEscrowedSecret: hasEscrowedSecret,
+                adjudicatorReadiness: adjudicatorReadiness,
+                totalUnlocked: totalUnlocked,
+                totalNoMatch: totalNoMatch,
+                lockoutReauthTimeout: summary.counters.lockoutReauthTimeout,
+                approvedExternalCamera: approvedExternalCamera,
+                cameras: cameras,
+                liveSpaceCount: spaces.count,
+                liveDefaultLevelSpaceIDs: spaces.filter { $0.absoluteLevel == LockScreenSpaceManager.defaultAbsoluteLevel }.map(\.spaceID),
+                liveLevel400SpaceIDs: spaces.filter { $0.absoluteLevel == 400 }.map(\.spaceID),
+                configuredDefaultSpaceLevel: LockScreenSpaceManager.defaultAbsoluteLevel,
+                screenLockedNow: LockScreenSessionMonitor.queryCGSessionIsLocked()
+            )
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            if let data = try? encoder.encode(payload),
                let json = String(data: data, encoding: .utf8) {
                 print(json)
             }

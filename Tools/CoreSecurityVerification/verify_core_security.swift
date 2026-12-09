@@ -568,6 +568,7 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
         "com.apple.cmio.iOSScreenCaptureAssistant",
         "com.apple.cmio.videodriverkithostextension",
         "com.apple.cmio.ContinuityCaptureAgent",
+        "com.apple.cmio.LaunchCMIOUserExtensionsAgent",
     ] {
         try check(
             !CameraDeviceSelector.isAllowedExternalPlugIn(
@@ -723,6 +724,222 @@ private nonisolated func testS3CameraSelectorAlignment() throws {
             localizedName: "Screen Capture"
         ),
         "Screen-capture plug-in must remain rejected even if manufacturer claims Apple Inc."
+    )
+    try check(
+        CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cameracaptured",
+            hasValidPluginSignature: true,
+            manufacturer: "Apple Inc.",
+            modelID: "Apple Display Camera",
+            localizedName: "Apple Display Camera"
+        ) && !CameraDeviceSelector.isUsableAppleDisplayCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x75736220,
+            plugInBundleID: "com.apple.cameracaptured",
+            hasValidPluginSignature: false,
+            manufacturer: "Apple Inc.",
+            modelID: "Apple Display Camera",
+            localizedName: "Apple Display Camera"
+        ),
+        "Apple display camera backed by built-in capture daemon must require valid Apple code signature"
+    )
+
+    // Built-in Mac camera policy across Apple Silicon ISP generations (Issue #12 regression guard):
+    // M1/M2/M3 H13 ISP (`com.apple.appleh13camerad`), H16 ISP (`com.apple.appleh16camerad`),
+    // Exclaves (`com.apple.cameracaptured`), future H-series daemons, and legacy `AppleCamera` DAL.
+    for builtInPlugInID in [
+        "com.apple.appleh13camerad",
+        "com.apple.appleh16camerad",
+        "com.apple.cameracaptured",
+        "com.apple.appleh17camerad",
+        "com.apple.cameraispd",
+        "com.apple.cmio.DAL.AppleCamera",
+    ] {
+        try check(
+            CameraDeviceSelector.isUsableBuiltInCamera(
+                deviceType: .builtInWideAngleCamera,
+                isConnected: true,
+                isSuspended: false,
+                transportType: CameraDeviceSelector.builtInTransportType,
+                plugInBundleID: builtInPlugInID,
+                hasValidPluginSignature: true,
+                modelID: "FaceTime HD Camera",
+                localizedName: "FaceTime HD Camera"
+            ),
+            "Built-in Mac camera backed by Apple provider \(builtInPlugInID) must be accepted"
+        )
+        try check(
+            !CameraDeviceSelector.isUsableBuiltInCamera(
+                deviceType: .builtInWideAngleCamera,
+                isConnected: true,
+                isSuspended: false,
+                transportType: CameraDeviceSelector.builtInTransportType,
+                plugInBundleID: builtInPlugInID,
+                hasValidPluginSignature: false,
+                modelID: "FaceTime HD Camera",
+                localizedName: "FaceTime HD Camera"
+            ),
+            "Built-in Mac camera provider \(builtInPlugInID) must require valid Apple code signature"
+        )
+    }
+
+    // Real system binary signature verification for Apple's built-in camera daemons on macOS.
+    try check(
+        CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.cameracaptured")
+            && CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.appleh13camerad")
+            && CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.appleh16camerad"),
+        "Installed Apple built-in camera system binaries must pass Apple code-signature verification"
+    )
+    try check(
+        !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.appleh999camerad")
+            && CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.appleh13camerad")
+            && !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.cmio.uvcassistantextension")
+            && !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.cmio.DAL.VDC-4")
+            && !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.cmio.ContinuityCaptureAgent")
+            && !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.apple.appleh../evilcamerad")
+            && !CameraDeviceSelector.hasValidBuiltInPlugInSignature(bundleID: "com.example.virtualcamera"),
+        "Non-existent H-series, external UVC/VDC-4, Continuity, malformed, and third-party bundle IDs must fail built-in signature check"
+    )
+
+    // Strict Apple Silicon H-series built-in daemon pattern checks (zero path-traversal surface).
+    try check(
+        CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh13camerad")
+            && CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh16camerad")
+            && CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh17camerad"),
+        "Valid Apple Silicon H-series camera daemon bundle IDs must match"
+    )
+    try check(
+        !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.applehcamerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh0camerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh013camerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh1234camerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh13/../camerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.apple.appleh1a3camerad")
+            && !CameraDeviceSelector.isAppleSiliconBuiltInCameraDaemonBundleID("com.evil.appleh13camerad"),
+        "Malformed, leading-zero, or non-Apple H-series camera daemon bundle IDs must be rejected"
+    )
+
+    // Built-in path must still fail closed on UVC, VDC-4, Continuity, DriverKit, UserExtensions, clamshell, virtual, and external devices.
+    for rejectedBuiltInPlugIn in [
+        "com.apple.cmio.uvcassistantextension",
+        "com.apple.cmio.DAL.VDC-4",
+        "com.apple.cmio.ContinuityCaptureAgent",
+        "com.apple.cmio.iOSScreenCaptureAssistant",
+        "com.apple.cmio.DAL.iOSScreenCapture",
+        "com.apple.cmio.videodriverkithostextension",
+        "com.apple.cmio.LaunchCMIOUserExtensionsAgent",
+        "com.obsproject.obs-studio.mac-camera-extension",
+    ] {
+        try check(
+            !CameraDeviceSelector.isUsableBuiltInCamera(
+                deviceType: .builtInWideAngleCamera,
+                isConnected: true,
+                isSuspended: false,
+                transportType: CameraDeviceSelector.builtInTransportType,
+                plugInBundleID: rejectedBuiltInPlugIn,
+                hasValidPluginSignature: true,
+                modelID: "Camera",
+                localizedName: "Camera"
+            ),
+            "Non-built-in or disallowed plug-in \(rejectedBuiltInPlugIn) must be rejected by built-in camera policy"
+        )
+    }
+    try check(
+        !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: true,
+            transportType: CameraDeviceSelector.builtInTransportType,
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: false,
+            isSuspended: false,
+            transportType: CameraDeviceSelector.builtInTransportType,
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .external,
+            isConnected: true,
+            isSuspended: false,
+            transportType: CameraDeviceSelector.builtInTransportType,
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x76697274,
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x77696669, // Wi-Fi
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x626c7565, // Bluetooth
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: false,
+            transportType: 0x61697270, // AirPlay
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "FaceTime HD Camera",
+            localizedName: "FaceTime HD Camera"
+        ) && !CameraDeviceSelector.isUsableBuiltInCamera(
+            deviceType: .builtInWideAngleCamera,
+            isConnected: true,
+            isSuspended: false,
+            transportType: CameraDeviceSelector.builtInTransportType,
+            plugInBundleID: "com.apple.appleh13camerad",
+            hasValidPluginSignature: true,
+            modelID: "Virtual ISP",
+            localizedName: "Virtual Camera"
+        ),
+        "Suspended (clamshell), disconnected, external-typed, non-physical-transport, and virtual-named built-in cameras must be rejected"
+    )
+
+    // Continuity Camera detection for diagnostic PII redaction must catch both `.continuityCamera`
+    // and `.external` devices backed by `com.apple.cmio.ContinuityCaptureAgent`.
+    try check(
+        CameraDeviceSelector.isContinuityCamera(deviceType: .continuityCamera, plugInBundleID: nil)
+            && CameraDeviceSelector.isContinuityCamera(
+                deviceType: .external,
+                plugInBundleID: "com.apple.cmio.ContinuityCaptureAgent"
+            )
+            && !CameraDeviceSelector.isContinuityCamera(
+                deviceType: .builtInWideAngleCamera,
+                plugInBundleID: "com.apple.appleh13camerad"
+            ),
+        "Continuity Camera classification must detect both deviceType and ContinuityCaptureAgent plug-in"
     )
 
     // Item 14: Approval identity re-verification compares uniqueID, modelID, and manufacturer.

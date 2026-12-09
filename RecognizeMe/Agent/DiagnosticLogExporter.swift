@@ -38,11 +38,13 @@ nonisolated struct DiagnosticCameraInfo: Codable, Equatable, Sendable {
     let modelID: String
     let manufacturer: String
     let deviceType: String
+    let transportType: String
     let isConnected: Bool
     let isSuspended: Bool
     let cmioPlugInBundleID: String?
     let isVirtual: Bool
     let isUsableAppleCamera: Bool
+    let isUsableExternalCamera: Bool
     let isSelectedForRecognizeMe: Bool
 }
 
@@ -513,21 +515,27 @@ nonisolated enum RecognizeMeDiagnosticExporter {
         return Data(redactHomePath(in: text, homePath: homePath).utf8)
     }
 
-    private static func collectCameraDiagnostics() -> [DiagnosticCameraInfo] {
+    static func collectCameraDiagnostics() -> [DiagnosticCameraInfo] {
         CameraDeviceSelector.collectDiagnosticCameraRecords().map { record in
             let device = record.device
-            let isContinuity = (device.deviceType == .continuityCamera)
+            let isContinuity = CameraDeviceSelector.isContinuityCamera(
+                deviceType: device.deviceType,
+                plugInBundleID: record.plugInBundleID
+            )
             let safeName = isContinuity ? "<redacted-continuity-camera>" : device.localizedName
+            let transportHex = String(format: "0x%08x", UInt32(bitPattern: device.transportType))
             return DiagnosticCameraInfo(
                 localizedName: safeName,
                 modelID: device.modelID,
-                manufacturer: device.manufacturer,
+                manufacturer: record.manufacturer ?? device.manufacturer,
                 deviceType: device.deviceType.rawValue,
+                transportType: transportHex,
                 isConnected: device.isConnected,
                 isSuspended: device.isSuspended,
                 cmioPlugInBundleID: record.plugInBundleID,
                 isVirtual: record.isVirtual,
                 isUsableAppleCamera: record.isUsableAppleCamera,
+                isUsableExternalCamera: record.isUsableExternalCamera,
                 isSelectedForRecognizeMe: record.isSelectedDefault
             )
         }

@@ -302,13 +302,16 @@ private nonisolated struct CMIODeviceCatalog: Sendable {
         return ExternalCameraMatchIdentity.normalizedManufacturer(raw)
     }
 
+    func resolvedManufacturer(for device: AVCaptureDevice) -> String? {
+        manufacturer(for: device.uniqueID)
+            ?? ExternalCameraMatchIdentity.normalizedManufacturer(device.manufacturer)
+    }
+
     func metadata(for device: AVCaptureDevice) -> CMIODeviceMetadata {
         let uid = device.uniqueID
-        let resolvedManufacturer = manufacturer(for: uid)
-            ?? ExternalCameraMatchIdentity.normalizedManufacturer(device.manufacturer)
         return CMIODeviceMetadata(
             plugInBundleID: plugInBundleID(for: uid),
-            manufacturer: resolvedManufacturer
+            manufacturer: resolvedManufacturer(for: device)
         )
     }
 }
@@ -317,6 +320,8 @@ private nonisolated struct CMIODeviceCatalog: Sendable {
 /// (e.g. Studio Display) without extra consent, and only permits an explicitly approved third-party
 /// physical external camera for lock-screen authentication.
 nonisolated enum CameraDeviceSelector {
+    /// CoreAudio `kAudioDeviceTransportTypeBuiltIn` (`'bltn'`).
+    static let builtInTransportType: Int32 = 0x626c746e
     /// CoreAudio `kAudioDeviceTransportTypeVirtual` (`'virt'`).
     private static let virtualTransportType: Int32 = 0x76697274
     /// Wireless transport (`'wifi'`).
@@ -326,7 +331,7 @@ nonisolated enum CameraDeviceSelector {
     /// AirPlay transport (`'airp'`).
     private static let airPlayTransportType: Int32 = 0x61697270
 
-    private static let disallowedAppleDisplayTransportTypes: Set<Int32> = [
+    private static let disallowedNonPhysicalTransportTypes: Set<Int32> = [
         virtualTransportType,
         wirelessTransportType,
         bluetoothTransportType,
@@ -336,6 +341,31 @@ nonisolated enum CameraDeviceSelector {
     private static let physicalExternalTransportTypes: Set<Int32> = [
         0x75736220, // USB ('usb ')
         0x7468756e, // Thunderbolt ('thun')
+    ]
+
+    /// Apple-signed built-in Mac camera CMIO providers across Apple Silicon ISP generations
+    /// (`appleh13camerad` on H13/M1/M2/M3 Macs, `appleh16camerad` on H16 ISP Macs, `cameracaptured`
+    /// on Exclaves-backed Macs) and legacy built-in `AppleCamera` DAL.
+    /// Intentionally excludes USB UVC / external-display DAL plug-ins (`uvcassistantextension`, `DAL.VDC-4`)
+    /// so external cameras can never inherit built-in-only privileges (e.g. `inferredDynamic` evolution).
+    private static let approvedBuiltInPlugInPathsByBundleID: [String: [URL]] = [
+        "com.apple.cameracaptured": [
+            URL(fileURLWithPath: "/usr/libexec/cameracaptured"),
+        ],
+        "com.apple.appleh13camerad": [
+            URL(fileURLWithPath: "/usr/sbin/appleh13camerad"),
+        ],
+        "com.apple.appleh16camerad": [
+            URL(fileURLWithPath: "/usr/sbin/appleh16camerad"),
+            URL(fileURLWithPath: "/usr/libexec/cameraispd"),
+        ],
+        "com.apple.cameraispd": [
+            URL(fileURLWithPath: "/usr/libexec/cameraispd"),
+        ],
+        "com.apple.cmio.DAL.AppleCamera": [
+            URL(fileURLWithPath: "/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/Resources/AppleCamera.plugin"),
+            URL(fileURLWithPath: "/Library/CoreMediaIO/Plug-Ins/DAL/AppleCamera.plugin"),
+        ],
     ]
 
     /// Apple-signed physical UVC/display camera CMIO providers and their system bundle locations.
@@ -353,15 +383,61 @@ nonisolated enum CameraDeviceSelector {
 
     private static let approvedExternalPlugInBundleIDs: Set<String> = Set(approvedExternalPlugInPathsByBundleID.keys)
 
+    static let continuityCapturePlugInBundleID = "com.apple.cmio.ContinuityCaptureAgent"
+
     private static let disallowedPlugInBundleIDs: Set<String> = [
-        "com.apple.cmio.ContinuityCaptureAgent",
+        continuityCapturePlugInBundleID,
         "com.apple.cmio.iOSScreenCaptureAssistant",
         "com.apple.cmio.DAL.iOSScreenCapture",
         "com.apple.cmio.videodriverkithostextension",
+        "com.apple.cmio.LaunchCMIOUserExtensionsAgent",
     ]
 
-    /// Per-process cache for Apple system plug-in code-signature checks (SSV-immutable per boot).
+    /// Per-process bounded cache for Apple system plug-in code-signature checks (SSV-immutable per boot).
+    private static let maxPlugInSignatureCacheEntries = 32
     private static let plugInSignatureValidityCache = Mutex<[String: Bool]>([:])
+
+    static func isContinuityCamera(
+        deviceType: AVCaptureDevice.DeviceType,
+        plugInBundleID: String?
+    ) -> Bool {
+        deviceType == .continuityCamera || plugInBundleID == continuityCapturePlugInBundleID
+    }
+
+    /// Matches Apple Silicon H-series built-in ISP camera daemon bundle IDs
+    /// (`com.apple.appleh<digits>camerad`, e.g. `com.apple.appleh13camerad`, `com.apple.appleh16camerad`,
+    /// or future generations) using strict non-zero-prefixed ASCII digits so candidate path lookup has
+    /// zero traversal surface.
+    static func isAppleSiliconBuiltInCameraDaemonBundleID(_ bundleID: String) -> Bool {
+        let prefix = "com.apple.appleh"
+        let suffix = "camerad"
+        guard bundleID.hasPrefix(prefix),
+              bundleID.hasSuffix(suffix),
+              bundleID.count > prefix.count + suffix.count else {
+            return false
+        }
+        let digits = bundleID.dropFirst(prefix.count).dropLast(suffix.count)
+        guard (1...3).contains(digits.count),
+              let first = digits.first,
+              first != "0" else {
+            return false
+        }
+        return digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func builtInPlugInCandidateURLs(for bundleID: String) -> [URL]? {
+        if let known = approvedBuiltInPlugInPathsByBundleID[bundleID] {
+            return known
+        }
+        guard isAppleSiliconBuiltInCameraDaemonBundleID(bundleID) else {
+            return nil
+        }
+        let daemonName = String(bundleID.dropFirst("com.apple.".count))
+        return [
+            URL(fileURLWithPath: "/usr/sbin/\(daemonName)"),
+            URL(fileURLWithPath: "/usr/libexec/\(daemonName)"),
+        ]
+    }
 
     private static func makeDeviceIdentity(
         for device: AVCaptureDevice,
@@ -419,22 +495,67 @@ nonisolated enum CameraDeviceSelector {
         _ device: AVCaptureDevice,
         catalog: CMIODeviceCatalog
     ) -> Bool {
+        // Short-circuit cheap in-memory device checks before querying CMIO or verifying code signatures.
         guard device.isConnected,
               !device.isSuspended,
-              device.deviceType == .builtInWideAngleCamera else {
+              device.deviceType == .builtInWideAngleCamera,
+              !disallowedNonPhysicalTransportTypes.contains(device.transportType) else {
             return false
         }
-        let plugInBundleID = catalog.plugInBundleID(for: device.uniqueID)
-        guard !isVirtualCamera(
-            transportType: device.transportType,
+        return isUsableBuiltInCamera(device, plugInBundleID: catalog.plugInBundleID(for: device.uniqueID))
+    }
+
+    private static func isUsableBuiltInCamera(
+        _ device: AVCaptureDevice,
+        plugInBundleID: String?
+    ) -> Bool {
+        guard device.isConnected,
+              !device.isSuspended,
+              device.deviceType == .builtInWideAngleCamera,
+              !disallowedNonPhysicalTransportTypes.contains(device.transportType),
+              let plugInBundleID else {
+            return false
+        }
+        return isUsableBuiltInCamera(
             deviceType: device.deviceType,
+            isConnected: device.isConnected,
+            isSuspended: device.isSuspended,
+            transportType: device.transportType,
             plugInBundleID: plugInBundleID,
+            hasValidPluginSignature: hasValidBuiltInPlugInSignature(bundleID: plugInBundleID),
             modelID: device.modelID,
             localizedName: device.localizedName
-        ) else {
+        )
+    }
+
+    static func isUsableBuiltInCamera(
+        deviceType: AVCaptureDevice.DeviceType,
+        isConnected: Bool,
+        isSuspended: Bool,
+        transportType: Int32,
+        plugInBundleID: String?,
+        hasValidPluginSignature: Bool,
+        modelID: String,
+        localizedName: String
+    ) -> Bool {
+        guard isConnected,
+              !isSuspended,
+              deviceType == .builtInWideAngleCamera,
+              !disallowedNonPhysicalTransportTypes.contains(transportType),
+              !isVirtualCamera(
+                transportType: transportType,
+                deviceType: deviceType,
+                plugInBundleID: plugInBundleID,
+                modelID: modelID,
+                localizedName: localizedName
+              ),
+              let plugInBundleID else {
             return false
         }
-        return plugInBundleID == "com.apple.cameracaptured"
+        return isAllowedBuiltInPlugIn(
+            bundleID: plugInBundleID,
+            hasValidAppleSignature: hasValidPluginSignature
+        )
     }
 
     /// Apple first-party external display cameras (e.g. Apple Studio Display, Thunderbolt Display)
@@ -444,13 +565,24 @@ nonisolated enum CameraDeviceSelector {
         _ device: AVCaptureDevice,
         metadata: CMIODeviceMetadata
     ) -> Bool {
-        isUsableAppleDisplayCamera(
+        guard device.isConnected,
+              !device.isSuspended,
+              device.deviceType == .external,
+              ExternalCameraMatchIdentity.normalizedManufacturer(metadata.manufacturer) == "Apple Inc.",
+              !disallowedNonPhysicalTransportTypes.contains(device.transportType),
+              let plugInBundleID = metadata.plugInBundleID,
+              !disallowedPlugInBundleIDs.contains(plugInBundleID) else {
+            return false
+        }
+        let hasValidSignature = hasValidExternalPlugInSignature(bundleID: plugInBundleID)
+            || hasValidBuiltInPlugInSignature(bundleID: plugInBundleID)
+        return isUsableAppleDisplayCamera(
             deviceType: device.deviceType,
             isConnected: device.isConnected,
             isSuspended: device.isSuspended,
             transportType: device.transportType,
-            plugInBundleID: metadata.plugInBundleID,
-            hasValidPluginSignature: hasValidExternalPlugInSignature(bundleID: metadata.plugInBundleID),
+            plugInBundleID: plugInBundleID,
+            hasValidPluginSignature: hasValidSignature,
             manufacturer: metadata.manufacturer,
             modelID: device.modelID,
             localizedName: device.localizedName
@@ -472,18 +604,24 @@ nonisolated enum CameraDeviceSelector {
               !isSuspended,
               deviceType == .external,
               ExternalCameraMatchIdentity.normalizedManufacturer(manufacturer) == "Apple Inc.",
-              !disallowedAppleDisplayTransportTypes.contains(transportType),
+              !disallowedNonPhysicalTransportTypes.contains(transportType),
               !hasVirtualName(modelID: modelID, localizedName: localizedName),
               let plugInBundleID,
               !disallowedPlugInBundleIDs.contains(plugInBundleID) else {
             return false
         }
-        return plugInBundleID == "com.apple.cameracaptured"
+        return isAllowedBuiltInPlugIn(bundleID: plugInBundleID, hasValidAppleSignature: hasValidPluginSignature)
             || isAllowedExternalPlugIn(bundleID: plugInBundleID, hasValidAppleSignature: hasValidPluginSignature)
     }
 
     /// External cameras require an Apple-signed physical UVC/display CMIO plug-in and physical transport.
     static func isUsableExternalCamera(_ device: AVCaptureDevice) -> Bool {
+        guard device.isConnected,
+              !device.isSuspended,
+              device.deviceType == .external,
+              physicalExternalTransportTypes.contains(device.transportType) else {
+            return false
+        }
         let meta = CMIODeviceCatalog.current().metadata(for: device)
         return isUsableExternalCamera(device, metadata: meta)
     }
@@ -492,13 +630,20 @@ nonisolated enum CameraDeviceSelector {
         _ device: AVCaptureDevice,
         metadata: CMIODeviceMetadata
     ) -> Bool {
-        isUsableExternalCamera(
+        guard device.isConnected,
+              !device.isSuspended,
+              device.deviceType == .external,
+              physicalExternalTransportTypes.contains(device.transportType),
+              let plugInBundleID = metadata.plugInBundleID else {
+            return false
+        }
+        return isUsableExternalCamera(
             deviceType: device.deviceType,
             isConnected: device.isConnected,
             isSuspended: device.isSuspended,
             transportType: device.transportType,
-            plugInBundleID: metadata.plugInBundleID,
-            hasValidPluginSignature: hasValidExternalPlugInSignature(bundleID: metadata.plugInBundleID),
+            plugInBundleID: plugInBundleID,
+            hasValidPluginSignature: hasValidExternalPlugInSignature(bundleID: plugInBundleID),
             modelID: device.modelID,
             localizedName: device.localizedName
         )
@@ -530,8 +675,32 @@ nonisolated enum CameraDeviceSelector {
         return true
     }
 
+    static func isAllowedBuiltInPlugIn(bundleID: String, hasValidAppleSignature: Bool) -> Bool {
+        guard hasValidAppleSignature,
+              !disallowedPlugInBundleIDs.contains(bundleID) else {
+            return false
+        }
+        return approvedBuiltInPlugInPathsByBundleID[bundleID] != nil
+            || isAppleSiliconBuiltInCameraDaemonBundleID(bundleID)
+    }
+
     static func isAllowedExternalPlugIn(bundleID: String, hasValidAppleSignature: Bool) -> Bool {
         hasValidAppleSignature && approvedExternalPlugInBundleIDs.contains(bundleID)
+    }
+
+    static func hasValidBuiltInPlugInSignature(bundleID: String?) -> Bool {
+        guard let bundleID,
+              !disallowedPlugInBundleIDs.contains(bundleID),
+              let candidateURLs = builtInPlugInCandidateURLs(for: bundleID) else {
+            return false
+        }
+        let isKnownStaticKey = (approvedBuiltInPlugInPathsByBundleID[bundleID] != nil)
+        return checkCachedApplePlugInSignature(
+            cacheKey: "builtin:\(bundleID)",
+            bundleID: bundleID,
+            candidateURLs: candidateURLs,
+            cacheNegativeResult: isKnownStaticKey
+        )
     }
 
     static func hasValidExternalPlugInSignature(bundleID: String?) -> Bool {
@@ -539,23 +708,65 @@ nonisolated enum CameraDeviceSelector {
               let candidateURLs = approvedExternalPlugInPathsByBundleID[bundleID] else {
             return false
         }
-        if let cached = plugInSignatureValidityCache.withLock({ $0[bundleID] }) {
+        return checkCachedApplePlugInSignature(
+            cacheKey: "external:\(bundleID)",
+            bundleID: bundleID,
+            candidateURLs: candidateURLs,
+            cacheNegativeResult: true
+        )
+    }
+
+    private static func checkCachedApplePlugInSignature(
+        cacheKey: String,
+        bundleID: String,
+        candidateURLs: [URL],
+        cacheNegativeResult: Bool
+    ) -> Bool {
+        if let cached = plugInSignatureValidityCache.withLock({ $0[cacheKey] }) {
             return cached
         }
-        let isValid = verifyExternalPlugInSignatureUncached(bundleID: bundleID, candidateURLs: candidateURLs)
-        plugInSignatureValidityCache.withLock { $0[bundleID] = isValid }
+        let isValid = verifyApplePlugInSignatureUncached(bundleID: bundleID, candidateURLs: candidateURLs)
+        if isValid || cacheNegativeResult {
+            plugInSignatureValidityCache.withLock { cache in
+                if cache[cacheKey] != nil || cache.count < maxPlugInSignatureCacheEntries {
+                    cache[cacheKey] = isValid
+                }
+            }
+        }
         return isValid
     }
 
-    private static func verifyExternalPlugInSignatureUncached(bundleID: String, candidateURLs: [URL]) -> Bool {
+    private static func isSafeSigningIdentifier(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty, bundleID.count <= 128 else { return false }
+        return bundleID.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
+                || scalar == "."
+                || scalar == "-"
+        }
+    }
+
+    private static func verifyApplePlugInSignatureUncached(bundleID: String, candidateURLs: [URL]) -> Bool {
+        guard isSafeSigningIdentifier(bundleID) else { return false }
         var requirement: SecRequirement?
         let requirementText = "anchor apple and identifier \"\(bundleID)\"" as CFString
         guard SecRequirementCreateWithString(requirementText, [], &requirement) == errSecSuccess,
               let requirement else {
             return false
         }
-        for plugInURL in candidateURLs where FileManager.default.fileExists(atPath: plugInURL.path) {
-            guard Bundle(url: plugInURL)?.bundleIdentifier == bundleID else { continue }
+        let fm = FileManager.default
+        for plugInURL in candidateURLs {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: plugInURL.path, isDirectory: &isDirectory) else {
+                continue
+            }
+            // Directory bundles (`.plugin`, `.systemextension`) must also declare matching CFBundleIdentifier;
+            // standalone Apple system executables (`/usr/sbin/appleh13camerad`, `/usr/libexec/cameracaptured`)
+            // carry an embedded Info.plist verified directly by `SecStaticCodeCheckValidity`.
+            if isDirectory.boolValue {
+                guard Bundle(url: plugInURL)?.bundleIdentifier == bundleID else { continue }
+            }
             var staticCode: SecStaticCode?
             guard SecStaticCodeCreateWithPath(plugInURL as CFURL, [], &staticCode) == errSecSuccess,
                   let staticCode else {
@@ -646,11 +857,14 @@ nonisolated enum CameraDeviceSelector {
     ) -> EnrollmentCameraCandidates<CameraDeviceSelection> {
         let catalog = CMIODeviceCatalog.current()
         if let builtIn = selectBuiltInCamera(using: catalog) {
-            let meta = catalog.metadata(for: builtIn)
             return EnrollmentCameraCandidates(
                 builtIn: CameraDeviceSelection(
                     device: builtIn,
-                    identity: makeDeviceIdentity(for: builtIn, source: .builtIn, manufacturer: meta.manufacturer)
+                    identity: makeDeviceIdentity(
+                        for: builtIn,
+                        source: .builtIn,
+                        manufacturer: catalog.resolvedManufacturer(for: builtIn)
+                    )
                 ),
                 appleDisplay: nil,
                 external: nil
@@ -750,10 +964,13 @@ nonisolated enum CameraDeviceSelector {
     ) -> CameraDeviceSelection? {
         let catalog = CMIODeviceCatalog.current()
         if let builtIn = selectBuiltInCamera(using: catalog) {
-            let meta = catalog.metadata(for: builtIn)
             return CameraDeviceSelection(
                 device: builtIn,
-                identity: makeDeviceIdentity(for: builtIn, source: .builtIn, manufacturer: meta.manufacturer)
+                identity: makeDeviceIdentity(
+                    for: builtIn,
+                    source: .builtIn,
+                    manufacturer: catalog.resolvedManufacturer(for: builtIn)
+                )
             )
         }
         let (appleDisplay, externals) = discoverExternalCandidates(using: catalog)
@@ -783,26 +1000,39 @@ nonisolated enum CameraDeviceSelector {
     nonisolated struct DiagnosticCameraRecord: @unchecked Sendable {
         let device: AVCaptureDevice
         let plugInBundleID: String?
+        let manufacturer: String?
         let isVirtual: Bool
         let isUsableAppleCamera: Bool
+        let isUsableExternalCamera: Bool
         let isSelectedDefault: Bool
     }
 
     static func collectDiagnosticCameraRecords() -> [DiagnosticCameraRecord] {
         let catalog = CMIODeviceCatalog.current()
-        let defaultSelectedID: String?
-        if let builtIn = selectBuiltInCamera(using: catalog) {
-            defaultSelectedID = builtIn.uniqueID
-        } else {
-            defaultSelectedID = discoverExternalCandidates(using: catalog).appleDisplay?.device.uniqueID
-        }
+        let preferredBuiltInID = AVCaptureDevice.default(
+            .builtInWideAngleCamera,
+            for: .video,
+            position: .unspecified
+        )?.uniqueID
 
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
             mediaType: .video,
             position: .unspecified
         )
-        return discovery.devices.map { device in
+
+        var preferredBuiltInUsableID: String?
+        var firstBuiltInUsableID: String?
+        var firstAppleDisplayUsableID: String?
+
+        let evaluated: [(
+            device: AVCaptureDevice,
+            plugInBundleID: String?,
+            manufacturer: String?,
+            isVirtual: Bool,
+            isAppleUsable: Bool,
+            isExternalUsable: Bool
+        )] = discovery.devices.map { device in
             let meta = catalog.metadata(for: device)
             let isVirtual = isVirtualCamera(
                 transportType: device.transportType,
@@ -811,14 +1041,45 @@ nonisolated enum CameraDeviceSelector {
                 modelID: device.modelID,
                 localizedName: device.localizedName
             )
-            let isAppleUsable = isUsableBuiltInCamera(device, catalog: catalog)
-                || isUsableAppleDisplayCamera(device, metadata: meta)
-            return DiagnosticCameraRecord(
+            let isBuiltInUsable = isUsableBuiltInCamera(device, plugInBundleID: meta.plugInBundleID)
+            let isAppleDisplayUsable = !isBuiltInUsable && isUsableAppleDisplayCamera(device, metadata: meta)
+            let isAppleUsable = isBuiltInUsable || isAppleDisplayUsable
+            let isExternalUsable = !isAppleUsable && isUsableExternalCamera(device, metadata: meta)
+
+            if isBuiltInUsable {
+                if preferredBuiltInID == device.uniqueID {
+                    preferredBuiltInUsableID = device.uniqueID
+                }
+                if firstBuiltInUsableID == nil {
+                    firstBuiltInUsableID = device.uniqueID
+                }
+            } else if isAppleDisplayUsable, firstAppleDisplayUsableID == nil {
+                firstAppleDisplayUsableID = device.uniqueID
+            }
+
+            return (
                 device: device,
                 plugInBundleID: meta.plugInBundleID,
+                manufacturer: meta.manufacturer,
                 isVirtual: isVirtual,
-                isUsableAppleCamera: isAppleUsable,
-                isSelectedDefault: (defaultSelectedID != nil && device.uniqueID == defaultSelectedID)
+                isAppleUsable: isAppleUsable,
+                isExternalUsable: isExternalUsable
+            )
+        }
+
+        let defaultSelectedID = preferredBuiltInUsableID
+            ?? firstBuiltInUsableID
+            ?? firstAppleDisplayUsableID
+
+        return evaluated.map { item in
+            DiagnosticCameraRecord(
+                device: item.device,
+                plugInBundleID: item.plugInBundleID,
+                manufacturer: item.manufacturer,
+                isVirtual: item.isVirtual,
+                isUsableAppleCamera: item.isAppleUsable,
+                isUsableExternalCamera: item.isExternalUsable,
+                isSelectedDefault: (defaultSelectedID != nil && item.device.uniqueID == defaultSelectedID)
             )
         }
     }
