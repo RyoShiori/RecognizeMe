@@ -230,7 +230,25 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
                 isFaceOccluded = true
                 landmarksRequest.inputFaceObservations = [face]
                 qualityRequest.inputFaceObservations = [face]
-                if (try? handler.perform([landmarksRequest, qualityRequest])) != nil {
+
+                // Judge landmarks and capture quality on the image the new preprocessing produces:
+                // a dim frame is lifted toward the target exposure before Vision scores it, so a dark
+                // room is no longer rejected before the brightness correction can run. The reported
+                // face luminance is the conditioned one, so the lighting gate below judges the same
+                // image instead of the raw (still dark) frame.
+                var scoringHandler = handler
+                if let rawFaceLuminance = faceMeanLuminance,
+                   let conditioned = cropExtractor.conditionedFrame(
+                       from: pixelBuffer,
+                       faceBoundingBox: face.boundingBox,
+                       faceMeanLuminance: rawFaceLuminance,
+                       configuration: FacePreprocessConfiguration.default
+                   ) {
+                    scoringHandler = VNImageRequestHandler(cgImage: conditioned.image, orientation: .up, options: [:])
+                    faceMeanLuminance = conditioned.meanLuminance
+                }
+
+                if (try? scoringHandler.perform([landmarksRequest, qualityRequest])) != nil {
                     if let landmarkFace = landmarksRequest.results?.first {
                         detectedLandmarkFace = landmarkFace
                         let occlusion = FaceCropExtractor.evaluateOcclusionAndEyes(
@@ -249,6 +267,10 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
         }
 
         guard !checkInvalidated() else { return }
+
+        // Preview follow (Center Stage style): stream the face centre before the gates run, so the
+        // notch camera view can drift toward the face while guidance text is shown.
+        onEvent(.previewFaceCenterChanged(visibleCenter))
 
         // 4. Single-feedback arbitration (7-tier priority + ALS dark hysteresis + 1.0 s no-face + 0.30 s debounce + immediate clear).
         let metrics = FrameGateMetrics(

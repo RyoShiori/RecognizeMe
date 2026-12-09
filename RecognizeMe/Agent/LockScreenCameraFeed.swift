@@ -7,6 +7,8 @@
 //    - Strictly off `@MainActor` (`sessionQueue` + `videoQueue`).
 //    - Never triggers TCC permission prompts on the lock screen (checks `.authorized` upfront).
 //    - Uses `.upMirrored` orientation matching `FaceCropExtractor` enrollment crops 1:1.
+//    - Prefers the native 1080p preset (matching enrollment capture) so a face that is farther
+//      from the display still carries enough real pixels for alignment; falls back to 720p.
 //    - Drops frames while a probe evaluation is in flight and paces delivery (~10 Hz) so
 //      `AntiSpoofingEvaluator` observes natural inter-frame micro-variation across the 3-frame quorum.
 //    - Skips cold-start ISP auto-exposure / temporal-NR warm-up frames (`>= 0.75 s`, up to `1.10 s`
@@ -269,7 +271,11 @@ nonisolated final class LockScreenCameraFeed: NSObject, @unchecked Sendable {
             return
         }
 
-        if newSession.canSetSessionPreset(.hd1280x720) {
+        // Prefer 1080p: enrollment captures at 1080p, and probe frames at the same resolution give
+        // distant faces ~2.25x more pixels (a real "zoom" the software upscaler cannot invent).
+        if newSession.canSetSessionPreset(.hd1920x1080) {
+            newSession.sessionPreset = .hd1920x1080
+        } else if newSession.canSetSessionPreset(.hd1280x720) {
             newSession.sessionPreset = .hd1280x720
         } else if newSession.canSetSessionPreset(.high) {
             newSession.sessionPreset = .high

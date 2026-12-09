@@ -80,9 +80,16 @@ struct NotchCaptureView: View {
                     }
 
                     if let previewLayer = coordinator.previewLayer {
+                        // Center Stage style: the live feed drifts slightly toward the face. The pan
+                        // happens INSIDE the fixed preview layer (see `VideoPreviewNSView.layout`),
+                        // so the video can never leave the rounded card. The ring and all gates stay
+                        // anchored to the real frame.
+                        let follow = coordinator.previewFollowTransform
                         VideoPreviewHostView(
                             previewLayer: previewLayer,
-                            zoomScale: 1.0,
+                            zoomScale: follow.zoom,
+                            followOffset: follow.offset,
+                            cornerRadius: metrics.previewCornerRadius,
                             isBlurred: shouldBlurPreview
                         )
                         .opacity(coordinator.hasLiveCameraFrame ? 1.0 : 0.0)
@@ -196,22 +203,40 @@ private struct NotchCancelButton: View {
 struct VideoPreviewHostView: NSViewRepresentable {
     let previewLayer: AVCaptureVideoPreviewLayer
     var zoomScale: CGFloat = 1.0
+    /// Pan as a fraction of the card size (`0...1`); positive y moves the video down.
+    var followOffset: CGSize = .zero
+    /// Rounded clip applied by AppKit itself, so the video never spills past the card corners.
+    var cornerRadius: CGFloat = 28
     var isBlurred: Bool = false
 
     func makeNSView(context: Context) -> VideoPreviewNSView {
         let view = VideoPreviewNSView()
-        view.attach(previewLayer: previewLayer, zoomScale: zoomScale, isBlurred: isBlurred)
+        view.attach(
+            previewLayer: previewLayer,
+            zoomScale: zoomScale,
+            followOffset: followOffset,
+            cornerRadius: cornerRadius,
+            isBlurred: isBlurred
+        )
         return view
     }
 
     func updateNSView(_ nsView: VideoPreviewNSView, context: Context) {
-        nsView.attach(previewLayer: previewLayer, zoomScale: zoomScale, isBlurred: isBlurred)
+        nsView.attach(
+            previewLayer: previewLayer,
+            zoomScale: zoomScale,
+            followOffset: followOffset,
+            cornerRadius: cornerRadius,
+            isBlurred: isBlurred
+        )
     }
 }
 
 final class VideoPreviewNSView: NSView {
     private weak var hostedLayer: AVCaptureVideoPreviewLayer?
     private var zoomScale: CGFloat = 1.0
+    private var followOffset: CGSize = .zero
+    private var cornerRadius: CGFloat = 28
     private var isCurrentlyBlurred: Bool = false
     private let blurTargetRadius: Double = 13.0
 
@@ -220,15 +245,28 @@ final class VideoPreviewNSView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
-    func attach(previewLayer: AVCaptureVideoPreviewLayer, zoomScale: CGFloat, isBlurred: Bool) {
+    func attach(
+        previewLayer: AVCaptureVideoPreviewLayer,
+        zoomScale: CGFloat,
+        followOffset: CGSize,
+        cornerRadius: CGFloat,
+        isBlurred: Bool
+    ) {
         let zoomChanged = self.zoomScale != zoomScale
+            || self.followOffset != followOffset
+            || self.cornerRadius != cornerRadius
         self.zoomScale = zoomScale
+        self.followOffset = followOffset
+        self.cornerRadius = cornerRadius
+        layer?.cornerRadius = cornerRadius
         let layerChanged = hostedLayer !== previewLayer
 
         if layerChanged {
@@ -297,11 +335,14 @@ final class VideoPreviewNSView: NSView {
         let z = max(1.0, zoomScale)
         let scaledW = z * b.width
         let scaledH = z * b.height
-        let originX = b.minX + (b.width - scaledW) * 0.5
-        let originY = b.minY + (b.height - scaledH) * 0.5
+        // Pan stays inside this view: `masksToBounds` + the rounded corner radius clip the video,
+        // so the zoomed feed can never draw outside the preview card (not even on the corners).
+        let originX = b.minX + (b.width - scaledW) * 0.5 + followOffset.width * b.width
+        let originY = b.minY + (b.height - scaledH) * 0.5 - followOffset.height * b.height
 
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        CATransaction.setAnimationDuration(0.28)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         previewLayer.frame = CGRect(x: originX, y: originY, width: scaledW, height: scaledH)
         if let connection = previewLayer.connection,
            connection.isVideoMirroringSupported,

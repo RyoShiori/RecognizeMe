@@ -12,6 +12,10 @@
 //      scaled for any target `sideLength`).
 //    - Fallback path: when an extreme profile lacks reliable eye/mouth landmarks, performs
 //      a centered square crop around the face bounding box.
+//    - Inputs are conditioned by `FaceImagePreprocessor` before inference: distant faces are zoomed
+//      (Lanczos re-render of the sampled region, similarity path only) and every rendered grayscale
+//      crop is gamma-corrected toward a well-exposed mean, so enrollment templates and lock-screen
+//      probes stay comparable and the embedding model always sees a usable face snapshot.
 //
 
 import CoreGraphics
@@ -19,8 +23,11 @@ import CoreImage
 import Foundation
 import Synchronization
 import Vision
+import os
 
 nonisolated final class FaceAligner: @unchecked Sendable {
+    private static let preprocessLogger = Logger(subsystem: "ryo.RecognizeMe", category: "FacePreprocess")
+
     private struct VisionRequests: @unchecked Sendable {
         let rectRequest: VNDetectFaceRectanglesRequest = {
             let req = VNDetectFaceRectanglesRequest()
@@ -54,12 +61,14 @@ nonisolated final class FaceAligner: @unchecked Sendable {
 
     private let ciContext: CIContext
     private let visionRequests = Mutex<VisionRequests>(VisionRequests())
+    private let preprocessConfiguration: FacePreprocessConfiguration
 
-    init() {
+    init(preprocessConfiguration: FacePreprocessConfiguration = .default) {
         self.ciContext = CIContext(options: [
             .useSoftwareRenderer: false,
             .cacheIntermediates: false,
         ])
+        self.preprocessConfiguration = preprocessConfiguration
     }
 
     /// Detects landmarks on `image` (if not supplied) and returns an aligned grayscale square crop.
@@ -87,13 +96,23 @@ nonisolated final class FaceAligner: @unchecked Sendable {
             fivePts = nil
         }
 
-        if let fivePts,
-           let aligned = renderSimilarityAlignedGrayscale(
-               image: image,
-               sourcePointsTopLeft: fivePts.asArray,
-               targetSideLength: targetSideLength
-           ) {
-            return aligned
+        if let fivePts {
+            // Distance compensation: re-render the sampled face region at a fixed working
+            // resolution when the face is small in the frame (no-op for well-framed faces).
+            let zoomed = zoomedFaceInput(
+                image: image,
+                fivePoints: fivePts,
+                targetSideLength: targetSideLength
+            )
+            let workingImage = zoomed?.image ?? image
+            let workingPoints = zoomed?.fivePoints ?? fivePts
+            if let aligned = renderSimilarityAlignedGrayscale(
+                image: workingImage,
+                sourcePointsTopLeft: workingPoints.asArray,
+                targetSideLength: targetSideLength
+            ) {
+                return aligned
+            }
         }
 
         // Graceful fallback: centered square crop (using face box if available, else full image).
@@ -316,23 +335,88 @@ nonisolated final class FaceAligner: @unchecked Sendable {
         return CGAffineTransform(a: a, b: b, c: -b, d: a, tx: tx, ty: ty)
     }
 
+    /// Source -> 112 px ArcFace template similarity transform in CoreImage bottom-left coordinates.
+    /// Shared with `FaceZoomPlanner`, which inverse-maps the template square to find exactly the
+    /// source region the warp samples.
+    static func alignmentTransform(
+        sourcePointsTopLeft: [CGPoint],
+        imageHeight: Int,
+        targetSideLength: Int
+    ) -> CGAffineTransform? {
+        let scale = Double(targetSideLength) / 112.0
+        let dstTopLeft = arcFaceTemplate112.map {
+            CGPoint(x: Double($0.x) * scale, y: Double($0.y) * scale)
+        }
+
+        // Convert both source and destination points into CoreImage bottom-left coordinates.
+        let srcH = Double(imageHeight)
+        let dstH = Double(targetSideLength)
+        let srcBottomLeft = sourcePointsTopLeft.map { CGPoint(x: $0.x, y: srcH - Double($0.y)) }
+        let dstBottomLeft = dstTopLeft.map { CGPoint(x: $0.x, y: dstH - Double($0.y)) }
+
+        return estimateSimilarityTransform(source: srcBottomLeft, destination: dstBottomLeft)
+    }
+
+    /// Crops the face region and Lanczos-resamples it up to the working resolution when the face is
+    /// far from the camera, so the aligned crop is built from real detail instead of interpolating
+    /// a few pixels. Returns `nil` when no zoom is warranted.
+    private func zoomedFaceInput(
+        image: CGImage,
+        fivePoints: FivePointFaceLandmarks,
+        targetSideLength: Int
+    ) -> (image: CGImage, fivePoints: FivePointFaceLandmarks)? {
+        guard let plan = FaceZoomPlanner.plan(
+            imageWidth: image.width,
+            imageHeight: image.height,
+            fivePoints: fivePoints,
+            targetSideLength: targetSideLength,
+            configuration: preprocessConfiguration
+        ) else {
+            return nil
+        }
+
+        let imageHeight = CGFloat(image.height)
+        let crop = plan.cropRectTopLeft
+        let bottomLeftRect = CGRect(
+            x: crop.minX,
+            y: imageHeight - crop.maxY,
+            width: crop.width,
+            height: crop.height
+        )
+        let cropped = CIImage(cgImage: image)
+            .cropped(to: bottomLeftRect)
+            .transformed(by: CGAffineTransform(translationX: -bottomLeftRect.minX, y: -bottomLeftRect.minY))
+        let scaled = cropped.applyingFilter("CILanczosScaleTransform", parameters: [
+            "inputScale": plan.scale,
+            "inputAspectRatio": 1.0,
+        ])
+
+        let outputWidth = Int((crop.width * plan.scale).rounded(.down))
+        let outputHeight = Int((crop.height * plan.scale).rounded(.down))
+        guard outputWidth >= 16, outputHeight >= 16,
+              let zoomed = ciContext.createCGImage(
+                  scaled,
+                  from: CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight)
+              ) else {
+            return nil
+        }
+
+        Self.preprocessLogger.debug(
+            "face zoom applied factor=\(plan.zoomFactor, format: .fixed(precision: 2)) source=\(image.width)x\(image.height) crop=\(Int(crop.width))x\(Int(crop.height)) output=\(zoomed.width)x\(zoomed.height)"
+        )
+        return (zoomed, plan.fivePoints)
+    }
+
     private func renderSimilarityAlignedGrayscale(
         image: CGImage,
         sourcePointsTopLeft: [CGPoint],
         targetSideLength: Int
     ) -> GrayscaleFaceCrop? {
-        let scale = Double(targetSideLength) / 112.0
-        let dstTopLeft = Self.arcFaceTemplate112.map {
-            CGPoint(x: Double($0.x) * scale, y: Double($0.y) * scale)
-        }
-
-        // Convert both source and destination points into CoreImage bottom-left coordinates.
-        let srcH = Double(image.height)
-        let dstH = Double(targetSideLength)
-        let srcBottomLeft = sourcePointsTopLeft.map { CGPoint(x: $0.x, y: srcH - Double($0.y)) }
-        let dstBottomLeft = dstTopLeft.map { CGPoint(x: $0.x, y: dstH - Double($0.y)) }
-
-        guard let transform = Self.estimateSimilarityTransform(source: srcBottomLeft, destination: dstBottomLeft) else {
+        guard let transform = Self.alignmentTransform(
+            sourcePointsTopLeft: sourcePointsTopLeft,
+            imageHeight: image.height,
+            targetSideLength: targetSideLength
+        ) else {
             return nil
         }
 
@@ -401,10 +485,21 @@ nonisolated final class FaceAligner: @unchecked Sendable {
             return true
         }
         guard rendered else { return nil }
-        return GrayscaleFaceCrop(
+
+        // Adaptive exposure: brighten dark captures / tame backlit or overexposed ones so the
+        // embedding model always receives a normally exposed face snapshot (no-op when the crop
+        // is already within the dead band around the target mean).
+        let crop = GrayscaleFaceCrop(
             sideLength: sideLength,
             pixels: pixels,
             usedFivePointAlignment: usedAlignment
         )
+        let normalized = FaceLuminanceNormalizer.normalize(crop, configuration: preprocessConfiguration)
+        if normalized.didAdjust {
+            Self.preprocessLogger.debug(
+                "face luminance normalized mean=\(normalized.measuredMeanLuminance, format: .fixed(precision: 1)) gamma=\(normalized.appliedGamma, format: .fixed(precision: 3)) gain=\(normalized.appliedGain, format: .fixed(precision: 3)) aligned=\(usedAlignment)"
+            )
+        }
+        return normalized.crop
     }
 }

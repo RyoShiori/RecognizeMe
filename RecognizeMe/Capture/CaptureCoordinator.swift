@@ -41,6 +41,9 @@ final class CaptureCoordinator {
     var isCancellingCapture: Bool = false
     var previewLayer: AVCaptureVideoPreviewLayer? = nil
     var hasLiveCameraFrame: Bool = false
+    /// Smoothed face centre (`0...1`, Vision bottom-left) in the visible 1:1 camera square.
+    /// Drives the gentle Center Stage style drift of the notch preview; `nil` before a face is found.
+    var previewFaceCenter: CGPoint? = nil
     var notchMetrics: NotchPanelMetrics = .resolve(for: nil)
     var externalCameraIdentity: CameraDeviceIdentity? = nil
 
@@ -452,6 +455,7 @@ final class CaptureCoordinator {
         case .previewLayerReady(let layer):
             // External-camera consent is completed before the engine configures and exposes its preview layer.
             previewLayer = layer
+            previewFaceCenter = nil
             presentAndExpandNotchPanel(runID: runID)
 
         case .firstFrameRendered:
@@ -506,6 +510,16 @@ final class CaptureCoordinator {
         case .feedbackChanged(let feedback):
             guard step == .capturing, (phase == .centerCapture || phase == .cardinalCapture) else { return }
             activeFeedback = feedback
+
+        case .previewFaceCenterChanged(let center):
+            guard step == .capturing, !isCancellingCapture, let center else { return }
+            // Exponential smoothing (~0.3 per analyzed frame) removes Vision box jitter before the
+            // view animates the rest of the way.
+            let previous = previewFaceCenter ?? center
+            previewFaceCenter = CGPoint(
+                x: previous.x + (center.x - previous.x) * 0.3,
+                y: previous.y + (center.y - previous.y) * 0.3
+            )
 
         case .cardinalTimeoutReached:
             transitionToCardinalTimeout()
@@ -692,6 +706,28 @@ final class CaptureCoordinator {
     }
 
     // MARK: - Notch Panel Expand / Retract Choreography
+
+    /// Gentle Center Stage style drift for the live notch preview: a pan of at most 5.5 % of the
+    /// preview card, plus the smallest zoom that keeps its edges covered. Deliberately small: the
+    /// framing gates still judge the raw frame, so the drift must never make a clearly off-centre
+    /// face look centred.
+    var previewFollowTransform: (zoom: CGFloat, offset: CGSize) {
+        guard let center = previewFaceCenter,
+              step == .capturing,
+              !isCancellingCapture,
+              phase != .saved else {
+            return (1.0, .zero)
+        }
+
+        let gain: CGFloat = 0.6
+        let maxPan: CGFloat = 0.055
+        // Vision y grows upward, SwiftUI offsets grow downward -> flip y.
+        let dx = min(maxPan, max(-maxPan, (0.5 - CGFloat(center.x)) * gain))
+        let dy = min(maxPan, max(-maxPan, (CGFloat(center.y) - 0.5) * gain))
+        let pan = max(abs(dx), abs(dy))
+        let zoom = 1.02 + 2.0 * pan
+        return (zoom, CGSize(width: dx, height: dy))
+    }
 
     func presentAndExpandNotchPanel(runID: UUID) {
         isNotchPresented = true

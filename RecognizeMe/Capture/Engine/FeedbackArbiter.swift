@@ -168,11 +168,13 @@ nonisolated final class FeedbackArbiter {
             return .eyesClosed
         }
 
-        // Tier 6: Capture quality gate (`>= 0.30`, fail-closed when missing)
+        // Tier 6: Capture quality gate (`>= 0.30` frontal, easing off for turned poses,
+        // fail-closed when missing)
         if conditions.contains(.quality) {
+            let required = Self.requiredCaptureQuality(metrics: metrics, configuration: config)
             guard let quality = metrics.captureQuality,
                   quality.isFinite,
-                  quality >= config.minCaptureQuality else {
+                  quality >= required else {
                 return .lowCaptureQuality
             }
         }
@@ -221,6 +223,19 @@ nonisolated final class FeedbackArbiter {
         }
 
         return nil
+    }
+
+    /// Vision's capture-quality score drops as the head turns away from the camera. Enrollment asks
+    /// for exactly those cardinal poses (look up / down / left / right), so the floor eases off with
+    /// the pose deviation: `0.30` frontal down to `0.18` at the edge of the pose envelope.
+    static func requiredCaptureQuality(
+        metrics: FrameGateMetrics,
+        configuration: FaceCaptureConfiguration
+    ) -> Double {
+        let yaw = abs(metrics.yawDegrees ?? 0.0)
+        let pitch = abs(metrics.pitchDegrees ?? 0.0)
+        let deviation = min(1.0, max(yaw / 40.0, pitch / 30.0))
+        return configuration.minCaptureQuality * (1.0 - 0.4 * deviation)
     }
 
     /// Runs priority arbitration + ALS dark hysteresis + `1.0 s` no-face timeout + `0.30 s` debounce + immediate clear on recovery.

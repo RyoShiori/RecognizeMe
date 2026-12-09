@@ -257,6 +257,89 @@ nonisolated final class FaceCropExtractor {
         return (cgImage, mappedFivePoints)
     }
 
+    // MARK: - 1b. Enrollment Frame Conditioning
+
+    /// Renders the mirrored camera frame with the same tone curve the new preprocessing applies to
+    /// the face crop. Enrollment runs Vision landmark and capture-quality checks on this image, so a
+    /// dim room is judged on the frame the face model will actually receive instead of being
+    /// rejected before the brightness correction can run. Returns `nil` when the face is already
+    /// inside the dead band, or too dark to recover without amplifying noise.
+    func conditionedFrame(
+        from pixelBuffer: CVPixelBuffer,
+        faceBoundingBox: CGRect,
+        faceMeanLuminance: Double,
+        configuration: FacePreprocessConfiguration = .default
+    ) -> (image: CGImage, meanLuminance: Double)? {
+        guard faceMeanLuminance.isFinite,
+              faceMeanLuminance >= configuration.minConditionableMeanLuminance else {
+            return nil
+        }
+        let curve = FaceLuminanceNormalizer.toneCurve(
+            forMeanLuminance: faceMeanLuminance,
+            configuration: configuration
+        )
+        guard !curve.isIdentity else { return nil }
+
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.upMirrored)
+        let extent = oriented.extent
+        guard extent.width >= 32, extent.height >= 32 else { return nil }
+
+        let adjusted = oriented
+            .applyingFilter("CIGammaAdjust", parameters: ["inputPower": curve.gamma])
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: curve.gain, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: curve.gain, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: curve.gain, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            ])
+        guard let image = ciContext.createCGImage(adjusted, from: extent) else { return nil }
+
+        // Measure the real result instead of trusting the filter colour space, so the lighting gate
+        // below judges exactly what Vision scored.
+        let topLeft = Self.topLeftRect(faceBoundingBox, width: image.width, height: image.height)
+        let measured = Self.sampleMeanLuminance(in: image, topLeftRect: topLeft)
+            ?? curve.map(faceMeanLuminance)
+        return (image, measured)
+    }
+
+    /// Converts a Vision bottom-left normalized box into top-left pixel coordinates.
+    static func topLeftRect(_ box: CGRect, width: Int, height: Int) -> CGRect {
+        CGRect(
+            x: box.minX * CGFloat(width),
+            y: (1.0 - box.maxY) * CGFloat(height),
+            width: box.width * CGFloat(width),
+            height: box.height * CGFloat(height)
+        )
+    }
+
+    /// Fast mean luminance of a top-left pixel rect (downscaled 8x8 gray render).
+    static func sampleMeanLuminance(in image: CGImage, topLeftRect rect: CGRect) -> Double? {
+        let steps = 8
+        let integral = rect.integral
+        guard integral.width >= 2, integral.height >= 2 else { return nil }
+        guard let cropped = image.cropping(to: integral) else { return nil }
+
+        var pixels = [UInt8](repeating: 0, count: steps * steps)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: steps,
+                height: steps,
+                bitsPerComponent: 8,
+                bytesPerRow: steps,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(cropped, in: CGRect(x: 0, y: 0, width: steps, height: steps))
+            return true
+        }
+        guard drawn else { return nil }
+
+        let sum = pixels.reduce(0) { $0 + Int($1) }
+        return Double(sum) / Double(pixels.count)
+    }
+
     // MARK: - 2. Mac Ambient Lighting Measurement (Direct ALS with Automatic EXIF Fallback)
 
     /// Measures ambient lighting by preferring direct read-only hardware ALS lux (`als_hid`),
@@ -592,7 +675,7 @@ nonisolated final class FaceCropExtractor {
     // MARK: - 3. Vision Landmark Occlusion & Eye Visibility Evaluator
 
     /// Evaluates landmark presence, confidence, and frontal Eye Aspect Ratio (`EAR`) while staying
-    /// tolerant of oblique cardinal head turns (`|yaw| > 22°` or `|pitch| > 18°`).
+    /// tolerant of oblique cardinal head turns (`|yaw| > 22°`, `pitch > 18°` or `pitch < -8°`).
     static func evaluateOcclusionAndEyes(
         face: VNFaceObservation,
         imageSize: CGSize,
@@ -618,7 +701,12 @@ nonisolated final class FaceCropExtractor {
         }
 
         var eyesClosed = false
-        if abs(yawDegrees) <= 22.0 && abs(pitchDegrees) <= 18.0 {
+        // The EAR gate only makes sense near a frontal / slightly-down head pose. When the user
+        // tilts the head up, the camera sees a lowered upper eyelid and a raised lower eyelid, so
+        // the visible eye opening shrinks and a wide-open eye scores like a closed one. The old
+        // `|pitch| <= 18` window covered the whole upward `north` bucket the enrollment asks for,
+        // which blocked that pose. The upward side is therefore excluded.
+        if abs(yawDegrees) <= 22.0 && pitchDegrees <= 18.0 && pitchDegrees >= -8.0 {
             let leftEAR = eyeAspectRatio(
                 region: leftEye,
                 faceBoundingBox: face.boundingBox,
