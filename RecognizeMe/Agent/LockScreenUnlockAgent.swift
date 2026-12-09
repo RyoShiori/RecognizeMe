@@ -238,6 +238,7 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var settingsReloadTask: Task<Void, Never>? = nil
     @ObservationIgnored private var pendingSettingsReload: Bool = false
     @ObservationIgnored private var lastPublishedSnapshot: RecognizeMeAgentStatusSnapshot? = nil
+    @ObservationIgnored private var lastTooFarAuditMediaTime: CFTimeInterval = -.infinity
 
     init(
         configuration: LockScreenUnlockAgentConfiguration = LockScreenUnlockAgentConfiguration(),
@@ -279,6 +280,7 @@ final class LockScreenUnlockAgent {
             )
         }
         self.unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
+        self.facePresenceDetector.updateUnlockDistancePreset(loadedSettings.unlockDistance)
         self.edgeLightStateMachine = LockScreenEdgeLightStateMachine(isSettingEnabled: loadedSettings.edgeLightEnabled)
 
         // Agent explicitly owns `LockScreenSessionMonitor` and drives `LockScreenIslandController`
@@ -533,10 +535,24 @@ final class LockScreenUnlockAgent {
         clean.sanitize()
         let wasEnabled = currentSettings.agentEnabled
         let previousEdgeLightEnabled = currentSettings.edgeLightEnabled
+        let previousUnlockDistance = currentSettings.unlockDistance
         currentSettings = clean
         configuration.maxFailedAttempts = clean.maxFailedAttempts
         configuration.attemptTimeoutSeconds = clean.idleTimeoutSeconds
         configuration.reauthTimeoutSeconds = clean.reauthTimeoutSeconds
+
+        facePresenceDetector.updateUnlockDistancePreset(clean.unlockDistance)
+        authSession?.updateMinFaceSpanRatio(clean.unlockDistance.minFaceSpanRatio)
+        if previousUnlockDistance != clean.unlockDistance {
+            recordEvent(
+                event: "unlock_distance_setting_updated",
+                detail: String(
+                    format: "preset=%@ minSpan=%.2f",
+                    clean.unlockDistance.rawValue,
+                    clean.unlockDistance.minFaceSpanRatio
+                )
+            )
+        }
 
         let edgeTransition = edgeLightStateMachine.setSettingEnabled(clean.edgeLightEnabled)
         applyEdgeLightTransition(edgeTransition)
@@ -1055,6 +1071,9 @@ final class LockScreenUnlockAgent {
         lockUIShownMediaTime = lockUIShownInitially ? now : nil
         unlockGate = LockScreenUnlockGate(absenceThresholdSeconds: configuration.absenceThresholdSeconds)
         _ = unlockGate.beginCycle(lockTime: now, entryMode: effectiveGateEntryMode)
+        facePresenceDetector.updateUnlockDistancePreset(currentSettings.unlockDistance)
+        facePresenceDetector.resetPresenceTracking()
+        lastTooFarAuditMediaTime = -.infinity
         prepareEdgeLightForNewLockCycle()
         failedAttemptsInCurrentLock = 0
         didInjectInCurrentLock = false
@@ -1066,7 +1085,17 @@ final class LockScreenUnlockAgent {
         isHandlingAttemptOutcome = false
         isFrameInFlight = false
 
-        recordEvent(event: "lock_cycle_begin", detail: "\(trigger) gateMode=\(effectiveGateEntryMode.rawValue)", includeLockElapsed: true)
+        recordEvent(
+            event: "lock_cycle_begin",
+            detail: String(
+                format: "%@ gateMode=%@ unlockDistance=%@(minSpan=%.2f)",
+                trigger,
+                effectiveGateEntryMode.rawValue,
+                currentSettings.unlockDistance.rawValue,
+                currentSettings.unlockDistance.minFaceSpanRatio
+            ),
+            includeLockElapsed: true
+        )
 
         // Cancel any pending unlocked CoreML eviction and prewarm ANE models + Vision detector
         // in parallel with lock settle + camera ISP warm-up (~750 ms).
@@ -1378,10 +1407,16 @@ final class LockScreenUnlockAgent {
 
         // Construct fresh AuthenticationSession off `@MainActor` so cold CoreML model loading never stalls lock UI.
         let runtime = pipelineRuntime
+        let configuredMinFaceSpanRatio = currentSettings.unlockDistance.minFaceSpanRatio
         let session: AuthenticationSession
         do {
             session = try await Task.detached(priority: .userInitiated) {
-                try runtime.makeAuthenticationSession()
+                try runtime.makeAuthenticationSession(
+                    minFaceSpanRatio: configuredMinFaceSpanRatio,
+                    minDetectionConfidence: FaceProximityGeometry.defaultMinDetectionConfidence,
+                    maxQuorumInterFrameGapSeconds: 1.5,
+                    enableApproachSettleFrame: true
+                )
             }.value
         } catch {
             failClosedYield(
@@ -1410,6 +1445,8 @@ final class LockScreenUnlockAgent {
         }
 
         self.authSession = session
+        // Re-sync live setting in case `applySettings` ran while CoreML/session startup awaited off-main.
+        session.updateMinFaceSpanRatio(currentSettings.unlockDistance.minFaceSpanRatio)
         beginEdgeLightMonitoringForActiveAuth(cycleID: cycleID)
         if let knownIdentity = initialFrame?.cameraIdentity ?? cameraFeed.activeCameraIdentity {
             pendingAuthAttemptStartAudit = nil
@@ -1482,7 +1519,7 @@ final class LockScreenUnlockAgent {
         }
         recordEvent(
             event: "auth_attempt_started",
-            detail: "attempt=\(attemptNumber)/\(configuration.maxFailedAttempts) \(cameraDetail) continuous=true carouselBg=\(preserveCarouselVisual) op=\(operationID.uuidString.prefix(8))",
+            detail: "attempt=\(attemptNumber)/\(configuration.maxFailedAttempts) \(cameraDetail) unlockDistance=\(currentSettings.unlockDistance.rawValue) continuous=true carouselBg=\(preserveCarouselVisual) op=\(operationID.uuidString.prefix(8))",
             includeLockElapsed: true
         )
     }
@@ -1781,7 +1818,7 @@ final class LockScreenUnlockAgent {
         Task.detached(priority: .userInitiated) { [weak self] in
             let verdict = await session.submitFrame(
                 image,
-                timestamp: frame.timestamp,
+                timestamp: frame.mediaTimestamp,
                 cameraSource: frameCameraSource
             )
             await MainActor.run { [weak self] in
@@ -1833,6 +1870,34 @@ final class LockScreenUnlockAgent {
                 detail: "attempt=\(attemptNumber)",
                 includeLockElapsed: true
             )
+
+        case .progress(.faceTooFar(let spanRatio, let minSpanRatio, let faceWidthPx, let faceHeightPx)):
+            // Distant faces are silently ignored (never reset idle watchdog, never enter Spinner, never burn attempts).
+            // Emit a throttled zero-image audit line (<= 1 per 5 s) so Diagnostic Export explains why a frame was skipped.
+            let now = CACurrentMediaTime()
+            if (now - lastTooFarAuditMediaTime) >= 5.0 {
+                lastTooFarAuditMediaTime = now
+                recordEvent(
+                    event: "face_ignored_too_far",
+                    detail: String(
+                        format: "attempt=%d span=%.3f minSpan=%.2f facePx=%dx%d preset=%@",
+                        attemptNumber,
+                        spanRatio,
+                        minSpanRatio,
+                        faceWidthPx,
+                        faceHeightPx,
+                        currentSettings.unlockDistance.rawValue
+                    ),
+                    includeLockElapsed: true
+                )
+            }
+
+        case .progress(.quorumReset):
+            // A stale partial quorum was silently recycled after prolonged absence/out-of-range;
+            // return any waiting Spinner calmly to `.authenticating` reticles without disturbing carousel.
+            if islandController.state == .spinner || islandController.hasPendingSpinnerSchedule {
+                islandController.transition(to: .authenticating)
+            }
 
         case .precheckFailure(let readiness):
             guard !isHandlingAttemptOutcome else { return }
@@ -2308,6 +2373,8 @@ final class LockScreenUnlockAgent {
         }
         lockSessionStartMediaTime = nil
         lockUIShownMediaTime = nil
+        lastTooFarAuditMediaTime = -.infinity
+        facePresenceDetector.resetPresenceTracking()
     }
 
     // MARK: - Display & System Sleep / Wake Handling

@@ -20,6 +20,13 @@ import Foundation
 import Synchronization
 import Vision
 
+/// Outcome of Stage-1/Stage-2 primary face detection in `FaceAligner`.
+nonisolated enum PrimaryFaceDetectionOutcome: @unchecked Sendable {
+    case noFace
+    case faceTooFar(spanRatio: Double, faceWidthPx: Int, faceHeightPx: Int, detectedFaceCount: Int)
+    case detected(observation: VNFaceObservation, captureQuality: Double?, detectedFaceCount: Int)
+}
+
 nonisolated final class FaceAligner: @unchecked Sendable {
     private struct VisionRequests: @unchecked Sendable {
         let rectRequest: VNDetectFaceRectanglesRequest = {
@@ -150,18 +157,71 @@ nonisolated final class FaceAligner: @unchecked Sendable {
     func detectPrimaryFaceWithLandmarksQualityAndCount(
         in image: CGImage
     ) -> (observation: VNFaceObservation, captureQuality: Double?, detectedFaceCount: Int)? {
-        let box = visionRequests.withLock { reqs -> ObservationBox in
+        switch detectPrimaryFaceWithLandmarksQualityAndCount(
+            in: image,
+            minFaceSpanRatio: 0.0,
+            minDetectionConfidence: 0.0,
+            minFacePixelDimension: 0.0
+        ) {
+        case .detected(let observation, let captureQuality, let detectedFaceCount):
+            return (observation, captureQuality, detectedFaceCount)
+        case .noFace, .faceTooFar:
+            return nil
+        }
+    }
+
+    /// Two-stage primary face detection with Stage-1 proximity & confidence early exit:
+    /// runs `VNDetectFaceRectanglesRequest` first and immediately returns `.faceTooFar` without
+    /// invoking Stage-2 76-point landmarks or capture quality when the largest face is below
+    /// `minFaceSpanRatio` or `minFacePixelDimension`.
+    func detectPrimaryFaceWithLandmarksQualityAndCount(
+        in image: CGImage,
+        minFaceSpanRatio: Double,
+        minDetectionConfidence: Double = 0.0,
+        minFacePixelDimension: CGFloat = 0.0
+    ) -> PrimaryFaceDetectionOutcome {
+        visionRequests.withLock { reqs -> PrimaryFaceDetectionOutcome in
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
             do {
                 try handler.perform([reqs.rectRequest])
             } catch {
-                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
+                return .noFace
             }
-            guard let faces = reqs.rectRequest.results,
-                  let primaryRect = faces.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) else {
-                return ObservationBox(observation: nil, quality: nil, faceCount: 0)
+            guard let rawFaces = reqs.rectRequest.results, !rawFaces.isEmpty else {
+                return .noFace
             }
-            let faceCount = faces.count
+            let validFaces: [VNFaceObservation]
+            if minDetectionConfidence.isFinite && minDetectionConfidence > 0.0 {
+                validFaces = rawFaces.filter { Double($0.confidence) >= minDetectionConfidence }
+            } else {
+                validFaces = rawFaces
+            }
+            guard let primaryRect = validFaces.max(by: {
+                ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height)
+            }) else {
+                return .noFace
+            }
+
+            let faceCount = validFaces.count
+            guard let metrics = FaceProximityGeometry.measure(
+                visionBoundingBox: primaryRect.boundingBox,
+                imageWidth: image.width,
+                imageHeight: image.height
+            ) else {
+                return .noFace
+            }
+            if !FaceProximityGeometry.passesGate(
+                metrics,
+                minFaceSpanRatio: minFaceSpanRatio,
+                minPixelDimension: Double(minFacePixelDimension)
+            ) {
+                return .faceTooFar(
+                    spanRatio: metrics.spanRatio,
+                    faceWidthPx: metrics.roundedWidthPx,
+                    faceHeightPx: metrics.roundedHeightPx,
+                    detectedFaceCount: faceCount
+                )
+            }
 
             reqs.landmarksRequest.inputFaceObservations = [primaryRect]
             reqs.qualityRequest.inputFaceObservations = [primaryRect]
@@ -176,10 +236,8 @@ nonisolated final class FaceAligner: @unchecked Sendable {
             } else {
                 quality = nil
             }
-            return ObservationBox(observation: observation, quality: quality, faceCount: faceCount)
+            return .detected(observation: observation, captureQuality: quality, detectedFaceCount: faceCount)
         }
-        guard let observation = box.observation else { return nil }
-        return (observation, box.quality, box.faceCount)
     }
 
     /// Evaluates capture quality for a precomputed `VNFaceObservation` using the persistent Vision request.

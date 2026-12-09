@@ -83,6 +83,11 @@ final class PrefPaneViewModel {
         set { setDelayUnlockAfterLock(newValue) }
     }
 
+    var unlockDistanceSetting: UnlockDistancePreset {
+        get { settings.unlockDistance }
+        set { setUnlockDistance(newValue) }
+    }
+
     var edgeLightEnabledSetting: Bool {
         get { settings.edgeLightEnabled }
         set { setEdgeLightEnabled(newValue) }
@@ -515,6 +520,12 @@ final class PrefPaneViewModel {
     func setDelayUnlockAfterLock(_ enabled: Bool) {
         guard settings.delayUnlockAfterLock != enabled else { return }
         settings.delayUnlockAfterLock = enabled
+        persistSettings(settings)
+    }
+
+    func setUnlockDistance(_ preset: UnlockDistancePreset) {
+        guard settings.unlockDistance != preset else { return }
+        settings.unlockDistance = preset
         persistSettings(settings)
     }
 

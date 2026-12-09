@@ -29,6 +29,7 @@ import Foundation
 import ImageIO
 import QuartzCore
 import Security
+import Vision
 
 // MARK: - Minimal Test Mocks for Password Injector Verification
 
@@ -3299,6 +3300,541 @@ private struct UnlockGateVerificationRunner {
                         && noFalseManualUnlock
                         && expiredWakeUsedPassthrough,
                     "preLockout=\(lockedOutBeforeLidClose) closedGrace=\(unlockedWhileClosedInGrace) openGrace=\(unlockedAfterImmediateOpen) preserved=\(lockoutPreservedAfterGraceOpen) unlockCb=\(onUnlockedCallbackCount) preExp=\(stillUnlockedBeforeExpiry) postExp=\(lockedAfterGraceExpiredWake) shieldHold=\(shieldHoldSnapshotOK) cycles=\(lockCycleBeginCount) noSleepDef=\(noDeferredSleepLock) noFalseManual=\(noFalseManualUnlock) passthrough=\(expiredWakeUsedPassthrough)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T27: UnlockDistancePreset Settings Compatibility & FaceProximityGeometry Invariance
+            // ---------------------------------------------------------------------
+            do {
+                let defaultSettings = RecognizeMeSettings()
+                let legacyJSON = #"{"schemaVersion":1,"agentEnabled":true,"delayUnlockAfterLock":false,"maxFailedAttempts":5}"#
+                let legacyDecoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: Data(legacyJSON.utf8))
+                let corruptJSON = #"{"schemaVersion":1,"agentEnabled":true,"unlockDistance":"ultra_far_unknown"}"#
+                let corruptDecoded = try? JSONDecoder().decode(RecognizeMeSettings.self, from: Data(corruptJSON.utf8))
+
+                var closeSettings = RecognizeMeSettings(unlockDistance: .close)
+                closeSettings.sanitize()
+                let closeRT = (try? JSONEncoder().encode(closeSettings))
+                    .flatMap { try? JSONDecoder().decode(RecognizeMeSettings.self, from: $0) }
+                let anyRT = (try? JSONEncoder().encode(RecognizeMeSettings(unlockDistance: .any)))
+                    .flatMap { try? JSONDecoder().decode(RecognizeMeSettings.self, from: $0) }
+
+                // Square face taking 25% of short side on 720p (16:9), 1080p (16:9), 480p (4:3), and portrait (720x1280):
+                let box720 = CGRect(x: 0.4, y: 0.4, width: 180.0 / 1280.0, height: 180.0 / 720.0)
+                let box1080 = CGRect(x: 0.4, y: 0.4, width: 270.0 / 1920.0, height: 270.0 / 1080.0)
+                let box480 = CGRect(x: 0.4, y: 0.4, width: 120.0 / 640.0, height: 120.0 / 480.0)
+                let boxPortrait = CGRect(x: 0.4, y: 0.4, width: 180.0 / 720.0, height: 180.0 / 1280.0)
+
+                let span720 = FaceProximityGeometry.faceSpanRatio(visionBoundingBox: box720, imageWidth: 1280, imageHeight: 720)
+                let span1080 = FaceProximityGeometry.faceSpanRatio(visionBoundingBox: box1080, imageWidth: 1920, imageHeight: 1080)
+                let span480 = FaceProximityGeometry.faceSpanRatio(visionBoundingBox: box480, imageWidth: 640, imageHeight: 480)
+                let spanPortrait = FaceProximityGeometry.faceSpanRatio(visionBoundingBox: boxPortrait, imageWidth: 720, imageHeight: 1280)
+
+                // Algebraic parity with enrollment `FaceCapturePipelineWorker` visible-square span formula.
+                let sensorAspect = 1280.0 / 720.0
+                let enrollSpan720 = max(Double(box720.width) * sensorAspect, Double(box720.height))
+
+                let spansInvariant = abs(span720 - 0.25) < 1e-6
+                    && abs(span1080 - 0.25) < 1e-6
+                    && abs(span480 - 0.25) < 1e-6
+                    && abs(spanPortrait - 0.25) < 1e-6
+                    && abs(span720 - enrollSpan720) < 1e-9
+
+                let thresholdOrderOK = UnlockDistancePreset.close.minFaceSpanRatio > UnlockDistancePreset.normal.minFaceSpanRatio
+                    && UnlockDistancePreset.normal.minFaceSpanRatio > UnlockDistancePreset.any.minFaceSpanRatio
+                    && UnlockDistancePreset.any.minFaceSpanRatio == 0.0
+                    && UnlockDistancePreset.normal.absenceExitFaceSpanRatio < UnlockDistancePreset.normal.minFaceSpanRatio
+
+                check(
+                    "T27 UnlockDistancePreset Settings Compatibility & FaceProximityGeometry Invariance",
+                    defaultSettings.unlockDistance == .normal
+                        && legacyDecoded?.unlockDistance == .normal
+                        && corruptDecoded?.unlockDistance == .normal
+                        && closeRT?.unlockDistance == .close
+                        && anyRT?.unlockDistance == .any
+                        && spansInvariant
+                        && thresholdOrderOK,
+                    "default=\(defaultSettings.unlockDistance) legacy=\(String(describing: legacyDecoded?.unlockDistance)) corrupt=\(String(describing: corruptDecoded?.unlockDistance)) closeRT=\(String(describing: closeRT?.unlockDistance)) anyRT=\(String(describing: anyRT?.unlockDistance)) spans=(\(span720),\(span1080),\(span480),\(spanPortrait)) enroll=\(enrollSpan720)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T28: FaceProximityHysteresis + LockScreenUnlockGate Boundary & Passerby Immunity
+            // ---------------------------------------------------------------------
+            do {
+                var hyst = FaceProximityHysteresis(preset: .normal) // enter=0.22, exit=0.187
+                var gate = LockScreenUnlockGate(absenceThresholdSeconds: 1.5)
+                _ = gate.beginCycle(lockTime: 100.0, entryMode: .strictObservation)
+
+                // 1. User seated at Mac (span=0.30 >= 0.22) -> present.
+                let seatedPresent = hyst.evaluate(maxFaceSpanRatio: 0.30)
+                _ = gate.ingestObservationFrame(facePresent: seatedPresent, timestamp: 100.2)
+
+                // 2. User leans back slightly into hysteresis band (0.20, between 0.187 and 0.22) for 2.0 s:
+                //    MUST stay latched as present so minor posture wobble never triggers absence -> arrival!
+                var stayedPresentDuringWobble = true
+                for step in 1...20 {
+                    let p = hyst.evaluate(maxFaceSpanRatio: 0.20)
+                    stayedPresentDuringWobble = stayedPresentDuringWobble && p
+                    let t = gate.ingestObservationFrame(facePresent: p, timestamp: 100.2 + Double(step) * 0.1)
+                    if case .opened = t { stayedPresentDuringWobble = false }
+                }
+                let stillObservingAfterWobble = gate.isObserving && !gate.isAbsenceSatisfied
+
+                // 3. User steps back ~1 m (span=0.16 < 0.187) -> drops out of presence and completes 1.5 s absence!
+                var absenceSatisfied = false
+                for step in 0...18 {
+                    let p = hyst.evaluate(maxFaceSpanRatio: 0.16)
+                    let t = gate.ingestObservationFrame(facePresent: p, timestamp: 103.0 + Double(step) * 0.1)
+                    if case .absenceWindowSatisfied = t {
+                        absenceSatisfied = true
+                    }
+                }
+
+                // 4. Passerby walks past at ~1 m (span=0.19 < 0.22 enter threshold) -> MUST NOT open gate!
+                let passerbyPresent = hyst.evaluate(maxFaceSpanRatio: 0.19)
+                let passerbyTransition = gate.ingestObservationFrame(facePresent: passerbyPresent, timestamp: 106.0)
+                let passerbyBlocked = !passerbyPresent && !gate.isAllowed && passerbyTransition == .unchanged
+
+                // 5. Owner sits back down (span=0.29 >= 0.22) -> opens gate cleanly via Trigger A!
+                let ownerPresent = hyst.evaluate(maxFaceSpanRatio: 0.29)
+                let ownerTransition = gate.ingestObservationFrame(facePresent: ownerPresent, timestamp: 107.0)
+                var openedOnOwnerReturn = false
+                if case .opened(.arrivalAfterAbsence) = ownerTransition {
+                    openedOnOwnerReturn = true
+                }
+
+                check(
+                    "T28 FaceProximityHysteresis + LockScreenUnlockGate Boundary Wobble & Passerby Immunity",
+                    seatedPresent
+                        && stayedPresentDuringWobble
+                        && stillObservingAfterWobble
+                        && absenceSatisfied
+                        && passerbyBlocked
+                        && ownerPresent
+                        && openedOnOwnerReturn,
+                    "seated=\(seatedPresent) wobbleOK=\(stayedPresentDuringWobble) stillObs=\(stillObservingAfterWobble) absOK=\(absenceSatisfied) passerbyBlocked=\(passerbyBlocked) ownerOpened=\(openedOnOwnerReturn)"
+                )
+            }
+
+            // ---------------------------------------------------------------------
+            // T29 & T30: AuthenticationSession Proximity Gate, Live Update, Stale Quorum & Settle
+            // ---------------------------------------------------------------------
+            do {
+                nonisolated final class ScriptedFacePrintProvider: FacePrintModelProvider, @unchecked Sendable {
+                    let kind: FacePrintProviderKind = .coreMLArcFace
+                    let providerIdentifier: String = "scripted-proximity-test"
+                    let inputSideLength: Int = 112
+                    let isAvailable: Bool = true
+                    private let lock = NSLock()
+                    private var queue: [[Float]]
+                    private let fallback: [Float]
+                    private var count: Int = 0
+
+                    init(queue: [[Float]] = [], fallback: [Float]) {
+                        self.queue = queue
+                        self.fallback = fallback
+                    }
+
+                    var callCount: Int { lock.withLock { count } }
+
+                    func extractFacePrint(from crop: GrayscaleFaceCrop) throws -> FacePrintOutput {
+                        let (idx, base): (Int, [Float]) = lock.withLock {
+                            count += 1
+                            let vec = queue.isEmpty ? fallback : queue.removeFirst()
+                            return (count, vec)
+                        }
+                        // Inject tiny natural inter-frame micro-variation so static-replay detector sees live variance.
+                        var varied = base
+                        varied[2] = Float(idx) * 0.02
+                        let (normed, _) = FacePrintVectorMath.l2Normalize(varied)
+                        return FacePrintOutput(
+                            embedding: normed,
+                            confidence: 0.92,
+                            inferenceMilliseconds: 1.0,
+                            providerID: providerIdentifier
+                        )
+                    }
+                }
+
+                nonisolated final class CountingLiveAntiSpoofProvider: AntiSpoofingModelProvider, @unchecked Sendable {
+                    let modelIdentifier: String = "mock-live-pad"
+                    let modelVersion: String = "1.0.0"
+                    let deploymentThreshold: Float = 0.53
+                    let inputSideLength: Int = 384
+                    let isAvailable: Bool = true
+                    private let lock = NSLock()
+                    private var count: Int = 0
+                    var callCount: Int { lock.withLock { count } }
+
+                    func evaluateLiveness(
+                        grayscaleCrop384: GrayscaleFaceCrop,
+                        landmarks: FivePointFaceLandmarks?
+                    ) throws -> AntiSpoofModelOutput {
+                        lock.withLock { count += 1 }
+                        var emb = [Float](repeating: 0, count: 256)
+                        emb[0] = 1.0
+                        return AntiSpoofModelOutput(livenessScore: 0.95, logCosine: 0.95, embedding256: emb)
+                    }
+                }
+
+                nonisolated final class ProgressRecorder: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var firstFaceCount = 0
+                    private var tooFarCount = 0
+                    private var quorumResetCount = 0
+                    private var failureCount = 0
+                    private var successCount = 0
+
+                    func record(_ result: IdentityMatchingResult) {
+                        lock.withLock {
+                            switch result {
+                            case .progress(.firstFaceDetected):
+                                firstFaceCount += 1
+                            case .progress(.faceTooFar):
+                                tooFarCount += 1
+                            case .progress(.quorumReset):
+                                quorumResetCount += 1
+                            case .failure:
+                                failureCount += 1
+                            case .success:
+                                successCount += 1
+                            case .precheckFailure:
+                                break
+                            }
+                        }
+                    }
+
+                    func snapshot() -> (firstFace: Int, tooFar: Int, quorumResets: Int, failures: Int, successes: Int) {
+                        lock.withLock { (firstFaceCount, tooFarCount, quorumResetCount, failureCount, successCount) }
+                    }
+                }
+
+                func make720pImage() -> CGImage {
+                    let cs = CGColorSpaceCreateDeviceRGB()
+                    let ctx = CGContext(
+                        data: nil,
+                        width: 1280,
+                        height: 720,
+                        bitsPerComponent: 8,
+                        bytesPerRow: 1280 * 4,
+                        space: cs,
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                    )!
+                    ctx.setFillColor(CGColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1.0))
+                    ctx.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+                    return ctx.makeImage()!
+                }
+
+                func makeObs(spanRatio: Double) -> VNFaceObservation {
+                    let sidePx = spanRatio * 720.0
+                    let normW = sidePx / 1280.0
+                    let normH = sidePx / 720.0
+                    let rect = CGRect(
+                        x: (1.0 - normW) * 0.5,
+                        y: (1.0 - normH) * 0.5,
+                        width: normW,
+                        height: normH
+                    )
+                    return VNFaceObservation(boundingBox: rect)
+                }
+
+                let frame720 = make720pImage()
+                let farObs = makeObs(spanRatio: 0.16)       // 115x115 px (< 0.22 normal, >= 60 px PAD floor)
+                let midObs = makeObs(spanRatio: 0.24)       // 173x173 px (>= 0.22 normal, < 0.28 close)
+                let closeObs = makeObs(spanRatio: 0.32)     // 230x230 px (>= 0.28 close)
+                let tinySub60Obs = makeObs(spanRatio: 0.06) // 43x43 px (< 60 px hard PAD floor)
+
+                let proxVaultDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-prox-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: proxVaultDir) }
+                let proxVault = TemplateVault(
+                    vaultDirectoryURL: proxVaultDir,
+                    keychainService: "ryo.RecognizeMe.test.prox",
+                    keyStore: InMemoryTestKeyStore()
+                )
+                let proxEscrow = EscrowSecretVault(
+                    service: "ryo.RecognizeMe.test.prox.\(UUID().uuidString)",
+                    account: "escrow",
+                    keychainBackend: InMemoryKeychainBackend()
+                )
+                try? proxEscrow.storeSecret(Data("prox-secret".utf8), label: "Prox")
+                let proxAuditURL = proxVaultDir.appendingPathComponent("pad-audit.jsonl")
+
+                let proxAdj = UnlockAdjudicator(
+                    templateVault: proxVault,
+                    escrowVault: proxEscrow,
+                    calibrator: cal,
+                    maxConsecutiveFailures: 5,
+                    persistLockoutState: false,
+                    reauthPolicy: .disabled
+                )
+                var baseVec = [Float](repeating: 0, count: FacePrintOutput.embeddingDimension)
+                baseVec[0] = 1.0
+                let proxUser = UUID()
+                _ = try? await proxAdj.registerEnrolledTemplate(
+                    userID: proxUser,
+                    samples: [
+                        EnrollmentFeatureSample(
+                            direction: .center,
+                            embedding: baseVec,
+                            rawQualityScore: 0.92,
+                            captureQuality: 0.9,
+                            detectionConfidence: 0.98
+                        )
+                    ],
+                    providerID: "scripted-proximity-test",
+                    usedFewerAngles: true,
+                    faceRole: .primary
+                )
+
+                // T29: 10 far frames ignored with zero inference and zero failed attempts; live switch to `.any` unlocks
+                // while still rejecting sub-60px; `.close` rejects `0.24` and unlocks `0.32`.
+                let fp29 = ScriptedFacePrintProvider(fallback: baseVec)
+                let pad29 = CountingLiveAntiSpoofProvider()
+                let rec29 = ProgressRecorder()
+                let session29 = AuthenticationSession(
+                    provider: fp29,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: pad29, auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.normal.minFaceSpanRatio,
+                    minDetectionConfidence: FaceProximityGeometry.defaultMinDetectionConfidence
+                )
+                let s29Started = await session29.start { rec29.record($0) }
+                var anyFarVerdict = false
+                for i in 0..<10 {
+                    let res = await session29.submitFrame(
+                        frame720,
+                        timestamp: 10.0 + Double(i) * 0.1,
+                        precomputedObservation: farObs,
+                        precomputedCaptureQuality: 0.85
+                    )
+                    if res != nil { anyFarVerdict = true }
+                }
+                let snapAfterFar = rec29.snapshot()
+                let fpAfterFar = fp29.callCount
+                let padAfterFar = pad29.callCount
+                let countersAfterFar = await proxAdj.counters()
+                let readinessAfterFar = await proxAdj.syncState()
+
+                // Live-update to `.any`: sub-60px is still rejected cleanly, while 115px (`farObs`) now unlocks!
+                session29.updateMinFaceSpanRatio(UnlockDistancePreset.any.minFaceSpanRatio)
+                let tinyRes = await session29.submitFrame(
+                    frame720,
+                    timestamp: 12.0,
+                    precomputedObservation: tinySub60Obs,
+                    precomputedCaptureQuality: 0.85
+                )
+                let fpAfterTiny = fp29.callCount
+
+                var unlockedAfterAnySwitch = false
+                for i in 0..<3 {
+                    if let res = await session29.submitFrame(
+                        frame720,
+                        timestamp: 12.1 + Double(i) * 0.1,
+                        precomputedObservation: farObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked(let uid, _, _, true, _) = res, uid == proxUser {
+                        unlockedAfterAnySwitch = true
+                    }
+                }
+
+                // Close preset (0.28): rejects 0.24 (`midObs`) and unlocks 0.32 (`closeObs`).
+                let fpClose = ScriptedFacePrintProvider(fallback: baseVec)
+                let padClose = CountingLiveAntiSpoofProvider()
+                let sessionClose = AuthenticationSession(
+                    provider: fpClose,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: padClose, auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.close.minFaceSpanRatio,
+                    minDetectionConfidence: FaceProximityGeometry.defaultMinDetectionConfidence
+                )
+                _ = await sessionClose.start { _ in }
+                let midIgnored = (await sessionClose.submitFrame(
+                    frame720,
+                    timestamp: 20.0,
+                    precomputedObservation: midObs,
+                    precomputedCaptureQuality: 0.85
+                ) == nil) && fpClose.callCount == 0
+                var closeUnlocked = false
+                for i in 0..<3 {
+                    if let res = await sessionClose.submitFrame(
+                        frame720,
+                        timestamp: 20.1 + Double(i) * 0.1,
+                        precomputedObservation: closeObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked(let uid, _, _, true, _) = res, uid == proxUser {
+                        closeUnlocked = true
+                    }
+                }
+
+                check(
+                    "T29 AuthenticationSession Proximity Gate (Zero Burned Attempts, Zero Inference, Live Update & Close Preset)",
+                    s29Started
+                        && !anyFarVerdict
+                        && snapAfterFar.tooFar == 10
+                        && snapAfterFar.firstFace == 0
+                        && snapAfterFar.failures == 0
+                        && fpAfterFar == 0
+                        && padAfterFar == 0
+                        && countersAfterFar.totalNoMatch == 0
+                        && readinessAfterFar == .ready(enrolledUserCount: 1)
+                        && tinyRes == nil
+                        && fpAfterTiny == 0
+                        && unlockedAfterAnySwitch
+                        && midIgnored
+                        && closeUnlocked,
+                    "farTooFar=\(snapAfterFar.tooFar) firstFace=\(snapAfterFar.firstFace) fpFar=\(fpAfterFar) padFar=\(padAfterFar) noMatch=\(countersAfterFar.totalNoMatch) tinySkipped=\(tinyRes == nil && fpAfterTiny == 0) anyUnlock=\(unlockedAfterAnySwitch) midIgnored=\(midIgnored) closeUnlock=\(closeUnlocked)"
+                )
+
+                // T30a: Stale partial quorum recycling (> 1.5 s gap drops stale imposter frame cleanly).
+                var imposterVec = [Float](repeating: 0, count: FacePrintOutput.embeddingDimension)
+                imposterVec[1] = 1.0
+                let fpStale = ScriptedFacePrintProvider(queue: [imposterVec], fallback: baseVec)
+                let padStale = CountingLiveAntiSpoofProvider()
+                let recStale = ProgressRecorder()
+                let sessionStale = AuthenticationSession(
+                    provider: fpStale,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: padStale, auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.normal.minFaceSpanRatio,
+                    maxQuorumInterFrameGapSeconds: 1.5,
+                    enableApproachSettleFrame: false
+                )
+                _ = await sessionStale.start { recStale.record($0) }
+                let staleFrame1 = await sessionStale.submitFrame(
+                    frame720,
+                    timestamp: 30.0,
+                    precomputedObservation: closeObs,
+                    precomputedCaptureQuality: 0.85
+                )
+                // 2.0 s later (> 1.5 s gap): stale imposter frame MUST be recycled so 3 genuine frames unlock cleanly!
+                var staleUnlocked = false
+                for i in 0..<3 {
+                    if let res = await sessionStale.submitFrame(
+                        frame720,
+                        timestamp: 32.0 + Double(i) * 0.1,
+                        precomputedObservation: closeObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked(let uid, _, _, true, _) = res, uid == proxUser {
+                        staleUnlocked = true
+                    }
+                }
+                let staleSnap = recStale.snapshot()
+                let countersAfterStale = await proxAdj.counters()
+
+                // T30b: Non-monotonic backward timestamp jump ALSO recycles stale partial quorum safely.
+                let fpRegress = ScriptedFacePrintProvider(queue: [imposterVec], fallback: baseVec)
+                let recRegress = ProgressRecorder()
+                let sessionRegress = AuthenticationSession(
+                    provider: fpRegress,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: CountingLiveAntiSpoofProvider(), auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.normal.minFaceSpanRatio,
+                    maxQuorumInterFrameGapSeconds: 1.5,
+                    enableApproachSettleFrame: false
+                )
+                _ = await sessionRegress.start { recRegress.record($0) }
+                _ = await sessionRegress.submitFrame(
+                    frame720,
+                    timestamp: 35.0,
+                    precomputedObservation: closeObs,
+                    precomputedCaptureQuality: 0.85
+                )
+                var regressUnlocked = false
+                for i in 0..<3 {
+                    if let res = await sessionRegress.submitFrame(
+                        frame720,
+                        timestamp: 34.0 + Double(i) * 0.1, // backward jump from 35.0 -> 34.0 triggers recycle
+                        precomputedObservation: closeObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked(let uid, _, _, true, _) = res, uid == proxUser {
+                        regressUnlocked = true
+                    }
+                }
+                let regressSnap = recRegress.snapshot()
+
+                // T30b: Rising-edge approach settle frame:
+                //   - Seated user (no prior far/absence): unlocks in 3 frames (0 skipped).
+                //   - Walking from `.faceTooFar` into range: skips exactly 1 boundary frame (imposter), then 3 genuine unlock!
+                let fpSeated = ScriptedFacePrintProvider(fallback: baseVec)
+                let sessionSeated = AuthenticationSession(
+                    provider: fpSeated,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: CountingLiveAntiSpoofProvider(), auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.normal.minFaceSpanRatio,
+                    enableApproachSettleFrame: true
+                )
+                _ = await sessionSeated.start { _ in }
+                var seatedUnlockedIn3 = false
+                for i in 0..<3 {
+                    if let res = await sessionSeated.submitFrame(
+                        frame720,
+                        timestamp: 40.0 + Double(i) * 0.1,
+                        precomputedObservation: closeObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked = res {
+                        seatedUnlockedIn3 = true
+                    }
+                }
+
+                let fpWalk = ScriptedFacePrintProvider(fallback: baseVec)
+                let sessionWalk = AuthenticationSession(
+                    provider: fpWalk,
+                    adjudicator: proxAdj,
+                    antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: CountingLiveAntiSpoofProvider(), auditLogURL: proxAuditURL),
+                    minFaceSpanRatio: UnlockDistancePreset.normal.minFaceSpanRatio,
+                    enableApproachSettleFrame: true
+                )
+                _ = await sessionWalk.start { _ in }
+                // 1. Far frame sets rising-edge settle flag.
+                _ = await sessionWalk.submitFrame(
+                    frame720,
+                    timestamp: 50.0,
+                    precomputedObservation: farObs,
+                    precomputedCaptureQuality: 0.85
+                )
+                // 2. First close frame is skipped for motion settle (zero FacePrint calls).
+                let settleFrameRes = await sessionWalk.submitFrame(
+                    frame720,
+                    timestamp: 50.1,
+                    precomputedObservation: closeObs,
+                    precomputedCaptureQuality: 0.85
+                )
+                let fpAfterSettleSkip = fpWalk.callCount
+                // 3. Next 3 settled close frames unlock cleanly!
+                var walkUnlockedAfterSettle = false
+                for i in 0..<3 {
+                    if let res = await sessionWalk.submitFrame(
+                        frame720,
+                        timestamp: 50.2 + Double(i) * 0.1,
+                        precomputedObservation: closeObs,
+                        precomputedCaptureQuality: 0.85
+                    ), case .unlocked(let uid, _, _, true, _) = res, uid == proxUser {
+                        walkUnlockedAfterSettle = true
+                    }
+                }
+                let countersAfterWalk = await proxAdj.counters()
+
+                check(
+                    "T30 Stale Partial-Quorum Recycling, Backward Clock Guard & Rising-Edge Approach Settle Frame",
+                    staleFrame1 == nil
+                        && staleUnlocked
+                        && staleSnap.quorumResets == 1
+                        && staleSnap.failures == 0
+                        && countersAfterStale.totalNoMatch == 0
+                        && regressUnlocked
+                        && regressSnap.quorumResets == 1
+                        && regressSnap.failures == 0
+                        && seatedUnlockedIn3
+                        && fpSeated.callCount == 3
+                        && settleFrameRes == nil
+                        && fpAfterSettleSkip == 0
+                        && walkUnlockedAfterSettle
+                        && fpWalk.callCount == 3
+                        && countersAfterWalk.totalNoMatch == 0,
+                    "staleUnlock=\(staleUnlocked)(resets=\(staleSnap.quorumResets),fail=\(staleSnap.failures)) regressUnlock=\(regressUnlocked)(resets=\(regressSnap.quorumResets)) seated3=\(seatedUnlockedIn3)(calls=\(fpSeated.callCount)) settleSkip=\(settleFrameRes == nil && fpAfterSettleSkip == 0) walkUnlock=\(walkUnlockedAfterSettle)(calls=\(fpWalk.callCount)) totalNoMatch=\(countersAfterWalk.totalNoMatch)"
                 )
             }
         }

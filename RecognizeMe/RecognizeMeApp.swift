@@ -1234,6 +1234,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 "appVersion": RecognizeMeSettingsStore.currentBundleVersionString(),
                 "agentEnabled": settings.agentEnabled,
                 "delayUnlockAfterLock": settings.delayUnlockAfterLock,
+                "unlockDistance": settings.unlockDistance.rawValue,
                 "maxFailedAttempts": settings.maxFailedAttempts,
                 "reauthTimeoutSeconds": settings.reauthTimeoutSeconds,
                 "templateEvolutionEnabled": settings.templateEvolutionEnabled,

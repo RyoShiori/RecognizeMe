@@ -542,12 +542,66 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
     }
 }
 
+// MARK: - Hysteretic Face Proximity Tracker (Shared with Observation Presence Detector)
+
+/// Schmitt-trigger hysteresis over normalized face span ratio (`max(bw, bh) / min(W, H)`).
+/// Enters "present" at `enterMinSpanRatio` and only drops back to "absent" below `exitMinSpanRatio`
+/// (`0.85 * enterMinSpanRatio`), preventing bounding-box jitter near the distance boundary from
+/// falsely satisfying absence -> arrival self-unlock while still blocking distant passersby.
+nonisolated struct FaceProximityHysteresis: Equatable, Sendable {
+    var enterMinSpanRatio: Double
+    var exitMinSpanRatio: Double
+    private(set) var isPresent: Bool = false
+
+    init(preset: UnlockDistancePreset = .normal) {
+        self.enterMinSpanRatio = preset.minFaceSpanRatio
+        self.exitMinSpanRatio = preset.absenceExitFaceSpanRatio
+    }
+
+    init(enterMinSpanRatio: Double, exitMinSpanRatio: Double) {
+        let cleanEnter = (enterMinSpanRatio.isFinite && enterMinSpanRatio > 0.0) ? enterMinSpanRatio : 0.0
+        let cleanExit = (exitMinSpanRatio.isFinite && exitMinSpanRatio > 0.0)
+            ? min(cleanEnter, exitMinSpanRatio)
+            : 0.0
+        self.enterMinSpanRatio = cleanEnter
+        self.exitMinSpanRatio = cleanExit
+    }
+
+    mutating func updateThresholds(preset: UnlockDistancePreset) {
+        enterMinSpanRatio = preset.minFaceSpanRatio
+        exitMinSpanRatio = preset.absenceExitFaceSpanRatio
+    }
+
+    mutating func reset() {
+        isPresent = false
+    }
+
+    /// Evaluates the largest valid face's span ratio (`nil` if no confident face meets pixel floor)
+    /// and returns the hysteretic presence state.
+    @discardableResult
+    mutating func evaluate(maxFaceSpanRatio: Double?) -> Bool {
+        guard let span = maxFaceSpanRatio, span.isFinite, span > 0.0 else {
+            isPresent = false
+            return false
+        }
+        guard enterMinSpanRatio > 0.0 else {
+            isPresent = true
+            return true
+        }
+        let threshold = isPresent ? exitMinSpanRatio : enterMinSpanRatio
+        isPresent = (span >= threshold)
+        return isPresent
+    }
+}
+
 // MARK: - Lightweight Observation-Period Face Presence Detector
 
 nonisolated protocol LockScreenFacePresenceDetecting: Sendable {
     func detectFacePresent(in image: CGImage) -> Bool
     func detectFacePresent(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Bool
     func warmUpIfNeeded()
+    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset)
+    func resetPresenceTracking()
 }
 
 nonisolated extension LockScreenFacePresenceDetecting {
@@ -556,21 +610,48 @@ nonisolated extension LockScreenFacePresenceDetecting {
     }
 
     func warmUpIfNeeded() {}
+    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset) {}
+    func resetPresenceTracking() {}
 }
 
 /// Fast, persistent Vision face-rectangle detector (`VNDetectFaceRectanglesRequestRevision3`)
 /// used strictly during the lock-screen observation period without invoking ArcFace CoreML inference
-/// or creating an `UnlockAdjudicator` operation.
+/// or creating an `UnlockAdjudicator` operation. Applies the same proximity threshold as active
+/// authentication with Schmitt-trigger hysteresis so distant passersby neither stall absence timing
+/// nor prematurely open the unlock gate / illuminate Edge Light.
 nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePresenceDetecting, Sendable {
+    private struct DetectorState: @unchecked Sendable {
+        let rectRequest: VNDetectFaceRectanglesRequest
+        var hysteresis: FaceProximityHysteresis
+    }
+
     private let minConfidence: Double
-    private let rectRequest: Mutex<VNDetectFaceRectanglesRequest> = {
+    private let minFacePixelDimension: Double
+    private let state: Mutex<DetectorState>
+
+    init(
+        minConfidence: Double = LockScreenUnlockGateDefaults.observationMinFaceConfidence,
+        unlockDistancePreset: UnlockDistancePreset = .normal,
+        minFacePixelDimension: Double = FaceProximityGeometry.hardMinFacePixelDimension
+    ) {
+        self.minConfidence = minConfidence
+        self.minFacePixelDimension = max(0.0, minFacePixelDimension)
         let req = VNDetectFaceRectanglesRequest()
         req.revision = VNDetectFaceRectanglesRequestRevision3
-        return Mutex(req)
-    }()
+        self.state = Mutex(
+            DetectorState(
+                rectRequest: req,
+                hysteresis: FaceProximityHysteresis(preset: unlockDistancePreset)
+            )
+        )
+    }
 
-    init(minConfidence: Double = LockScreenUnlockGateDefaults.observationMinFaceConfidence) {
-        self.minConfidence = minConfidence
+    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset) {
+        state.withLock { $0.hysteresis.updateThresholds(preset: preset) }
+    }
+
+    func resetPresenceTracking() {
+        state.withLock { $0.hysteresis.reset() }
     }
 
     /// Pre-warms Vision's face-rectangle neural network on a tiny offscreen buffer so the
@@ -588,13 +669,22 @@ nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePres
         ), let dummy = ctx.makeImage() else {
             return
         }
-        _ = detectFacePresent(in: dummy)
+        state.withLock { s in
+            let handler = VNImageRequestHandler(cgImage: dummy, orientation: .up, options: [:])
+            _ = try? handler.perform([s.rectRequest])
+        }
     }
 
     func detectFacePresent(in image: CGImage) -> Bool {
-        rectRequest.withLock { req in
+        state.withLock { s in
             let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-            return performFacePresenceRequest(req, using: handler)
+            return performFacePresenceRequest(
+                s.rectRequest,
+                using: handler,
+                imageWidth: image.width,
+                imageHeight: image.height,
+                hysteresis: &s.hysteresis
+            )
         }
     }
 
@@ -609,28 +699,68 @@ nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePres
         // `withLock` runs synchronously and never retains `pixelBuffer` past return;
         // bridging through a local Sendable box keeps `req` disconnected from the caller's region.
         let bufferRef = PixelBufferRef(buffer: pixelBuffer)
-        return rectRequest.withLock { req in
+        let rawW = CVPixelBufferGetWidth(pixelBuffer)
+        let rawH = CVPixelBufferGetHeight(pixelBuffer)
+        let (orientedW, orientedH): (Int, Int) = {
+            switch orientation {
+            case .left, .leftMirrored, .right, .rightMirrored:
+                return (rawH, rawW)
+            default:
+                return (rawW, rawH)
+            }
+        }()
+        return state.withLock { s in
             let handler = VNImageRequestHandler(
                 cvPixelBuffer: bufferRef.buffer,
                 orientation: orientation,
                 options: [:]
             )
-            return performFacePresenceRequest(req, using: handler)
+            return performFacePresenceRequest(
+                s.rectRequest,
+                using: handler,
+                imageWidth: orientedW,
+                imageHeight: orientedH,
+                hysteresis: &s.hysteresis
+            )
         }
     }
 
     private func performFacePresenceRequest(
         _ request: VNDetectFaceRectanglesRequest,
-        using handler: VNImageRequestHandler
+        using handler: VNImageRequestHandler,
+        imageWidth: Int,
+        imageHeight: Int,
+        hysteresis: inout FaceProximityHysteresis
     ) -> Bool {
         do {
             try handler.perform([request])
         } catch {
-            return false
+            return hysteresis.evaluate(maxFaceSpanRatio: nil)
         }
         guard let observations = request.results, !observations.isEmpty else {
-            return false
+            return hysteresis.evaluate(maxFaceSpanRatio: nil)
         }
-        return observations.contains { Double($0.confidence) >= minConfidence }
+        var maxValidSpan: Double? = nil
+        for obs in observations {
+            guard Double(obs.confidence) >= minConfidence,
+                  let metrics = FaceProximityGeometry.measure(
+                      visionBoundingBox: obs.boundingBox,
+                      imageWidth: imageWidth,
+                      imageHeight: imageHeight
+                  ),
+                  FaceProximityGeometry.passesGate(
+                      metrics,
+                      minFaceSpanRatio: 0.0,
+                      minPixelDimension: minFacePixelDimension
+                  ) else {
+                continue
+            }
+            if let existing = maxValidSpan {
+                if metrics.spanRatio > existing { maxValidSpan = metrics.spanRatio }
+            } else {
+                maxValidSpan = metrics.spanRatio
+            }
+        }
+        return hysteresis.evaluate(maxFaceSpanRatio: maxValidSpan)
     }
 }

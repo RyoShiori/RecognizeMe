@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Compiles and executes the standalone lock-screen unlock-gate, reauth-clock, startup-policy & keychain verification suite (T1-T23).
+# Compiles and executes the standalone lock-screen unlock-gate, reauth-clock, startup-policy, proximity & keychain verification suite (T1-T30).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -95,5 +95,5 @@ xcrun swiftc \
     "$ROOT/Tools/UnlockGateVerification/verify_unlock_gate.swift" \
     -o "$BIN"
 
-echo "==> Running T1-T25 unlock-gate, reauth-clock, startup-policy, keychain & external-camera verification suite..."
+echo "==> Running T1-T30 unlock-gate, reauth-clock, startup-policy, proximity, keychain & external-camera verification suite..."
 "$BIN"

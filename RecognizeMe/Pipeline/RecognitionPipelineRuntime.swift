@@ -134,7 +134,11 @@ nonisolated final class RecognitionPipelineRuntime: Sendable {
     /// Creates an `AuthenticationSession` enforcing full Dual-Verdict verification with the
     /// production CoreML neural PAD provider attached (`livenessModelAttached = true`).
     func makeAuthenticationSession(
-        antiSpoofingEvaluator: AntiSpoofingEvaluator? = nil
+        antiSpoofingEvaluator: AntiSpoofingEvaluator? = nil,
+        minFaceSpanRatio: Double = 0.0,
+        minDetectionConfidence: Double = FaceProximityGeometry.defaultMinDetectionConfidence,
+        maxQuorumInterFrameGapSeconds: TimeInterval = 1.5,
+        enableApproachSettleFrame: Bool = false
     ) throws -> AuthenticationSession {
         let provider = try resolveProvider()
         let resolvedEvaluator: AntiSpoofingEvaluator
@@ -151,7 +155,11 @@ nonisolated final class RecognitionPipelineRuntime: Sendable {
             provider: provider,
             adjudicator: adjudicator,
             aligner: resolveAligner(),
-            antiSpoofingEvaluator: resolvedEvaluator
+            antiSpoofingEvaluator: resolvedEvaluator,
+            minFaceSpanRatio: minFaceSpanRatio,
+            minDetectionConfidence: minDetectionConfidence,
+            maxQuorumInterFrameGapSeconds: maxQuorumInterFrameGapSeconds,
+            enableApproachSettleFrame: enableApproachSettleFrame
         )
     }
 

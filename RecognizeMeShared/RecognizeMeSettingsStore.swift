@@ -15,6 +15,7 @@
 //
 
 import AppKit
+import CoreGraphics
 import Foundation
 
 // MARK: - Canonical Shared Paths & Identifiers
@@ -98,6 +99,120 @@ nonisolated enum RecognizeMeSystemSettingsURLs {
     }
 }
 
+// MARK: - Lock-Screen Unlock Distance Preset & Face Proximity Geometry
+
+/// User-configurable lock-screen face proximity preset controlling minimum normalized face span
+/// before authentication or presence observation treats a face as within unlock range.
+nonisolated enum UnlockDistancePreset: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Close seating (~45–65 cm on MacBook): face span >= 28% of frame short side (>= 202 px @ 720p, zero PAD upscaling).
+    case close
+    /// Normal seating (~50–90 cm on MacBook, default): face span >= 22% of frame short side (>= 158 px @ 720p).
+    case normal
+    /// Any distance: disables proximity ratio gating (only keeps the hard 60 px neural PAD minimum).
+    case any
+
+    /// Minimum normalized face span ratio relative to the frame's short side (`max(bw, bh) / min(W, H)`).
+    var minFaceSpanRatio: Double {
+        switch self {
+        case .close: return 0.28
+        case .normal: return 0.22
+        case .any: return 0.0
+        }
+    }
+
+    /// Hysteresis exit threshold for `LockScreenUnlockGate` absence tracking (85% of enter threshold).
+    /// Prevents tiny bounding-box jitter right at the boundary from falsely triggering absence -> arrival.
+    var absenceExitFaceSpanRatio: Double {
+        minFaceSpanRatio * 0.85
+    }
+}
+
+/// Single-pass physical measurement of a Vision normalized face bounding box.
+nonisolated struct FaceProximityMetrics: Equatable, Sendable {
+    let spanRatio: Double
+    let widthPx: Double
+    let heightPx: Double
+
+    var roundedWidthPx: Int { max(0, Int(widthPx.rounded())) }
+    var roundedHeightPx: Int { max(0, Int(heightPx.rounded())) }
+}
+
+/// Resolution- and aspect-ratio-independent face proximity measurements matching enrollment's
+/// `FaceCapturePipelineWorker` short-side span definition (`max(bw, bh) / min(W, H)`).
+nonisolated enum FaceProximityGeometry {
+    /// Default minimum Vision face detection confidence aligned across enrollment and unlock gate.
+    static let defaultMinDetectionConfidence: Double = 0.50
+    /// Hard pixel floor matching `AntiSpoofCropSpec.minFaceWidthPx` (`60 px`).
+    static let hardMinFacePixelDimension: Double = 60.0
+
+    /// Measures exact pixel size and short-side span ratio (`max(bw, bh) / min(W, H)`) in a single pass.
+    /// Returns `nil` when image or bounding-box dimensions are non-finite or non-positive.
+    static func measure(
+        visionBoundingBox: CGRect,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> FaceProximityMetrics? {
+        guard imageWidth > 0, imageHeight > 0,
+              visionBoundingBox.width.isFinite, visionBoundingBox.height.isFinite,
+              visionBoundingBox.width > 0, visionBoundingBox.height > 0 else {
+            return nil
+        }
+        let w = Double(imageWidth)
+        let h = Double(imageHeight)
+        let bw = Double(visionBoundingBox.width) * w
+        let bh = Double(visionBoundingBox.height) * h
+        let span = max(bw, bh) / min(w, h)
+        guard span.isFinite, span > 0.0 else { return nil }
+        return FaceProximityMetrics(spanRatio: span, widthPx: bw, heightPx: bh)
+    }
+
+    /// Computes face span ratio relative to the frame's short side (`min(imageWidth, imageHeight)`),
+    /// matching enrollment's 1:1 visible-crop `faceSpan` formula (`0.0` on invalid dimensions).
+    static func faceSpanRatio(
+        visionBoundingBox: CGRect,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> Double {
+        measure(visionBoundingBox: visionBoundingBox, imageWidth: imageWidth, imageHeight: imageHeight)?.spanRatio ?? 0.0
+    }
+
+    /// Returns whether measured face geometry passes both `minFaceSpanRatio` (`<= 0` disabled)
+    /// and `minPixelDimension` (`<= 0` disabled).
+    static func passesGate(
+        _ metrics: FaceProximityMetrics,
+        minFaceSpanRatio: Double,
+        minPixelDimension: Double = 0.0
+    ) -> Bool {
+        if minPixelDimension.isFinite && minPixelDimension > 0.0 {
+            guard metrics.widthPx >= minPixelDimension, metrics.heightPx >= minPixelDimension else {
+                return false
+            }
+        }
+        if minFaceSpanRatio.isFinite && minFaceSpanRatio > 0.0 {
+            guard metrics.spanRatio >= minFaceSpanRatio else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Resolves the effective minimum span ratio enforced on `imageWidth x imageHeight`
+    /// (max of configured `minFaceSpanRatio` and `minPixelDimension / min(W, H)`).
+    static func effectiveMinSpanRatio(
+        minFaceSpanRatio: Double,
+        minPixelDimension: Double,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> Double {
+        let configured = (minFaceSpanRatio.isFinite && minFaceSpanRatio > 0.0) ? minFaceSpanRatio : 0.0
+        let shortSide = Double(min(imageWidth, imageHeight))
+        let pixelFloorRatio = (minPixelDimension.isFinite && minPixelDimension > 0.0 && shortSide > 0.0)
+            ? (minPixelDimension / shortSide)
+            : 0.0
+        return max(configured, pixelFloorRatio)
+    }
+}
+
 // MARK: - Persisted Settings Schema (Panel Writes, Agent Reads)
 
 nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
@@ -107,6 +222,8 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// Prevents instant self-unlock after manual lock by requiring either absence->arrival (>= 1.5 s)
     /// or explicit key/click intent before releasing unlock (default `true`).
     var delayUnlockAfterLock: Bool = true
+    /// Minimum lock-screen face proximity preset (`close` / `normal` / `any`, default `.normal`).
+    var unlockDistance: UnlockDistancePreset = .normal
     /// Enables self-drawn Lock-Screen Edge Light illumination in low-light environments (default `true`).
     var edgeLightEnabled: Bool = true
     /// Maximum consecutive non-matching attempts before lockout & yield (`1...10`, default `5`).
@@ -132,6 +249,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         schemaVersion: Int = 1,
         agentEnabled: Bool = true,
         delayUnlockAfterLock: Bool = true,
+        unlockDistance: UnlockDistancePreset = .normal,
         edgeLightEnabled: Bool = true,
         maxFailedAttempts: Int = 5,
         templateEvolutionEnabled: Bool = true,
@@ -143,6 +261,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.schemaVersion = schemaVersion
         self.agentEnabled = agentEnabled
         self.delayUnlockAfterLock = delayUnlockAfterLock
+        self.unlockDistance = unlockDistance
         self.edgeLightEnabled = edgeLightEnabled
         self.maxFailedAttempts = maxFailedAttempts
         self.templateEvolutionEnabled = templateEvolutionEnabled
@@ -153,7 +272,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, agentEnabled, delayUnlockAfterLock, edgeLightEnabled, maxFailedAttempts
+        case schemaVersion, agentEnabled, delayUnlockAfterLock, unlockDistance, edgeLightEnabled, maxFailedAttempts
         case templateEvolutionEnabled, idleTimeoutSeconds
         case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
     }
@@ -163,6 +282,12 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         agentEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentEnabled) ?? true
         delayUnlockAfterLock = try c.decodeIfPresent(Bool.self, forKey: .delayUnlockAfterLock) ?? true
+        if let rawDistance = try c.decodeIfPresent(String.self, forKey: .unlockDistance),
+           let parsedDistance = UnlockDistancePreset(rawValue: rawDistance) {
+            unlockDistance = parsedDistance
+        } else {
+            unlockDistance = .normal
+        }
         edgeLightEnabled = try c.decodeIfPresent(Bool.self, forKey: .edgeLightEnabled) ?? true
         maxFailedAttempts = try c.decodeIfPresent(Int.self, forKey: .maxFailedAttempts) ?? 5
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true

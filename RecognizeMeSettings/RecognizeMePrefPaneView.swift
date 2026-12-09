@@ -237,6 +237,21 @@ private struct FaceRecognitionSectionView: View {
             }
             .disabled(!model.settings.agentEnabled)
 
+            Picker(selection: $model.unlockDistanceSetting) {
+                Text(L10n.string("pane.face.unlockDistanceClose")).tag(UnlockDistancePreset.close)
+                Text(L10n.string("pane.face.unlockDistanceNormal")).tag(UnlockDistancePreset.normal)
+                Text(L10n.string("pane.face.unlockDistanceAny")).tag(UnlockDistancePreset.any)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.string("pane.face.unlockDistanceLabel"))
+                    Text(L10n.string("pane.face.unlockDistanceSubtitle"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(!model.settings.agentEnabled)
+
             Toggle(isOn: $model.edgeLightEnabledSetting) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.string("pane.face.edgeLightToggle"))

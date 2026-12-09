@@ -44,6 +44,10 @@ nonisolated struct IdentityMatchInfo: Equatable, Sendable {
 
 nonisolated enum IdentityMatchingProgress: Equatable, Sendable {
     case firstFaceDetected
+    case faceTooFar(spanRatio: Double, minSpanRatio: Double, faceWidthPx: Int, faceHeightPx: Int)
+    /// Emitted when an incomplete partial quorum expires due to prolonged absence/out-of-range gap
+    /// and is silently recycled without burning a failed attempt.
+    case quorumReset
 }
 
 /// Authentication event stream emitted by `AuthenticationSession`.
@@ -74,7 +78,11 @@ nonisolated final class AuthenticationSession: Sendable {
         adjudicator: any UnlockAdjudicating,
         aligner: FaceAligner = FaceAligner(),
         antiSpoofingEvaluator: AntiSpoofingEvaluator = AntiSpoofingEvaluator(),
-        minRawQualityScore: Float = 0.25
+        minRawQualityScore: Float = 0.25,
+        minFaceSpanRatio: Double = 0.0,
+        minDetectionConfidence: Double = 0.0,
+        maxQuorumInterFrameGapSeconds: TimeInterval = 1.5,
+        enableApproachSettleFrame: Bool = false
     ) {
         self.adjudicator = adjudicator
         self.matcher = IdentityMatcher(
@@ -82,8 +90,17 @@ nonisolated final class AuthenticationSession: Sendable {
             adjudicator: adjudicator,
             aligner: aligner,
             antiSpoofingEvaluator: antiSpoofingEvaluator,
-            minRawQualityScore: minRawQualityScore
+            minRawQualityScore: minRawQualityScore,
+            minFaceSpanRatio: minFaceSpanRatio,
+            minDetectionConfidence: minDetectionConfidence,
+            maxQuorumInterFrameGapSeconds: maxQuorumInterFrameGapSeconds,
+            enableApproachSettleFrame: enableApproachSettleFrame
         )
+    }
+
+    /// Live-updates the proximity threshold without tearing down the active authentication session.
+    func updateMinFaceSpanRatio(_ ratio: Double) {
+        matcher.updateMinFaceSpanRatio(ratio)
     }
 
     /// Starts a new authentication session after prechecking Adjudicator readiness & model availability.
@@ -151,7 +168,41 @@ nonisolated final class AuthenticationSession: Sendable {
             state.withLock { $0.isProcessingFrame = false }
         }
 
-        guard let step = try? await matcher.processProbeImage(
+        // Recycle any stale partial quorum (> maxQuorumInterFrameGapSeconds since last accepted frame)
+        // cleanly without counting a failure or contaminating a fresh arrival with stale frames.
+        if matcher.isPartialQuorumStale(at: timestamp) {
+            let refreshedOperationID = UUID()
+            await matcher.cancelOperation()
+            let stillActiveBeforeReset = state.withLock { !$0.isCompleted && !$0.isCancelled }
+            guard stillActiveBeforeReset else { return nil }
+            do {
+                try await matcher.beginOperation(operationID: refreshedOperationID)
+            } catch {
+                let readiness = await adjudicator.syncState()
+                let shouldEmitPrecheck = state.withLock { s -> Bool in
+                    guard !s.isCompleted && !s.isCancelled else { return false }
+                    s.isCompleted = true
+                    s.activeOperationID = nil
+                    return true
+                }
+                if shouldEmitPrecheck {
+                    callback?(.precheckFailure(readiness))
+                }
+                return nil
+            }
+            let installedRefreshedOp = state.withLock { s -> Bool in
+                guard !s.isCompleted && !s.isCancelled else { return false }
+                s.activeOperationID = refreshedOperationID
+                return true
+            }
+            if !installedRefreshedOp {
+                await matcher.cancelOperation()
+                return nil
+            }
+            callback?(.progress(.quorumReset))
+        }
+
+        guard let stepResult = try? await matcher.processProbeImageDetailed(
             image,
             timestamp: timestamp,
             poseDirection: poseDirection,
@@ -161,6 +212,25 @@ nonisolated final class AuthenticationSession: Sendable {
             cameraSource: cameraSource
         ) else {
             return nil
+        }
+
+        let step: MatcherFrameStepOutcome
+        switch stepResult {
+        case .noFace, .approachSettleSkipped:
+            return nil
+        case .faceTooFar(let spanRatio, let minSpanRatio, let faceWidthPx, let faceHeightPx):
+            let stillActive = state.withLock { !$0.isCompleted && !$0.isCancelled && $0.activeOperationID != nil }
+            if stillActive {
+                callback?(.progress(.faceTooFar(
+                    spanRatio: spanRatio,
+                    minSpanRatio: minSpanRatio,
+                    faceWidthPx: faceWidthPx,
+                    faceHeightPx: faceHeightPx
+                )))
+            }
+            return nil
+        case .evaluated(let evaluatedStep):
+            step = evaluatedStep
         }
 
         let stillActiveAfterStep = state.withLock { s in
