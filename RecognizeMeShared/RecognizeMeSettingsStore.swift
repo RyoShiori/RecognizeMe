@@ -244,6 +244,9 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// (`0` = disabled by default; presets `900`, `1800`, `2700` [45 min], `3600`, `14400`).
     /// Face unlocks never reset this timer; once elapsed, Touch ID or login password is required again.
     var reauthTimeoutSeconds: TimeInterval = 0.0
+    /// Hidden Sparkle beta-channel opt-in flag (`false` by default; intentionally absent from all UI).
+    /// Users who want prerelease builds manually set `"receivePrereleaseUpdates": true` in `settings.json`.
+    var receivePrereleaseUpdates: Bool = false
     /// Last app version string (`MARKETING_VERSION (CFBundleVersion)`) seen at startup for one-shot upgrade finalization.
     var lastSeenAppVersion: String? = nil
     /// ISO-8601 timestamp of last modification.
@@ -262,6 +265,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled: Bool = true,
         idleTimeoutSeconds: TimeInterval = 120.0,
         reauthTimeoutSeconds: TimeInterval = 0.0,
+        receivePrereleaseUpdates: Bool = false,
         lastSeenAppVersion: String? = nil,
         updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
     ) {
@@ -274,6 +278,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.templateEvolutionEnabled = templateEvolutionEnabled
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.reauthTimeoutSeconds = reauthTimeoutSeconds
+        self.receivePrereleaseUpdates = receivePrereleaseUpdates
         self.lastSeenAppVersion = lastSeenAppVersion
         self.updatedAtISO8601 = updatedAtISO8601
     }
@@ -281,7 +286,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, agentEnabled, delayUnlockAfterLock, unlockDistance, edgeLightEnabled, maxFailedAttempts
         case templateEvolutionEnabled, idleTimeoutSeconds
-        case reauthTimeoutSeconds, lastSeenAppVersion, updatedAtISO8601
+        case reauthTimeoutSeconds, receivePrereleaseUpdates, lastSeenAppVersion, updatedAtISO8601
     }
 
     init(from decoder: Decoder) throws {
@@ -300,6 +305,9 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
         idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
         reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
+        // Fault-tolerant decode: an invalid value type (e.g. `"true"` or `1`) falls back to `false`
+        // without invalidating the rest of the user's persisted settings.
+        receivePrereleaseUpdates = (try? c.decodeIfPresent(Bool.self, forKey: .receivePrereleaseUpdates)) ?? false
         lastSeenAppVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenAppVersion)
         updatedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? RecognizeMeDateFormatting.iso8601String()
     }
@@ -659,12 +667,48 @@ private nonisolated struct RecognizeMeSettingsDecodeEnvelope: Decodable {
     }
 }
 
+private nonisolated struct RecognizeMePrereleaseFlagEnvelope: Decodable {
+    let receivePrereleaseUpdates: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case receivePrereleaseUpdates
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.receivePrereleaseUpdates = (try? container.decodeIfPresent(Bool.self, forKey: .receivePrereleaseUpdates)) ?? false
+    }
+}
+
 nonisolated enum RecognizeMeSettingsStore {
+    private static let maxSettingsFileBytes: Int = 256 * 1024
+
+    /// Reads ONLY the hidden `receivePrereleaseUpdates` boolean key freshly from disk (`settings.json`),
+    /// refusing symlinks, foreign-owned files, and oversized files. Missing, corrupted, or non-boolean
+    /// values fail closed to `false` without throwing or crashing so Sparkle safely stays on the stable channel.
+    static func loadReceivePrereleaseUpdates(
+        from fileURL: URL = RecognizeMeSharedPaths.settingsFileURL
+    ) -> Bool {
+        guard let data = RecognizeMeSecureFileIO.readBoundedRegularFile(
+            at: fileURL,
+            maxBytes: maxSettingsFileBytes,
+            requireCurrentUserOwner: true
+        ), !data.isEmpty,
+              let envelope = try? JSONDecoder().decode(RecognizeMePrereleaseFlagEnvelope.self, from: data) else {
+            return false
+        }
+        return envelope.receivePrereleaseUpdates
+    }
+
     static func loadSettings(
         from fileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
         stripLegacyFields: Bool = true
     ) -> RecognizeMeSettings {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard let data = RecognizeMeSecureFileIO.readBoundedRegularFile(
+            at: fileURL,
+            maxBytes: maxSettingsFileBytes,
+            requireCurrentUserOwner: true
+        ), !data.isEmpty,
               let envelope = try? JSONDecoder().decode(RecognizeMeSettingsDecodeEnvelope.self, from: data) else {
             return RecognizeMeSettings()
         }
@@ -681,9 +725,15 @@ nonisolated enum RecognizeMeSettingsStore {
         _ settings: RecognizeMeSettings,
         to fileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
         notify: Bool = true,
-        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier
+        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier,
+        preserveOnDiskPrereleaseFlag: Bool = false
     ) -> Bool {
         var clean = settings
+        if preserveOnDiskPrereleaseFlag {
+            // Single atomic `O_NOFOLLOW` read ensures UI toggles and startup finalization never
+            // clobber manual edits to the hidden `receivePrereleaseUpdates` key (zero TOCTOU pre-check).
+            clean.receivePrereleaseUpdates = loadReceivePrereleaseUpdates(from: fileURL)
+        }
         clean.sanitize()
         clean.updatedAtISO8601 = RecognizeMeDateFormatting.iso8601String()
 

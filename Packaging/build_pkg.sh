@@ -16,10 +16,16 @@
 # Options:
 #   --stage <stage>      Run a specific pipeline stage instead of all stages:
 #                          all (default) | build | sign | package | notarize | verify
+#   --channel <chan>     Release channel: stable (default) | beta
+#                          (beta compiles RecognizeMeBeta.icon and auto-generates beta prefPane icns)
 #   --pkg <path>         Explicit path to an existing `.pkg` (for `--stage notarize` or `verify`)
-#   --version <ver>      Override MARKETING_VERSION (default: latest git v* release tag, else Xcode project setting)
+#   --version <ver>      Override MARKETING_VERSION (stable: X.Y[.Z]; beta: X.Y[.Z]-beta.N)
 #   --build <num>        Override CFBundleVersion / build number (default: timestamp YYYYMMDDHHMM)
 #   --pkg-name <file>    Override output PKG filename (default: RecognizeMe-<version>.pkg)
+#   --write-icon-hashes <path>            Write reference icon SHA-256 values during `--stage build`
+#   --ref-stable-app-icns-sha256 <hex>    Expected stable app `.icns` SHA-256 for cross-runner verify
+#   --ref-beta-app-icns-sha256 <hex>      Expected beta app `.icns` SHA-256 for cross-runner verify
+#   --ref-stable-prefpane-icns-sha256 <h> Expected stable prefPane `.icns` SHA-256 for cross-runner verify
 #   --no-xcode-signing   Skip Xcode automatic signing during compile (auto-enabled when DEVELOPER_ID_APP is set)
 #   --allow-adhoc        Permit fallback to ad-hoc signing (WARNING: resets TCC permissions & Keychain ACLs)
 #   --keep-build-dir     Keep temporary build directory after build instead of auto-cleaning
@@ -38,14 +44,19 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 STAGE="all"
+CHANNEL=""
 EXPLICIT_PKG_PATH=""
 OVERRIDE_VERSION=""
 OVERRIDE_BUILD=""
 OVERRIDE_PKG_NAME=""
+WRITE_ICON_HASHES_PATH=""
+REF_STABLE_APP_ICNS_SHA256=""
+REF_BETA_APP_ICNS_SHA256=""
+REF_STABLE_PREFPANE_ICNS_SHA256=""
 NO_XCODE_SIGNING=0
 ALLOW_ADHOC=0
 KEEP_BUILD_DIR=0
@@ -57,6 +68,11 @@ while [ $# -gt 0 ]; do
         --stage)
             [ $# -ge 2 ] || { echo "ERROR: --stage requires a value." >&2; exit 2; }
             STAGE="$2"
+            shift 2
+            ;;
+        --channel)
+            [ $# -ge 2 ] || { echo "ERROR: --channel requires a value." >&2; exit 2; }
+            CHANNEL="$2"
             shift 2
             ;;
         --pkg)
@@ -77,6 +93,26 @@ while [ $# -gt 0 ]; do
         --pkg-name)
             [ $# -ge 2 ] || { echo "ERROR: --pkg-name requires a value." >&2; exit 2; }
             OVERRIDE_PKG_NAME="$2"
+            shift 2
+            ;;
+        --write-icon-hashes)
+            [ $# -ge 2 ] || { echo "ERROR: --write-icon-hashes requires a value." >&2; exit 2; }
+            WRITE_ICON_HASHES_PATH="$2"
+            shift 2
+            ;;
+        --ref-stable-app-icns-sha256)
+            [ $# -ge 2 ] || { echo "ERROR: --ref-stable-app-icns-sha256 requires a value." >&2; exit 2; }
+            REF_STABLE_APP_ICNS_SHA256="$2"
+            shift 2
+            ;;
+        --ref-beta-app-icns-sha256)
+            [ $# -ge 2 ] || { echo "ERROR: --ref-beta-app-icns-sha256 requires a value." >&2; exit 2; }
+            REF_BETA_APP_ICNS_SHA256="$2"
+            shift 2
+            ;;
+        --ref-stable-prefpane-icns-sha256)
+            [ $# -ge 2 ] || { echo "ERROR: --ref-stable-prefpane-icns-sha256 requires a value." >&2; exit 2; }
+            REF_STABLE_PREFPANE_ICNS_SHA256="$2"
             shift 2
             ;;
         --no-xcode-signing)
@@ -119,13 +155,70 @@ case "$STAGE" in
         ;;
 esac
 
-if [ -n "$OVERRIDE_VERSION" ] && [[ ! "$OVERRIDE_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-    echo "ERROR: --version must match numeric X.Y or X.Y.Z format: $OVERRIDE_VERSION" >&2
-    exit 2
+# Auto-infer channel when omitted based on `--version` suffix; default to `stable`.
+if [ -z "$CHANNEL" ]; then
+    if [[ "$OVERRIDE_VERSION" == *-beta.* ]]; then
+        CHANNEL="beta"
+    else
+        CHANNEL="stable"
+    fi
+fi
+
+case "$CHANNEL" in
+    stable|beta)
+        ;;
+    *)
+        echo "ERROR: Unknown --channel '$CHANNEL'. Expected one of: stable, beta." >&2
+        exit 2
+        ;;
+esac
+
+if [ -n "$OVERRIDE_VERSION" ]; then
+    if [ "$CHANNEL" = "beta" ]; then
+        if [[ ! "$OVERRIDE_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-beta\.[0-9]+$ ]]; then
+            echo "ERROR: Beta --version must match X.Y-beta.N or X.Y.Z-beta.N format: $OVERRIDE_VERSION" >&2
+            exit 2
+        fi
+    else
+        if [[ ! "$OVERRIDE_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "ERROR: Stable --version must match numeric X.Y or X.Y.Z format: $OVERRIDE_VERSION" >&2
+            exit 2
+        fi
+    fi
+fi
+
+if [ "$CHANNEL" = "beta" ]; then
+    EXPECTED_APP_ICON_NAME="RecognizeMeBeta"
+    UNEXPECTED_APP_ICON_NAME="RecognizeMe"
+else
+    EXPECTED_APP_ICON_NAME="RecognizeMe"
+    UNEXPECTED_APP_ICON_NAME="RecognizeMeBeta"
 fi
 
 if [ -n "$OVERRIDE_BUILD" ] && [[ ! "$OVERRIDE_BUILD" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
     echo "ERROR: --build must match numeric CFBundleVersion format: $OVERRIDE_BUILD" >&2
+    exit 2
+fi
+
+normalize_sha256_arg() {
+    local flag="$1"
+    local val="$2"
+    if [ -z "$val" ]; then
+        return 0
+    fi
+    if [[ ! "$val" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "ERROR: $flag must be a 64-character hex SHA-256 digest: $val" >&2
+        exit 2
+    fi
+    printf '%s' "$val" | tr '[:upper:]' '[:lower:]'
+}
+
+REF_STABLE_APP_ICNS_SHA256="$(normalize_sha256_arg --ref-stable-app-icns-sha256 "$REF_STABLE_APP_ICNS_SHA256")"
+REF_BETA_APP_ICNS_SHA256="$(normalize_sha256_arg --ref-beta-app-icns-sha256 "$REF_BETA_APP_ICNS_SHA256")"
+REF_STABLE_PREFPANE_ICNS_SHA256="$(normalize_sha256_arg --ref-stable-prefpane-icns-sha256 "$REF_STABLE_PREFPANE_ICNS_SHA256")"
+
+if [ -n "$WRITE_ICON_HASHES_PATH" ] && [ -L "$WRITE_ICON_HASHES_PATH" ]; then
+    echo "ERROR: Refusing symlink target for --write-icon-hashes: $WRITE_ICON_HASHES_PATH" >&2
     exit 2
 fi
 
@@ -232,8 +325,14 @@ if [ -z "$RESOLVED_VERSION" ]; then
     GIT_TAG="$(git -C "$ROOT" describe --tags --abbrev=0 --match '[vV][0-9]*' 2>/dev/null || true)"
     if [ -n "$GIT_TAG" ]; then
         TAG_VERSION_RAW="${GIT_TAG#[vV]}"
-        if [[ "$TAG_VERSION_RAW" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)([-+.][0-9A-Za-z.-]+)?$ ]]; then
+        if [ "$CHANNEL" = "beta" ] && [[ "$TAG_VERSION_RAW" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-beta\.[0-9]+$ ]]; then
+            RESOLVED_VERSION="$TAG_VERSION_RAW"
+            VERSION_SOURCE="git tag $GIT_TAG"
+        elif [[ "$TAG_VERSION_RAW" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)([-+.][0-9A-Za-z.-]+)?$ ]]; then
             RESOLVED_VERSION="${BASH_REMATCH[1]}"
+            if [ "$CHANNEL" = "beta" ]; then
+                RESOLVED_VERSION="${RESOLVED_VERSION}-beta.1"
+            fi
             VERSION_SOURCE="git tag $GIT_TAG"
         fi
     fi
@@ -285,9 +384,20 @@ verify_bundle_metadata() {
     APP_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app_bundle/Contents/Info.plist")
     APP_MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$app_bundle/Contents/Info.plist")
     APP_ICON_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$app_bundle/Contents/Info.plist" 2>/dev/null || true)
-    if [ -z "$APP_ICON_NAME" ]; then
-        echo "ERROR: CFBundleIconName missing from RecognizeMe.app/Contents/Info.plist (check ASSETCATALOG_COMPILER_APPICON_NAME)" >&2
+    if [ "$APP_ICON_NAME" != "$EXPECTED_APP_ICON_NAME" ]; then
+        echo "ERROR: RecognizeMe.app CFBundleIconName '$APP_ICON_NAME' != expected '$EXPECTED_APP_ICON_NAME' for channel '$CHANNEL'" >&2
         exit 1
+    fi
+    if [ "$CHANNEL" = "beta" ]; then
+        if [[ ! "$APP_SHORT_VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-beta\.[0-9]+$ ]]; then
+            echo "ERROR: Beta bundle CFBundleShortVersionString must end with -beta.<N> (got: '$APP_SHORT_VER')" >&2
+            exit 1
+        fi
+    else
+        if [[ ! "$APP_SHORT_VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "ERROR: Stable bundle CFBundleShortVersionString must be numeric X.Y[.Z] without prerelease suffix (got: '$APP_SHORT_VER')" >&2
+            exit 1
+        fi
     fi
 
     local app_su_feed app_su_pubkey app_su_autocheck app_su_interval app_su_autodownload app_su_signed_feed
@@ -367,8 +477,8 @@ verify_bundle_metadata() {
         echo "ERROR: Invalid RecognizeMe Settings.app Info.plist keys: id=$settings_app_id type=$settings_app_pkg_type minOS=$settings_app_min_os" >&2
         exit 1
     fi
-    if [ -z "$SETTINGS_APP_ICON_NAME" ]; then
-        echo "ERROR: CFBundleIconName missing from RecognizeMe Settings.app/Contents/Info.plist" >&2
+    if [ "$SETTINGS_APP_ICON_NAME" != "$EXPECTED_APP_ICON_NAME" ]; then
+        echo "ERROR: RecognizeMe Settings.app CFBundleIconName '$SETTINGS_APP_ICON_NAME' != expected '$EXPECTED_APP_ICON_NAME' for channel '$CHANNEL'" >&2
         exit 1
     fi
     if /usr/libexec/PlistBuddy -c "Print :LSUIElement" "$settings_app_bundle/Contents/Info.plist" >/dev/null 2>&1; then
@@ -384,7 +494,134 @@ verify_bundle_metadata() {
         echo "ERROR: RecognizeMe Settings.app must NOT declare NSCameraUsageDescription (camera access belongs exclusively to RecognizeMe.app)" >&2
         exit 1
     fi
-    echo "    3-way version parity OK: ${APP_SHORT_VER} (${APP_BUILD_VER}) | minOS=${APP_MIN_OS} | BNDL:${pane_principal} | APPL:${settings_app_id}"
+    echo "    3-way version parity OK: ${APP_SHORT_VER} (${APP_BUILD_VER}) | channel=${CHANNEL} | icon=${APP_ICON_NAME} | minOS=${APP_MIN_OS} | BNDL:${pane_principal} | APPL:${settings_app_id}"
+}
+
+compute_reference_icon_hashes() {
+    local source_prefpane_icns="$ROOT/RecognizeMeSettings/Resources/RecognizeMePrefPane.icns"
+    if [ ! -f "$source_prefpane_icns" ]; then
+        echo "ERROR: Source prefPane icon not found: $source_prefpane_icns" >&2
+        exit 1
+    fi
+    if [ -z "$REF_STABLE_PREFPANE_ICNS_SHA256" ]; then
+        REF_STABLE_PREFPANE_ICNS_SHA256="$(shasum -a 256 "$source_prefpane_icns" | awk '{print tolower($1)}')"
+    fi
+
+    if [ -z "$REF_STABLE_APP_ICNS_SHA256" ] || [ -z "$REF_BETA_APP_ICNS_SHA256" ]; then
+        local ref_dir="$BUILD_ROOT/ref_icons"
+        rm -rf "$ref_dir"
+        mkdir -p "$ref_dir/stable" "$ref_dir/beta"
+
+        if [ -z "$REF_STABLE_APP_ICNS_SHA256" ]; then
+            xcrun actool \
+              --output-format human-readable-text \
+              --app-icon RecognizeMe \
+              --accent-color AccentColor \
+              --enable-on-demand-resources NO \
+              --development-region en \
+              --target-device mac \
+              --minimum-deployment-target 15.0 \
+              --platform macosx \
+              --compile "$ref_dir/stable" \
+              --output-partial-info-plist "$ref_dir/stable.plist" \
+              "$ROOT/RecognizeMe/Assets.xcassets" \
+              "$ROOT/RecognizeMe/RecognizeMe.icon" >/dev/null
+            REF_STABLE_APP_ICNS_SHA256="$(shasum -a 256 "$ref_dir/stable/RecognizeMe.icns" | awk '{print tolower($1)}')"
+        fi
+
+        if [ -z "$REF_BETA_APP_ICNS_SHA256" ]; then
+            xcrun actool \
+              --output-format human-readable-text \
+              --app-icon RecognizeMeBeta \
+              --accent-color AccentColor \
+              --enable-on-demand-resources NO \
+              --development-region en \
+              --target-device mac \
+              --minimum-deployment-target 15.0 \
+              --platform macosx \
+              --compile "$ref_dir/beta" \
+              --output-partial-info-plist "$ref_dir/beta.plist" \
+              "$ROOT/RecognizeMe/Assets.xcassets" \
+              "$ROOT/RecognizeMe/RecognizeMeBeta.icon" >/dev/null
+            REF_BETA_APP_ICNS_SHA256="$(shasum -a 256 "$ref_dir/beta/RecognizeMeBeta.icns" | awk '{print tolower($1)}')"
+        fi
+    fi
+
+    if [ "$REF_STABLE_APP_ICNS_SHA256" = "$REF_BETA_APP_ICNS_SHA256" ]; then
+        echo "ERROR: Reference stable and beta app icons unexpectedly have identical SHA-256 ($REF_STABLE_APP_ICNS_SHA256)." >&2
+        exit 1
+    fi
+}
+
+verify_bundle_icons() {
+    local app_bundle="$1"
+    local prefpane_bundle="$2"
+    local settings_app_bundle="$3"
+
+    compute_reference_icon_hashes
+
+    local app_icns="$app_bundle/Contents/Resources/${EXPECTED_APP_ICON_NAME}.icns"
+    local settings_app_icns="$settings_app_bundle/Contents/Resources/${EXPECTED_APP_ICON_NAME}.icns"
+    local prefpane_icns="$prefpane_bundle/Contents/Resources/RecognizeMePrefPane.icns"
+
+    test -f "$app_icns" || { echo "ERROR: Missing expected app icon $app_icns" >&2; exit 1; }
+    test -f "$settings_app_icns" || { echo "ERROR: Missing expected Settings app icon $settings_app_icns" >&2; exit 1; }
+    test -f "$prefpane_icns" || { echo "ERROR: Missing expected prefPane icon $prefpane_icns" >&2; exit 1; }
+    test ! -e "$app_bundle/Contents/Resources/${UNEXPECTED_APP_ICON_NAME}.icns" || {
+        echo "ERROR: Unexpected cross-channel icon ${UNEXPECTED_APP_ICON_NAME}.icns present in $app_bundle" >&2
+        exit 1
+    }
+    test ! -e "$settings_app_bundle/Contents/Resources/${UNEXPECTED_APP_ICON_NAME}.icns" || {
+        echo "ERROR: Unexpected cross-channel icon ${UNEXPECTED_APP_ICON_NAME}.icns present in $settings_app_bundle" >&2
+        exit 1
+    }
+
+    local app_icns_sha settings_app_icns_sha prefpane_icns_sha
+    app_icns_sha="$(shasum -a 256 "$app_icns" | awk '{print tolower($1)}')"
+    settings_app_icns_sha="$(shasum -a 256 "$settings_app_icns" | awk '{print tolower($1)}')"
+    prefpane_icns_sha="$(shasum -a 256 "$prefpane_icns" | awk '{print tolower($1)}')"
+
+    if [ "$app_icns_sha" != "$settings_app_icns_sha" ]; then
+        echo "ERROR: App icon hash ($app_icns_sha) != Settings app icon hash ($settings_app_icns_sha)" >&2
+        exit 1
+    fi
+
+    if [ "$CHANNEL" = "stable" ]; then
+        if [ "$app_icns_sha" != "$REF_STABLE_APP_ICNS_SHA256" ]; then
+            echo "ERROR: Stable app icon SHA-256 mismatch! Got $app_icns_sha, expected source RecognizeMe.icon hash $REF_STABLE_APP_ICNS_SHA256" >&2
+            exit 1
+        fi
+        if [ "$prefpane_icns_sha" != "$REF_STABLE_PREFPANE_ICNS_SHA256" ]; then
+            echo "ERROR: Stable prefPane icon SHA-256 mismatch! Got $prefpane_icns_sha, expected source RecognizeMePrefPane.icns hash $REF_STABLE_PREFPANE_ICNS_SHA256" >&2
+            exit 1
+        fi
+        echo "    Stable icon integrity OK (exact SHA-256 match with source RecognizeMe.icon & RecognizeMePrefPane.icns)."
+    else
+        if [ "$app_icns_sha" = "$REF_STABLE_APP_ICNS_SHA256" ]; then
+            echo "ERROR: Beta app icon SHA-256 unexpectedly equals stable source icon ($REF_STABLE_APP_ICNS_SHA256)!" >&2
+            exit 1
+        fi
+        if [ "$app_icns_sha" != "$REF_BETA_APP_ICNS_SHA256" ]; then
+            echo "ERROR: Beta app icon SHA-256 mismatch! Got $app_icns_sha, expected RecognizeMeBeta.icon hash $REF_BETA_APP_ICNS_SHA256" >&2
+            exit 1
+        fi
+        if [ "$prefpane_icns_sha" = "$REF_STABLE_PREFPANE_ICNS_SHA256" ]; then
+            echo "ERROR: Beta prefPane icon SHA-256 unexpectedly equals stable source RecognizeMePrefPane.icns!" >&2
+            exit 1
+        fi
+        local iconset_check="$BUILD_ROOT/verify_beta_prefpane.iconset"
+        rm -rf "$iconset_check"
+        iconutil -c iconset "$prefpane_icns" -o "$iconset_check"
+        local icon_file
+        for icon_file in icon_16x16.png icon_16x16@2x.png icon_32x32.png icon_32x32@2x.png icon_128x128.png icon_128x128@2x.png icon_256x256.png; do
+            test -s "$iconset_check/$icon_file" || {
+                echo "ERROR: Beta RecognizeMePrefPane.icns missing required size $icon_file" >&2
+                exit 1
+            }
+        done
+        rm -rf "$iconset_check"
+        echo "    Beta icon integrity OK (RecognizeMeBeta.icon across App + SettingsApp + auto-generated multi-size PrefPane icns; all differ from stable)."
+    fi
 }
 
 resolve_final_pkg_path() {
@@ -446,6 +683,7 @@ stage_build() {
 
     XCODEBUILD_ARGS=(
       "CURRENT_PROJECT_VERSION=$BUILD_NUM"
+      "ASSETCATALOG_COMPILER_APPICON_NAME=$EXPECTED_APP_ICON_NAME"
     )
     if [ -n "$RESOLVED_VERSION" ]; then
         XCODEBUILD_ARGS+=("MARKETING_VERSION=$RESOLVED_VERSION")
@@ -458,7 +696,7 @@ stage_build() {
         )
     fi
 
-    echo "==> [1/6] Building Release RecognizeMe.app, RecognizeMe.prefPane, & RecognizeMe Settings.app (version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
+    echo "==> [1/6] Building Release RecognizeMe.app, RecognizeMe.prefPane, & RecognizeMe Settings.app (channel $CHANNEL, icon $EXPECTED_APP_ICON_NAME, version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
     # RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while both
     # settings hosts link only Apple system frameworks and retain arm64 + arm64e pointer authentication.
     run_xcodebuild RecognizeMe "arm64"
@@ -479,7 +717,31 @@ stage_build() {
     ditto --norsrc --noextattr "$APP_SRC" "$STAGE_APP/RecognizeMe.app"
     ditto --norsrc --noextattr "$PREFPANE_SRC" "$STAGE_PREFPANE/RecognizeMe.prefPane"
     ditto --norsrc --noextattr "$SETTINGS_APP_SRC" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
+
+    if [ "$CHANNEL" = "beta" ]; then
+        echo "==> Generating beta RecognizeMePrefPane.icns from compiled RecognizeMeBeta.icon..."
+        swift "$PACKAGING_DIR/generate_prefpane_icns.swift" \
+          --app-bundle "$STAGE_APP/RecognizeMe.app" \
+          --icon-name "$EXPECTED_APP_ICON_NAME" \
+          --output "$STAGE_PREFPANE/RecognizeMe.prefPane/Contents/Resources/RecognizeMePrefPane.icns"
+    fi
+
     xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
+
+    verify_bundle_icons \
+      "$STAGE_APP/RecognizeMe.app" \
+      "$STAGE_PREFPANE/RecognizeMe.prefPane" \
+      "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
+
+    if [ -n "$WRITE_ICON_HASHES_PATH" ]; then
+        mkdir -p "$(dirname "$WRITE_ICON_HASHES_PATH")"
+        cat > "$WRITE_ICON_HASHES_PATH" <<EOF_HASHES
+REF_STABLE_APP_ICNS_SHA256=$REF_STABLE_APP_ICNS_SHA256
+REF_BETA_APP_ICNS_SHA256=$REF_BETA_APP_ICNS_SHA256
+REF_STABLE_PREFPANE_ICNS_SHA256=$REF_STABLE_PREFPANE_ICNS_SHA256
+EOF_HASHES
+    fi
+
     echo "    Staged clean bundles under $BUILD_ROOT"
 }
 
@@ -742,6 +1004,12 @@ EOF_PANE_PLIST
 </plist>
 EOF_SETTINGS_APP_PLIST
 
+    # Keep PKG receipt versions strictly numeric (`X.Y[.Z].<build>`) while bundle Info.plist
+    # retains the full marketing string (e.g. `1.6.0-beta.1`).
+    local app_pkg_ver="${APP_SHORT_VER%%-*}.${APP_BUILD_VER}"
+    local pane_pkg_ver="${PANE_SHORT_VER%%-*}.${PANE_BUILD_VER}"
+    local settings_app_pkg_ver="${SETTINGS_APP_SHORT_VER%%-*}.${SETTINGS_APP_BUILD_VER}"
+
     pkgbuild \
       --root "$STAGE_APP" \
       --component-plist "$COMP_DIR/app-components.plist" \
@@ -749,7 +1017,7 @@ EOF_SETTINGS_APP_PLIST
       --compression latest \
       --min-os-version "$APP_MIN_OS" \
       --identifier "ryo.RecognizeMe.pkg.app" \
-      --version "${APP_SHORT_VER}.${APP_BUILD_VER}" \
+      --version "$app_pkg_ver" \
       --install-location "/Applications" \
       "$COMP_DIR/RecognizeMeApp.pkg"
 
@@ -760,7 +1028,7 @@ EOF_SETTINGS_APP_PLIST
       --compression latest \
       --min-os-version "$APP_MIN_OS" \
       --identifier "ryo.RecognizeMe.pkg.prefpane" \
-      --version "${PANE_SHORT_VER}.${PANE_BUILD_VER}" \
+      --version "$pane_pkg_ver" \
       --install-location "/Library/PreferencePanes" \
       "$COMP_DIR/RecognizeMePrefPane.pkg"
 
@@ -771,7 +1039,7 @@ EOF_SETTINGS_APP_PLIST
       --compression latest \
       --min-os-version "$APP_MIN_OS" \
       --identifier "ryo.RecognizeMe.pkg.settingsapp" \
-      --version "${SETTINGS_APP_SHORT_VER}.${SETTINGS_APP_BUILD_VER}" \
+      --version "$settings_app_pkg_ver" \
       --install-location "/Applications" \
       "$COMP_DIR/RecognizeMeSettingsApp.pkg"
 
@@ -785,7 +1053,7 @@ EOF_SETTINGS_APP_PLIST
 
     local dist_xml="$COMP_DIR/distribution.xml"
     sed \
-      -e "s/__VERSION__/${APP_SHORT_VER}.${APP_BUILD_VER}/g" \
+      -e "s/__VERSION__/${app_pkg_ver}/g" \
       -e "s/__MIN_OS_VERSION__/${APP_MIN_OS}/g" \
       "$PACKAGING_DIR/distribution.xml" > "$dist_xml"
 
@@ -901,6 +1169,7 @@ stage_verify() {
     local expanded_settings_app="$expand_dir/RecognizeMeSettingsApp.pkg/Payload/RecognizeMe Settings.app"
 
     verify_bundle_metadata "$expanded_app" "$expanded_prefpane" "$expanded_settings_app" 0
+    verify_bundle_icons "$expanded_app" "$expanded_prefpane" "$expanded_settings_app"
     python3 "$ROOT/Tools/verify_localization.py" \
       --skip-source-checks \
       --verify-bundle "$expanded_app" \
@@ -998,6 +1267,7 @@ print_summary() {
     echo "================================================================"
     echo "PKG_BUILD_AND_VERIFY_OK"
     echo "  Installer : $FINAL_PKG ($pkg_size)"
+    echo "  Channel   : ${CHANNEL} (icon: ${EXPECTED_APP_ICON_NAME})"
     echo "  Version   : ${APP_SHORT_VER} (build ${APP_BUILD_VER}, minOS ${APP_MIN_OS})"
     echo "  Signing   : ${ACTIVE_SIGN_LABEL:-unknown}"
     echo "  UI Pages  : Welcome + ReadMe + Component Licenses + Conclusion (zh-Hans / en)"

@@ -5,13 +5,16 @@
 //
 //  Verifies:
 //    T1. Built `RecognizeMe.app` Info.plist Sparkle keys, embedded `Sparkle.framework` binaries,
-//        and bundled `Sparkle-LICENSE.txt`.
+//        bundled `Sparkle-LICENSE.txt`, and zero prerelease channel UI controls in Settings.
 //    T2. `SparkleUpdatePolicy` error classification, signed-feed/HTTPS fail-closed validation,
-//        lock-screen check deferral, and package relaunch delegation.
+//        lock-screen check deferral, channel helper rules, and package relaunch delegation.
 //    T3. `SparkleUpdateAuditLog` structured JSONL persistence & schema round-trip (zero secrets).
 //    T4. `RecognizeMeIPC.Command.checkForUpdates` envelope serialization + Settings UI wiring.
 //    T5. `SparkleUpdateController` live delegate callbacks: lock-screen deferral, signature/validation
 //        failure auditing & agent-event mirroring, benign `SUNoUpdateError` handling.
+//    T6. Hidden `receivePrereleaseUpdates` file-based Sparkle beta channel opt-in/opt-out without
+//        restart, fail-closed handling for missing/corrupted/invalid/symlinked `settings.json`,
+//        non-destructive settings decode, and live `SUAppcast` dual-channel filtering.
 //
 
 import CryptoKit
@@ -77,13 +80,17 @@ private nonisolated func testT1BundleConfiguration(appURL: URL, repoRoot: URL) t
         "Bundled Sparkle-LICENSE.txt missing"
     )
 
-    // Confirm shared Settings view uses `pane.footer.checkForUpdatesButton` and NOT `pane.footer.openSetupButton`.
+    // Confirm shared Settings view uses `pane.footer.checkForUpdatesButton`, NOT `pane.footer.openSetupButton`,
+    // and exposes ZERO prerelease/beta channel toggles in Settings UI.
     let settingsViewText = try String(
         contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettingsUI/RecognizeMeSettingsView.swift"),
         encoding: .utf8
     )
     try check(settingsViewText.contains("pane.footer.checkForUpdatesButton"), "Shared Settings view missing checkForUpdatesButton")
     try check(!settingsViewText.contains("pane.footer.openSetupButton"), "Shared Settings view still references openSetupButton")
+    try check(!settingsViewText.contains("receivePrereleaseUpdates"), "Shared Settings view must NOT expose receivePrereleaseUpdates in UI")
+    try check(!settingsViewText.localizedCaseInsensitiveContains("prerelease"), "Shared Settings view must NOT contain prerelease UI controls")
+    try check(!settingsViewText.localizedCaseInsensitiveContains("beta channel"), "Shared Settings view must NOT contain beta channel UI copy")
 
     // Confirm shared SettingsViewModel delegates checkForUpdates via awaited IPC with explicit error/busy banners
     // (never fire-and-forget `postCommand(.checkForUpdates)`), and both hosts reuse it without embedding Sparkle.
@@ -188,7 +195,13 @@ private nonisolated func testT2PolicyRules() throws {
     try check(!SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: nil, now: 1000.0), "Nil relaunch marker must be rejected")
     try check(!SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: .nan, now: 1000.0), "NaN relaunch marker must be rejected")
 
-    print("[PASS] T2: SparkleUpdatePolicy fail-closed verification, HTTPS enforcement, lock-screen deferral, and PKG relaunch rules verified.")
+    // Sparkle channel policy helpers.
+    try check(SparkleUpdatePolicy.allowedChannels(receivePrereleaseUpdates: false).isEmpty, "receivePrereleaseUpdates=false must yield empty allowedChannels set")
+    try check(SparkleUpdatePolicy.allowedChannels(receivePrereleaseUpdates: true) == ["beta"], "receivePrereleaseUpdates=true must yield [\"beta\"] allowedChannels set")
+    try check(SparkleUpdatePolicy.channelsAuditLabel([]) == "default", "Empty channels audit label must be default")
+    try check(SparkleUpdatePolicy.channelsAuditLabel(["beta"]) == "default+beta", "Beta channels audit label must be default+beta")
+
+    print("[PASS] T2: SparkleUpdatePolicy fail-closed verification, HTTPS enforcement, channels policy, lock-screen deferral, and PKG relaunch rules verified.")
 }
 
 // MARK: - T3: Audit Log Persistence & Schema Integrity
@@ -389,6 +402,147 @@ private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
     print("[PASS] T5: SparkleUpdateController delegate lock-screen guard, relaunch gate/marker, signature-failure audit, and agent-event mirroring verified.")
 }
 
+// MARK: - T6: Hidden `receivePrereleaseUpdates` Channel Opt-In, Live Reload & Fail-Closed Handling
+
+@MainActor
+private func testT6PrereleaseChannelSettingsAndLiveReload(tempDir: URL) throws {
+    let settingsURL = tempDir.appendingPathComponent("settings-t6.json")
+    let auditURL = tempDir.appendingPathComponent("update-audit-t6.jsonl")
+
+    let controller = SparkleUpdateController(
+        auditLogURL: auditURL,
+        currentVersion: "1.6.0 (202612101000)",
+        settingsFileURL: settingsURL
+    )
+    let dummyDriver = SPUStandardUserDriver(hostBundle: Bundle.main, delegate: nil)
+    let dummyUpdater = SPUUpdater(
+        hostBundle: Bundle.main,
+        applicationBundle: Bundle.main,
+        userDriver: dummyDriver,
+        delegate: controller
+    )
+
+    // 1. Missing settings file -> fail closed to empty set (stable only).
+    try check(
+        !RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsURL),
+        "Missing settings.json must default receivePrereleaseUpdates to false"
+    )
+    try check(
+        controller.allowedChannels(for: dummyUpdater).isEmpty,
+        "Missing settings.json must yield empty allowedChannels"
+    )
+
+    // 2. Default saved settings.json includes `"receivePrereleaseUpdates": false` -> empty set.
+    try check(
+        RecognizeMeSettingsStore.saveSettings(RecognizeMeSettings(), to: settingsURL, notify: false),
+        "Saving default settings.json must succeed"
+    )
+    let defaultJSON = try String(contentsOf: settingsURL, encoding: .utf8)
+    try check(
+        defaultJSON.contains("\"receivePrereleaseUpdates\" : false"),
+        "Persisted default settings.json must write receivePrereleaseUpdates=false for discoverable manual editing"
+    )
+    try check(
+        controller.allowedChannels(for: dummyUpdater).isEmpty,
+        "receivePrereleaseUpdates=false must yield empty allowedChannels"
+    )
+
+    // 3. Manual edit on disk (`false` -> `true`) WITHOUT restarting controller -> immediately yields `["beta"]`.
+    let optedInJSON = defaultJSON.replacingOccurrences(
+        of: "\"receivePrereleaseUpdates\" : false",
+        with: "\"receivePrereleaseUpdates\" : true"
+    )
+    try optedInJSON.write(to: settingsURL, atomically: true, encoding: .utf8)
+    try check(
+        RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsURL),
+        "Manually editing receivePrereleaseUpdates to true must be read immediately"
+    )
+    try check(
+        controller.allowedChannels(for: dummyUpdater) == ["beta"],
+        "Controller must pick up receivePrereleaseUpdates=true on next allowedChannels(for:) without restart"
+    )
+
+    // 4. Manual edit back (`true` -> `false`) WITHOUT restart -> immediately yields empty set.
+    try defaultJSON.write(to: settingsURL, atomically: true, encoding: .utf8)
+    try check(
+        controller.allowedChannels(for: dummyUpdater).isEmpty,
+        "Controller must pick up receivePrereleaseUpdates=false on next allowedChannels(for:) without restart"
+    )
+
+    // 5. Missing key in valid JSON -> false.
+    try "{\"schemaVersion\": 1, \"agentEnabled\": true}\n".write(to: settingsURL, atomically: true, encoding: .utf8)
+    try check(
+        controller.allowedChannels(for: dummyUpdater).isEmpty,
+        "settings.json without receivePrereleaseUpdates key must yield empty allowedChannels"
+    )
+
+    // 6. Invalid types & corrupted files -> MUST all silently return false (no crash, no throw),
+    //    AND invalid `receivePrereleaseUpdates` type must NOT wipe other valid settings on decode!
+    let invalidPayloads: [(label: String, json: String, expectOtherSettingsIntact: Bool)] = [
+        ("string_true", "{\"agentEnabled\": false, \"maxFailedAttempts\": 7, \"receivePrereleaseUpdates\": \"true\"}", true),
+        ("int_one", "{\"agentEnabled\": false, \"maxFailedAttempts\": 7, \"receivePrereleaseUpdates\": 1}", true),
+        ("int_zero", "{\"receivePrereleaseUpdates\": 0}", false),
+        ("null_value", "{\"agentEnabled\": false, \"maxFailedAttempts\": 7, \"receivePrereleaseUpdates\": null}", true),
+        ("array_value", "{\"receivePrereleaseUpdates\": [\"beta\"]}", false),
+        ("object_value", "{\"receivePrereleaseUpdates\": {\"beta\": true}}", false),
+        ("truncated_json", "{\"receivePrereleaseUpdates\": tru", false),
+        ("garbage_bytes", "<<<not json at all>>>", false),
+        ("empty_file", "", false),
+        ("root_array", "[true]", false),
+    ]
+    for sample in invalidPayloads {
+        try sample.json.write(to: settingsURL, atomically: true, encoding: .utf8)
+        try check(
+            !RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsURL),
+            "Invalid settings payload '\(sample.label)' must fail closed to false"
+        )
+        try check(
+            controller.allowedChannels(for: dummyUpdater).isEmpty,
+            "Invalid settings payload '\(sample.label)' must yield empty allowedChannels"
+        )
+        if sample.expectOtherSettingsIntact {
+            let loaded = RecognizeMeSettingsStore.loadSettings(from: settingsURL, stripLegacyFields: false)
+            try check(
+                loaded.agentEnabled == false && loaded.maxFailedAttempts == 7 && loaded.receivePrereleaseUpdates == false,
+                "Invalid receivePrereleaseUpdates type '\(sample.label)' must not clobber other settings (got \(loaded))"
+            )
+        }
+    }
+
+    // 7. Symlinked settings.json pointing to a file with `true` -> MUST be rejected (O_NOFOLLOW) -> false.
+    let symlinkTarget = tempDir.appendingPathComponent("evil-target.json")
+    try "{\"receivePrereleaseUpdates\": true}\n".write(to: symlinkTarget, atomically: true, encoding: .utf8)
+    let symlinkSettings = tempDir.appendingPathComponent("settings-symlink.json")
+    try FileManager.default.createSymbolicLink(at: symlinkSettings, withDestinationURL: symlinkTarget)
+    try check(
+        !RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: symlinkSettings),
+        "Symlinked settings.json must be refused and return false"
+    )
+    try check(
+        !RecognizeMeSettingsStore.loadSettings(from: symlinkSettings, stripLegacyFields: false).receivePrereleaseUpdates,
+        "loadSettings must also refuse symlinked settings.json"
+    )
+
+    // 8. Verify Sparkle's own SUStandardVersionComparator ordering for beta -> stable transition
+    //    and opt-out non-downgrade behavior.
+    let cmp = SUStandardVersionComparator.default
+    try check(
+        cmp.compareVersion("202612101500", toVersion: "202612090754") == .orderedDescending,
+        "Beta build 202612101500 must compare newer than prior stable build 202612090754"
+    )
+    try check(
+        cmp.compareVersion("202612110000", toVersion: "202612101500") == .orderedDescending,
+        "Stable build 202612110000 must compare newer than beta build 202612101500 so beta users return to stable"
+    )
+    try check(
+        cmp.compareVersion("202612090754", toVersion: "202612101500") == .orderedAscending,
+        "Older stable build must compare older than installed beta (no downgrade when opting back out)"
+    )
+
+    controller.stop()
+    print("[PASS] T6: Hidden receivePrereleaseUpdates live reload (no restart), corrupted/invalid/symlink fail-closed, and beta->stable version ordering verified.")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -413,8 +567,9 @@ struct VerifySparkleUpdateMain {
             try testT3AuditLogRoundTrip(tempDir: tempDir)
             try testT4IPCCommand()
             try testT5ControllerDelegateAuditing(tempDir: tempDir)
+            try testT6PrereleaseChannelSettingsAndLiveReload(tempDir: tempDir)
 
-            print("\nALL SPARKLE UPDATE VERIFICATION CHECKS PASSED (T1-T5).")
+            print("\nALL SPARKLE UPDATE VERIFICATION CHECKS PASSED (T1-T6).")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

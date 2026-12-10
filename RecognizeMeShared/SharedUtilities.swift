@@ -490,40 +490,14 @@ nonisolated enum RecognizeMeKeychainLegacyMigrator {
     }
 
     private static func readPrivateRegularFile(at fileURL: URL, maxBytes: Int) -> Data? {
-        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == getuid(),
-              st.st_size > 0,
-              st.st_size <= Int64(maxBytes) else {
+        guard let data = RecognizeMeSecureFileIO.readBoundedRegularFile(
+            at: fileURL,
+            maxBytes: maxBytes,
+            requireCurrentUserOwner: true
+        ), !data.isEmpty else {
             return nil
         }
-
-        let expectedSize = Int(st.st_size)
-        var buffer = Data(count: expectedSize)
-        var totalRead = 0
-        let ok: Bool = buffer.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return false }
-            while totalRead < expectedSize {
-                let n = read(fd, base.advanced(by: totalRead), expectedSize - totalRead)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                if n == 0 { break }
-                totalRead += n
-            }
-            return totalRead > 0
-        }
-        guard ok else { return nil }
-        if totalRead < expectedSize {
-            buffer.removeSubrange(totalRead..<expectedSize)
-        }
-        return buffer
+        return data
     }
 
     @discardableResult
@@ -787,6 +761,64 @@ nonisolated enum RecognizeMeSecureFileIO {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Atomically opens `fileURL` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, confirms `S_IFREG`
+    /// (and optional current-user ownership) via `fstat`, and reads at most `maxBytes` bytes.
+    /// Returns `nil` for missing files, symlinks, non-regular files, oversized files, or I/O errors.
+    static func readBoundedRegularFile(
+        at fileURL: URL,
+        maxBytes: Int,
+        requireCurrentUserOwner: Bool = false
+    ) -> Data? {
+        guard maxBytes > 0 else { return nil }
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              (!requireCurrentUserOwner || st.st_uid == getuid()),
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            return nil
+        }
+
+        let initialCapacity = Int(st.st_size)
+        if initialCapacity == 0 {
+            return Data()
+        }
+
+        var buffer = Data()
+        buffer.reserveCapacity(initialCapacity)
+        var chunk = [UInt8](repeating: 0, count: min(16 * 1024, maxBytes))
+        while buffer.count < maxBytes {
+            let toRead = min(chunk.count, maxBytes - buffer.count)
+            let n = read(fd, &chunk, toRead)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            buffer.append(contentsOf: chunk[0..<n])
+        }
+        if buffer.count == maxBytes {
+            // Probe 1 extra byte to fail closed if the file grew past `maxBytes` during read.
+            var probe: UInt8 = 0
+            while true {
+                let extra = read(fd, &probe, 1)
+                if extra < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+                if extra != 0 {
+                    return nil
+                }
+                break
+            }
+        }
+        return buffer
     }
 
     /// Exclusively creates a `0o700` executable script file (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`)

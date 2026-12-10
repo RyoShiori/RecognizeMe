@@ -14,6 +14,7 @@
 #     --version <CFBundleVersion> \
 #     --short-version <CFBundleShortVersionString> \
 #     --output <path-to-appcast.xml> \
+#     [--channel stable|beta] \
 #     [--min-os 15.0] \
 #     [--release-notes-url <https://github.com/.../releases/tag/vX.Y.Z>] \
 #     [--release-notes-markdown <path-to-md-file>] \
@@ -34,6 +35,7 @@ PKG_PATH=""
 DOWNLOAD_URL=""
 BUILD_VERSION=""
 SHORT_VERSION=""
+CHANNEL="stable"
 MIN_OS="15.0"
 RELEASE_NOTES_URL=""
 RELEASE_NOTES_MD=""
@@ -46,7 +48,7 @@ SPARKLE_BIN_DIR=""
 ALLOW_HTTP=0
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -69,6 +71,11 @@ while [ $# -gt 0 ]; do
         --short-version)
             [ $# -ge 2 ] || { echo "ERROR: --short-version requires a value." >&2; exit 2; }
             SHORT_VERSION="$2"
+            shift 2
+            ;;
+        --channel)
+            [ $# -ge 2 ] || { echo "ERROR: --channel requires a value." >&2; exit 2; }
+            CHANNEL="$2"
             shift 2
             ;;
         --min-os)
@@ -136,6 +143,25 @@ done
 [ -n "$BUILD_VERSION" ] || { echo "ERROR: --version is required." >&2; exit 2; }
 [ -n "$SHORT_VERSION" ] || { echo "ERROR: --short-version is required." >&2; exit 2; }
 [ -n "$OUTPUT_PATH" ] || { echo "ERROR: --output is required." >&2; exit 2; }
+
+case "$CHANNEL" in
+    stable)
+        if [[ ! "$SHORT_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "ERROR: Stable channel requires numeric X.Y[.Z] --short-version (got: $SHORT_VERSION)." >&2
+            exit 2
+        fi
+        ;;
+    beta)
+        if [[ ! "$SHORT_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-beta\.[0-9]+$ ]]; then
+            echo "ERROR: Beta channel requires X.Y[.Z]-beta.N --short-version (got: $SHORT_VERSION)." >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "ERROR: Unknown --channel '$CHANNEL'. Expected one of: stable, beta." >&2
+        exit 2
+        ;;
+esac
 
 if [ "$ALLOW_HTTP" -eq 0 ]; then
     if [[ "$DOWNLOAD_URL" != https://* ]]; then
@@ -263,6 +289,7 @@ python3 - \
     "$DOWNLOAD_URL" \
     "$BUILD_VERSION" \
     "$SHORT_VERSION" \
+    "$CHANNEL" \
     "$MIN_OS" \
     "$PKG_LENGTH" \
     "$PKG_ED_SIGNATURE" \
@@ -282,6 +309,7 @@ from pathlib import Path
     download_url,
     build_version,
     short_version,
+    release_channel,
     min_os,
     pkg_length,
     pkg_sig,
@@ -301,6 +329,7 @@ def markdown_to_safe_html(md_text: str) -> str:
     lines = md_text.strip().splitlines()
     blocks: list[str] = []
     in_list = False
+    in_blockquote = False
 
     def inline_fmt(s: str) -> str:
         escaped = html.escape(s, quote=True)
@@ -308,13 +337,36 @@ def markdown_to_safe_html(md_text: str) -> str:
         escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
         return escaped
 
+    def close_containers() -> None:
+        nonlocal in_list, in_blockquote
+        if in_list:
+            blocks.append("</ul>")
+            in_list = False
+        if in_blockquote:
+            blocks.append("</blockquote>")
+            in_blockquote = False
+
     for raw in lines:
         line = raw.strip()
         if not line:
+            close_containers()
+            continue
+        if line.startswith("<!--") and line.endswith("-->"):
+            continue
+        if line == ">" or line.startswith("> "):
             if in_list:
                 blocks.append("</ul>")
                 in_list = False
+            if not in_blockquote:
+                blocks.append("<blockquote>")
+                in_blockquote = True
+            quote_text = line[2:].strip() if line.startswith("> ") else ""
+            if quote_text:
+                blocks.append(f"<p>{inline_fmt(quote_text)}</p>")
             continue
+        if in_blockquote:
+            blocks.append("</blockquote>")
+            in_blockquote = False
         if line in ("---", "***", "___"):
             if in_list:
                 blocks.append("</ul>")
@@ -346,8 +398,7 @@ def markdown_to_safe_html(md_text: str) -> str:
                 in_list = False
             blocks.append(f"<p>{inline_fmt(line)}</p>")
 
-    if in_list:
-        blocks.append("</ul>")
+    close_containers()
     return "\n".join(blocks)
 
 
@@ -374,6 +425,8 @@ new_item_lines = [
     f"      <sparkle:shortVersionString>{xml_escape(short_version)}</sparkle:shortVersionString>",
     f"      <sparkle:minimumSystemVersion>{xml_escape(min_os)}</sparkle:minimumSystemVersion>",
 ]
+if release_channel == "beta":
+    new_item_lines.append("      <sparkle:channel>beta</sparkle:channel>")
 if release_notes_url:
     new_item_lines.append(
         f"      <sparkle:fullReleaseNotesLink>{xml_escape(release_notes_url)}</sparkle:fullReleaseNotesLink>"
@@ -388,37 +441,82 @@ new_item_lines.append(
     f'sparkle:edSignature="{xml_escape(pkg_sig)}"/>'
 )
 new_item_lines.append("    </item>")
-rendered_items = ["\n".join(new_item_lines)]
+new_item_rendered = "\n".join(new_item_lines)
+
+prev_stable_items: list[str] = []
+prev_beta_items: list[str] = []
 
 if previous_appcast_path and Path(previous_appcast_path).is_file():
     prev_raw = Path(previous_appcast_path).read_text(encoding="utf-8")
     # Strip any prior trailing Sparkle signature comment before parsing.
     prev_clean = re.sub(r"<!--\s*sparkle-signatures:.*?-->", "", prev_raw, flags=re.DOTALL)
+    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", prev_clean, flags=re.IGNORECASE):
+        print("WARNING: Ignoring previous appcast containing disallowed XML DOCTYPE/ENTITY.", file=sys.stderr)
+        prev_clean = ""
     try:
         ET.register_namespace("sparkle", SPARKLE_NS)
         ET.register_namespace("dc", DC_NS)
-        root = ET.fromstring(prev_clean)
-        channel = root.find("channel")
+        root = ET.fromstring(prev_clean) if prev_clean.strip() else None
+        channel = root.find("channel") if root is not None else None
         if channel is not None:
+            seen_versions = {build_version}
+            seen_channel_short = {(release_channel, short_version)}
             for item in channel.findall("item"):
-                if len(rendered_items) >= max_items:
-                    break
                 ver_el = item.find(f"{{{SPARKLE_NS}}}version")
+                short_el = item.find(f"{{{SPARKLE_NS}}}shortVersionString")
                 enc_el = item.find("enclosure")
                 prev_ver = (
                     (ver_el.text.strip() if ver_el is not None and ver_el.text else "")
                     or (enc_el.attrib.get(f"{{{SPARKLE_NS}}}version", "").strip() if enc_el is not None else "")
                 )
-                if not prev_ver or prev_ver == build_version:
+                prev_short = (
+                    (short_el.text.strip() if short_el is not None and short_el.text else "")
+                    or (enc_el.attrib.get(f"{{{SPARKLE_NS}}}shortVersionString", "").strip() if enc_el is not None else "")
+                )
+                chan_el = item.find(f"{{{SPARKLE_NS}}}channel")
+                prev_chan = chan_el.text.strip() if chan_el is not None and chan_el.text else ""
+                prev_chan_key = prev_chan or "stable"
+
+                if not prev_ver or prev_ver in seen_versions:
                     continue
+                if prev_short and (prev_chan_key, prev_short) in seen_channel_short:
+                    continue
+                seen_versions.add(prev_ver)
+                if prev_short:
+                    seen_channel_short.add((prev_chan_key, prev_short))
+
                 item_xml = ET.tostring(item, encoding="unicode").strip()
                 # Remove redundant namespace re-declarations produced by ElementTree.
                 item_xml = re.sub(r'\s+xmlns:sparkle="[^"]+"', "", item_xml)
                 item_xml = re.sub(r'\s+xmlns:dc="[^"]+"', "", item_xml)
                 indented = "\n".join("    " + ln if ln.strip() else ln for ln in item_xml.splitlines())
-                rendered_items.append(indented)
+
+                if prev_chan == "beta":
+                    prev_beta_items.append(indented)
+                elif not prev_chan:
+                    prev_stable_items.append(indented)
     except ET.ParseError as exc:
         print(f"WARNING: Ignoring unparseable previous appcast ({exc}).", file=sys.stderr)
+
+# Dual-channel retention policy:
+#   - Always keep the newly released item first.
+#   - Keep ONLY the single latest beta item (newer beta supersedes older betas; stable release
+#     always preserves the latest beta item alongside itself when `max_items >= 2`).
+#   - Fill remaining slots up to `max_items` with stable release history so the latest stable
+#     item is NEVER evicted by a series of beta releases.
+rendered_items: list[str] = [new_item_rendered]
+if release_channel == "beta":
+    for stable_item in prev_stable_items:
+        if len(rendered_items) >= max_items:
+            break
+        rendered_items.append(stable_item)
+else:
+    if prev_beta_items and max_items >= 2:
+        rendered_items.append(prev_beta_items[0])
+    for stable_item in prev_stable_items:
+        if len(rendered_items) >= max_items:
+            break
+        rendered_items.append(stable_item)
 
 feed_xml = "\n".join([
     '<?xml version="1.0" encoding="utf-8"?>',

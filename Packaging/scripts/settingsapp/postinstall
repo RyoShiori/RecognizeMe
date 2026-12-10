@@ -20,6 +20,7 @@ if [ -d "$SETTINGS_APP_PATH" ] && [ ! -L "$SETTINGS_APP_PATH" ]; then
     /usr/sbin/chown -R root:wheel "$SETTINGS_APP_PATH" || true
     /bin/chmod -R a+rX "$SETTINGS_APP_PATH" || true
     /usr/bin/xattr -dr com.apple.quarantine "$SETTINGS_APP_PATH" >/dev/null 2>&1 || true
+    /usr/bin/touch "$SETTINGS_APP_PATH" || true
 fi
 
 CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"

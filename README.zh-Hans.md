@@ -164,6 +164,16 @@ tccutil reset Camera ryo.RecognizeMe
 
 模板加密密钥、锁定状态和托管登录密码保存在本机 macOS 钥匙串的 `ryo.RecognizeMe.adjudicator.*` 命名空间下（`kSecAttrSynchronizable = false`；携带描述文件签名时启用 Data Protection 钥匙串 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，无描述文件本地构建自动回退至本机登录钥匙串）。
 
+### 预发布（Beta）更新渠道
+
+RecognizeMe 默认仅接收正式版更新，设置界面中不提供预发布开关。如需通过 Sparkle 接收预发布测试版：
+
+1. 打开设置文件 `~/Library/Application Support/RecognizeMe/settings.json`。
+2. 将其中的 `"receivePrereleaseUpdates"` 从 `false` 改为 `true`（若文件中尚无该键，可在 JSON 对象中新增 `"receivePrereleaseUpdates": true`）并保存。
+3. 在 RecognizeMe 设置中点击 **检查更新…**（或等待下一次自动检查），修改后无需重启 App 即可生效。
+
+预发布测试版使用蓝色网格 Beta 图标并在版本号中标明 `-beta.N`（例如 `1.6.0-beta.1`）。若在 beta 版本下将 `"receivePrereleaseUpdates"` 改回 `false`，应用**不会降级**，而是继续停留在当前 beta 版本，并在下一个正式版发布后自动升级回正式版（图标同步自动恢复为正式版）。当 `settings.json` 缺失、损坏或键值非法时，RecognizeMe 会静默按 `false` 处理，正常走正式更新渠道。
+
 ## 卸载
 
 打开 **系统设置** > **RecognizeMe**，点击底部的 **卸载 RecognizeMe…**。

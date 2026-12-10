@@ -1,15 +1,21 @@
 name: Build and Upload Release PKG
 
-# Automatically verifies, builds, signs, packages, notarizes, EdDSA-signs, and publishes the
-# unified macOS installer (`RecognizeMe-<version>.pkg`, `.sha256`, and signed Sparkle
-# `appcast.xml`) whenever a GitHub Release is published (or manually dispatched for a tag).
+# One-click release pipeline for RecognizeMe (`beta` prerelease and `stable` releases).
+# Supports:
+#   - `workflow_dispatch`: supply `version` (e.g. `1.6.0-beta.1` or `1.6.0`) and `channel`
+#     (`beta` | `stable`) to build, compile the matching icon (`RecognizeMeBeta.icon` + beta
+#     prefPane `.icns` for beta, source `RecognizeMe.icon` + `RecognizeMePrefPane.icns` for stable),
+#     verify, sign, package, notarize, EdDSA-sign, generate dual-channel `appcast.xml`, verify every
+#     gate, and atomically publish the GitHub Release (and update the live `Latest` feed).
+#   - `release: [published]`: automatically infers `beta` vs `stable` from the GitHub Release's
+#     `prerelease` flag and runs the exact same verification & publishing pipeline.
 #
 # Pipeline Stages (strictly sequential via `needs:` with per-stage secret & runner isolation):
-#   1. Prepare Release         (ubuntu-latest) : Resolve tag, version, build number & signing mode
-#   2. Build & Verify          (xcode-27)      : Localization, model, security/gate tests + Release build
+#   1. Prepare Release         (ubuntu-latest) : Resolve tag, commit SHA, channel, monotonic build & signing mode
+#   2. Build & Verify          (xcode-27)      : Localization, model, security/gate/Sparkle tests, Release build & icon hashes
 #   3. Sign & Package          (macos-latest)  : Developer ID / ad-hoc signing + unified PKG assembly
-#   4. Notarize & Verify       (macos-latest)  : Apple Notary, stapling, Gatekeeper, structural verify, SHA-256
-#   5. Publish Sparkle Release (macos-latest)  : Sparkle EdDSA signing, appcast.xml & GitHub Release upload
+#   4. Notarize & Verify       (macos-latest)  : Apple Notary, stapling, Gatekeeper, structural & icon hash verify, SHA-256
+#   5. Publish Sparkle Release (macos-latest)  : Release notes, EdDSA signing, dual-channel appcast verify & GitHub Release publish
 #
 # Signing & Notarization Policy:
 #   - When Developer ID + Notarization secrets are configured: performs full Developer ID
@@ -50,8 +56,24 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing GitHub Release tag (optional; defaults to latest GitHub Release, e.g. v1.2.0)"
+      version:
+        description: "Release version (beta: e.g. 1.6.0-beta.1; stable: e.g. 1.6.0; optional leading v)"
+        required: true
+        type: string
+      channel:
+        description: "Release channel (beta = Prerelease + beta icon + beta appcast channel; stable = Latest)"
+        required: true
+        type: choice
+        default: beta
+        options:
+          - beta
+          - stable
+      ref:
+        description: "Git branch, tag, or commit SHA to release from (defaults to workflow branch, e.g. main)"
+        required: false
+        type: string
+      release_notes:
+        description: "Optional custom Markdown changelog body (auto-generated from commits when left blank)"
         required: false
         type: string
 
@@ -63,13 +85,15 @@ env:
 permissions:
   contents: read
 
+# Serialize all releases globally so concurrent beta/stable dispatches can never race
+# on build-number allocation or overwrite each other's dual-channel `appcast.xml` update.
 concurrency:
-  group: release-pkg-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  group: release-pkg-global
   cancel-in-progress: false
 
 jobs:
   # ============================================================================
-  # Stage 1: Resolve Release Metadata & Signing Policy (fail-fast on Linux)
+  # Stage 1: Resolve Release Metadata, Channel, Monotonic Build & Signing Policy
   # ============================================================================
   prepare:
     name: Prepare Release
@@ -77,59 +101,215 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.release.outputs.tag }}
+      commit_sha: ${{ steps.release.outputs.commit_sha }}
+      channel: ${{ steps.release.outputs.channel }}
       marketing_version: ${{ steps.release.outputs.marketing_version }}
       build_number: ${{ steps.release.outputs.build_number }}
       pkg_name: ${{ steps.release.outputs.pkg_name }}
+      release_exists: ${{ steps.release.outputs.release_exists }}
+      latest_stable_tag: ${{ steps.release.outputs.latest_stable_tag }}
       signing_mode: ${{ steps.signing_config.outputs.signing_mode }}
 
     steps:
-      - name: Resolve release tag and validate version
+      - name: Resolve release tag, channel, commit SHA, and monotonic build number
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_REF: ${{ inputs.ref }}
+          DEFAULT_REF: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
-          REQUESTED_TAG="${EVENT_TAG:-$INPUT_TAG}"
-          # Fetch authoritative tag metadata directly from GitHub Release before spending time compiling.
-          # When no tag is supplied (`workflow_dispatch` left blank), `gh release view` resolves the
-          # latest published (non-draft, non-prerelease) GitHub Release automatically.
-          if [ -n "$REQUESTED_TAG" ]; then
-            TAG="$(gh release view "$REQUESTED_TAG" --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName // ""' || true)"
+          RELEASE_EXISTS="false"
+          TAG=""
+          CHANNEL=""
+          VERSION_RAW=""
+          COMMIT_SHA=""
+
+          validate_channel_and_version() {
+            local ch="$1"
+            local ver="$2"
+            case "$ch" in
+              beta)
+                if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-beta\.[0-9]+$ ]]; then
+                  echo "::error::Beta release version must match X.Y-beta.N or X.Y.Z-beta.N (got: '$ver')."
+                  exit 1
+                fi
+                ;;
+              stable)
+                if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+                  echo "::error::Stable release version must match numeric X.Y or X.Y.Z without prerelease suffix (got: '$ver')."
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::error::Unsupported channel '$ch' (expected beta or stable)."
+                exit 1
+                ;;
+            esac
+          }
+
+          validate_git_ref() {
+            local ref="$1"
+            if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$ref" == -* ]] || [[ "$ref" == /* ]] || [[ "$ref" == */ ]] || [[ "$ref" == *".."* ]]; then
+              echo "::error::Invalid git ref '$ref'."
+              exit 1
+            fi
+          }
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_TAG"
+            if [ -z "$TAG" ]; then
+              echo "::error::Missing github.event.release.tag_name for release event."
+              exit 1
+            fi
+            if [ "$EVENT_PRERELEASE" = "true" ]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+            VERSION_RAW="${TAG#[vV]}"
+            validate_channel_and_version "$CHANNEL" "$VERSION_RAW"
+            RELEASE_EXISTS="true"
+            COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha // ""')"
           else
-            TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName // ""' || true)"
+            RAW_IN="$(printf '%s' "$INPUT_VERSION" | tr -d '[:space:]')"
+            if [ -z "$RAW_IN" ]; then
+              echo "::error::workflow_dispatch input 'version' is required (e.g. 1.6.0-beta.1 or 1.6.0)."
+              exit 1
+            fi
+            VERSION_RAW="${RAW_IN#[vV]}"
+            CHANNEL="$INPUT_CHANNEL"
+            # Validate channel & version strictly BEFORE passing TAG to any `gh` CLI or API path.
+            validate_channel_and_version "$CHANNEL" "$VERSION_RAW"
+            TAG="v${VERSION_RAW}"
+
+            # Check whether a GitHub Release already exists for this tag and verify channel parity.
+            EXISTING_REL_JSON="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease 2>/dev/null || true)"
+            if [ -n "$EXISTING_REL_JSON" ]; then
+              RELEASE_EXISTS="true"
+              EXISTING_PRE="$(printf '%s' "$EXISTING_REL_JSON" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin).get("isPrerelease") else "false")')"
+              if [ "$CHANNEL" = "beta" ] && [ "$EXISTING_PRE" != "true" ]; then
+                echo "::error::GitHub Release '$TAG' already exists as a stable release; refusing to republish as beta."
+                exit 1
+              fi
+              if [ "$CHANNEL" = "stable" ] && [ "$EXISTING_PRE" = "true" ]; then
+                echo "::error::GitHub Release '$TAG' already exists as a prerelease; refusing to republish as stable."
+                exit 1
+              fi
+            fi
+
+            # Resolve immutable commit SHA: honor existing git tag if present, else pin requested ref.
+            EXISTING_TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha // ""' 2>/dev/null || true)"
+            TARGET_REF="$(printf '%s' "$INPUT_REF" | tr -d '[:space:]')"
+            if [ -n "$TARGET_REF" ]; then
+              validate_git_ref "$TARGET_REF"
+            fi
+            if [ -n "$EXISTING_TAG_SHA" ]; then
+              if [ -n "$TARGET_REF" ]; then
+                REQ_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_REF}" --jq '.sha // ""')"
+                if [ "$REQ_SHA" != "$EXISTING_TAG_SHA" ]; then
+                  echo "::error::Tag '$TAG' already points to $EXISTING_TAG_SHA, which differs from requested ref '$TARGET_REF' ($REQ_SHA)."
+                  exit 1
+                fi
+              fi
+              COMMIT_SHA="$EXISTING_TAG_SHA"
+            else
+              TARGET_REF="${TARGET_REF:-$DEFAULT_REF}"
+              validate_git_ref "$TARGET_REF"
+              COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_REF}" --jq '.sha // ""')"
+            fi
           fi
-          if [ -z "$TAG" ]; then
-            echo "::error::Could not resolve published GitHub Release tag (requested='${REQUESTED_TAG:-latest}')."
+
+          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve valid 40-char commit SHA (got: '$COMMIT_SHA')."
             exit 1
           fi
 
-          VERSION_RAW="${TAG#[vV]}"
-          if [[ ! "$VERSION_RAW" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)([-+.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Release tag '$TAG' must follow version format like v1.0, v1.0.1, or v1.2.3-beta.1."
-            exit 1
-          fi
-
-          MARKETING_VERSION="${BASH_REMATCH[1]}"
-
-          SAFE_VERSION_LABEL="$(printf '%s' "$VERSION_RAW" | tr -c 'A-Za-z0-9._-' '-')"
+          MARKETING_VERSION="$VERSION_RAW"
+          SAFE_VERSION_LABEL="$(printf '%s' "$MARKETING_VERSION" | tr -c 'A-Za-z0-9._-' '-')"
           PKG_NAME="RecognizeMe-${SAFE_VERSION_LABEL}.pkg"
-          BUILD_NUMBER="$(date -u +%Y%m%d%H%M)"
+
+          # Resolve the current Latest (stable) GitHub Release tag (owner of /releases/latest/download/appcast.xml).
+          LATEST_STABLE_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // ""' 2>/dev/null || true)"
+
+          # Fetch the live appcast.xml to guarantee strictly monotonic build numbers
+          # (ensuring beta builds > prior stable/beta, and stable builds > all prior betas).
+          LIVE_APPCAST_URL=""
+          if [ -n "$LATEST_STABLE_TAG" ]; then
+            LIVE_APPCAST_URL="$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${LATEST_STABLE_TAG}" \
+                --jq '[.assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
+                2>/dev/null || true
+            )"
+          fi
+          if [ -z "$LIVE_APPCAST_URL" ]; then
+            LIVE_APPCAST_URL="$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
+                --jq '[.[] | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
+                2>/dev/null || true
+            )"
+          fi
+
+          MAX_PREV_BUILD="0"
+          if [[ "$LIVE_APPCAST_URL" == https://github.com/* ]]; then
+            PREV_XML="$RUNNER_TEMP/live-appcast.xml"
+            if curl --proto '=https' --tlsv1.2 --max-time 20 -fsSL "$LIVE_APPCAST_URL" -o "$PREV_XML" 2>/dev/null; then
+              MAX_PREV_BUILD="$(python3 - "$PREV_XML" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+          raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
+          clean = re.sub(r"<!--\s*sparkle-signatures:.*?-->", "", raw, flags=re.DOTALL)
+          max_b = 0
+          try:
+              root = ET.fromstring(clean)
+              ch = root.find("channel")
+              if ch is not None:
+                  for item in ch.findall("item"):
+                      v = item.find(f"{{{SPARKLE_NS}}}version")
+                      if v is not None and v.text and v.text.strip().isdigit():
+                          max_b = max(max_b, int(v.text.strip()))
+          except Exception:
+              pass
+          print(max_b)
+          PY
+              )"
+              rm -f "$PREV_XML"
+            fi
+          fi
+
+          NOW_BUILD="$(date -u +%Y%m%d%H%M)"
+          if [ "$MAX_PREV_BUILD" -ge "$NOW_BUILD" ]; then
+            BUILD_NUMBER="$((MAX_PREV_BUILD + 1))"
+          else
+            BUILD_NUMBER="$NOW_BUILD"
+          fi
 
           {
             echo "tag=$TAG"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "channel=$CHANNEL"
             echo "marketing_version=$MARKETING_VERSION"
             echo "build_number=$BUILD_NUMBER"
             echo "pkg_name=$PKG_NAME"
+            echo "release_exists=$RELEASE_EXISTS"
+            echo "latest_stable_tag=$LATEST_STABLE_TAG"
           } >> "$GITHUB_OUTPUT"
 
           echo "Resolved release:"
-          echo "  Tag               : $TAG"
+          echo "  Tag               : $TAG (exists=$RELEASE_EXISTS)"
+          echo "  Commit SHA        : $COMMIT_SHA"
+          echo "  Channel           : $CHANNEL"
           echo "  MARKETING_VERSION : $MARKETING_VERSION"
-          echo "  CFBundleVersion   : $BUILD_NUMBER"
+          echo "  CFBundleVersion   : $BUILD_NUMBER (prev max=$MAX_PREV_BUILD)"
           echo "  PKG asset name    : $PKG_NAME"
+          echo "  Latest stable tag : ${LATEST_STABLE_TAG:-none}"
 
       - name: Resolve signing, notarization, and Sparkle mode
         id: signing_config
@@ -229,16 +409,23 @@ jobs:
     timeout-minutes: 35
     outputs:
       tag: ${{ needs.prepare.outputs.tag }}
+      commit_sha: ${{ needs.prepare.outputs.commit_sha }}
+      channel: ${{ needs.prepare.outputs.channel }}
       marketing_version: ${{ needs.prepare.outputs.marketing_version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
       pkg_name: ${{ needs.prepare.outputs.pkg_name }}
+      release_exists: ${{ needs.prepare.outputs.release_exists }}
+      latest_stable_tag: ${{ needs.prepare.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.prepare.outputs.signing_mode }}
+      ref_stable_app_icns_sha256: ${{ steps.build_bundles.outputs.ref_stable_app_icns_sha256 }}
+      ref_beta_app_icns_sha256: ${{ steps.build_bundles.outputs.ref_beta_app_icns_sha256 }}
+      ref_stable_prefpane_icns_sha256: ${{ steps.build_bundles.outputs.ref_stable_prefpane_icns_sha256 }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout pinned release commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
           submodules: recursive
           lfs: true
 
@@ -329,20 +516,58 @@ jobs:
           set -euo pipefail
           bash Tools/DualHostSettingsVerification/run_verify_dual_host.sh
 
-      - name: Build Release app & prefPane and verify metadata
+      - name: Build Release bundles, generate channel icon, and verify metadata
+        id: build_bundles
         env:
           RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
           MARKETING_VERSION: ${{ needs.prepare.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           PKG_NAME: ${{ needs.prepare.outputs.pkg_name }}
         run: |
           set -euo pipefail
+          ICON_HASH_FILE="$RUNNER_TEMP/icon-hashes.env"
+          rm -f "$ICON_HASH_FILE"
           bash Packaging/build_pkg.sh \
             --stage build \
+            --channel "$CHANNEL" \
             --version "$MARKETING_VERSION" \
             --build "$BUILD_NUMBER" \
             --pkg-name "$PKG_NAME" \
+            --write-icon-hashes "$ICON_HASH_FILE" \
             --no-xcode-signing
+
+          REF_STABLE_APP_ICNS_SHA256="$(awk -F= '/^REF_STABLE_APP_ICNS_SHA256=/ {print $2}' "$ICON_HASH_FILE")"
+          REF_BETA_APP_ICNS_SHA256="$(awk -F= '/^REF_BETA_APP_ICNS_SHA256=/ {print $2}' "$ICON_HASH_FILE")"
+          REF_STABLE_PREFPANE_ICNS_SHA256="$(awk -F= '/^REF_STABLE_PREFPANE_ICNS_SHA256=/ {print $2}' "$ICON_HASH_FILE")"
+          if [ -z "$REF_STABLE_APP_ICNS_SHA256" ] || [ -z "$REF_BETA_APP_ICNS_SHA256" ] || [ -z "$REF_STABLE_PREFPANE_ICNS_SHA256" ]; then
+            echo "::error::Failed to record reference icon hashes during build stage."
+            exit 1
+          fi
+          {
+            echo "ref_stable_app_icns_sha256=$REF_STABLE_APP_ICNS_SHA256"
+            echo "ref_beta_app_icns_sha256=$REF_BETA_APP_ICNS_SHA256"
+            echo "ref_stable_prefpane_icns_sha256=$REF_STABLE_PREFPANE_ICNS_SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run Sparkle 2 & prerelease channel verification
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+        run: |
+          set -euo pipefail
+          bash Tools/SparkleUpdateVerification/run_verify_sparkle.sh \
+            "$RECOGNIZEME_PKG_BUILD_DIR/DerivedData/Build/Products/Release/RecognizeMe.app" \
+            --ephemeral-key
+
+      - name: Verify clean source tree (zero channel source divergence)
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Repository working tree was modified during release build; beta/stable builds must keep source identical."
+            git status --short >&2
+            exit 1
+          fi
+          echo "Source tree clean: beta and stable artifacts share 100% identical source code (only version, icon, and appcast channel differ)."
 
       - name: Archive unsigned bundles for signing stage
         env:
@@ -378,7 +603,7 @@ jobs:
       - name: Cleanup build workspace
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/unsigned-bundles"
+          rm -rf "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/unsigned-bundles" "$RUNNER_TEMP/icon-hashes.env"
 
   # ============================================================================
   # Stage 3: Code Signing & Unified PKG Assembly (Developer ID certs isolated)
@@ -390,18 +615,25 @@ jobs:
     timeout-minutes: 15
     outputs:
       tag: ${{ needs.build.outputs.tag }}
+      commit_sha: ${{ needs.build.outputs.commit_sha }}
+      channel: ${{ needs.build.outputs.channel }}
       marketing_version: ${{ needs.build.outputs.marketing_version }}
       build_number: ${{ needs.build.outputs.build_number }}
       pkg_name: ${{ needs.build.outputs.pkg_name }}
+      release_exists: ${{ needs.build.outputs.release_exists }}
+      latest_stable_tag: ${{ needs.build.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.build.outputs.signing_mode }}
+      ref_stable_app_icns_sha256: ${{ needs.build.outputs.ref_stable_app_icns_sha256 }}
+      ref_beta_app_icns_sha256: ${{ needs.build.outputs.ref_beta_app_icns_sha256 }}
+      ref_stable_prefpane_icns_sha256: ${{ needs.build.outputs.ref_stable_prefpane_icns_sha256 }}
       app_identity: ${{ steps.import_certs.outputs.app_identity }}
       installer_identity: ${{ steps.import_certs.outputs.installer_identity }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout pinned release commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.build.outputs.tag }}
+          ref: ${{ needs.build.outputs.commit_sha }}
           submodules: false
           lfs: false
 
@@ -559,6 +791,7 @@ jobs:
       - name: Sign Sparkle, RecognizeMe.app, RecognizeMe.prefPane, and RecognizeMe Settings.app
         env:
           RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          CHANNEL: ${{ needs.build.outputs.channel }}
           MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
           PKG_NAME: ${{ needs.build.outputs.pkg_name }}
@@ -571,6 +804,7 @@ jobs:
           fi
           SIGN_ARGS=(
             --stage sign
+            --channel "$CHANNEL"
             --version "$MARKETING_VERSION"
             --build "$BUILD_NUMBER"
             --pkg-name "$PKG_NAME"
@@ -584,6 +818,7 @@ jobs:
         env:
           RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
           RECOGNIZEME_PKG_OUT_DIR: ${{ runner.temp }}/release-artifacts
+          CHANNEL: ${{ needs.build.outputs.channel }}
           MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
           PKG_NAME: ${{ needs.build.outputs.pkg_name }}
@@ -596,6 +831,7 @@ jobs:
           fi
           bash Packaging/build_pkg.sh \
             --stage package \
+            --channel "$CHANNEL" \
             --version "$MARKETING_VERSION" \
             --build "$BUILD_NUMBER" \
             --pkg-name "$PKG_NAME"
@@ -633,7 +869,7 @@ jobs:
             "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
 
   # ============================================================================
-  # Stage 4: Apple Notarization, Stapling, Structural Verification & SHA-256
+  # Stage 4: Apple Notarization, Stapling, Structural/Icon Verification & SHA-256
   # ============================================================================
   notarize:
     name: Notarize & Verify
@@ -642,9 +878,13 @@ jobs:
     timeout-minutes: 30
     outputs:
       tag: ${{ needs.sign.outputs.tag }}
+      commit_sha: ${{ needs.sign.outputs.commit_sha }}
+      channel: ${{ needs.sign.outputs.channel }}
       marketing_version: ${{ needs.sign.outputs.marketing_version }}
       build_number: ${{ needs.sign.outputs.build_number }}
       pkg_name: ${{ needs.sign.outputs.pkg_name }}
+      release_exists: ${{ needs.sign.outputs.release_exists }}
+      latest_stable_tag: ${{ needs.sign.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.sign.outputs.signing_mode }}
       app_identity: ${{ needs.sign.outputs.app_identity }}
       installer_identity: ${{ needs.sign.outputs.installer_identity }}
@@ -652,10 +892,10 @@ jobs:
       pkg_size: ${{ steps.checksum.outputs.pkg_size }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout pinned release commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.sign.outputs.tag }}
+          ref: ${{ needs.sign.outputs.commit_sha }}
           submodules: false
           lfs: false
 
@@ -745,25 +985,35 @@ jobs:
         if: needs.sign.outputs.signing_mode == 'developer-id'
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
+          CHANNEL: ${{ needs.sign.outputs.channel }}
           PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
         run: |
           set -euo pipefail
           bash Packaging/build_pkg.sh \
             --stage notarize \
+            --channel "$CHANNEL" \
             --pkg "$OUT_DIR/$PKG_NAME"
 
-      - name: Verify PKG payload, scripts, signatures, and installer UI
+      - name: Verify PKG payload, scripts, signatures, icons, and installer UI
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
+          CHANNEL: ${{ needs.sign.outputs.channel }}
           MARKETING_VERSION: ${{ needs.sign.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.sign.outputs.build_number }}
           PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
+          REF_STABLE_APP_ICNS_SHA256: ${{ needs.sign.outputs.ref_stable_app_icns_sha256 }}
+          REF_BETA_APP_ICNS_SHA256: ${{ needs.sign.outputs.ref_beta_app_icns_sha256 }}
+          REF_STABLE_PREFPANE_ICNS_SHA256: ${{ needs.sign.outputs.ref_stable_prefpane_icns_sha256 }}
         run: |
           set -euo pipefail
           bash Packaging/build_pkg.sh \
             --stage verify \
+            --channel "$CHANNEL" \
             --version "$MARKETING_VERSION" \
             --build "$BUILD_NUMBER" \
+            --ref-stable-app-icns-sha256 "$REF_STABLE_APP_ICNS_SHA256" \
+            --ref-beta-app-icns-sha256 "$REF_BETA_APP_ICNS_SHA256" \
+            --ref-stable-prefpane-icns-sha256 "$REF_STABLE_PREFPANE_ICNS_SHA256" \
             --pkg "$OUT_DIR/$PKG_NAME"
 
       - name: Generate SHA-256 checksum
@@ -816,7 +1066,7 @@ jobs:
             "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
 
   # ============================================================================
-  # Stage 5: Sparkle EdDSA Signing, Appcast Generation & GitHub Release Upload
+  # Stage 5: Release Notes, Sparkle EdDSA Signing, Appcast Gate & Atomic Publish
   # ============================================================================
   publish:
     name: Publish Sparkle Release
@@ -827,10 +1077,10 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout pinned release commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.notarize.outputs.tag }}
+          ref: ${{ needs.notarize.outputs.commit_sha }}
           submodules: false
           lfs: false
 
@@ -855,15 +1105,20 @@ jobs:
             exit 1
           fi
 
-      - name: Sign PKG with Sparkle EdDSA and generate signed appcast.xml
+      - name: Generate release notes, EdDSA-sign PKG & dual-channel appcast.xml, and verify gates
         id: appcast
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
           TAG: ${{ needs.notarize.outputs.tag }}
+          COMMIT_SHA: ${{ needs.notarize.outputs.commit_sha }}
+          CHANNEL: ${{ needs.notarize.outputs.channel }}
           MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
           PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
+          RELEASE_EXISTS: ${{ needs.notarize.outputs.release_exists }}
+          LATEST_STABLE_TAG: ${{ needs.notarize.outputs.latest_stable_tag }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           OUT_DIR: ${{ runner.temp }}/release-artifacts
         run: |
           set -euo pipefail
@@ -878,21 +1133,72 @@ jobs:
           chmod 600 "$ED_KEY_FILE"
           trap 'rm -f "$ED_KEY_FILE"' EXIT
 
-          # Best-effort fetch of the most recent prior release's appcast.xml to preserve release history.
-          PREV_APPCAST="$SIGNING_TMP/previous-appcast.xml"
-          rm -f "$PREV_APPCAST"
-          PREV_APPCAST_URL="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
-              --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
-              2>/dev/null || true
-          )"
-          if [ -n "$PREV_APPCAST_URL" ]; then
-            curl -fsSL "$PREV_APPCAST_URL" -o "$PREV_APPCAST" 2>/dev/null || rm -f "$PREV_APPCAST"
+          # 1. Resolve base changelog body: explicit input > existing release body > GitHub auto-generated notes.
+          RAW_NOTES_MD="$SIGNING_TMP/raw-release-notes.md"
+          FINAL_NOTES_MD="$OUT_DIR/release-notes.md"
+          if [ -n "$INPUT_RELEASE_NOTES" ]; then
+            printf '%s\n' "$INPUT_RELEASE_NOTES" > "$RAW_NOTES_MD"
+          elif [ "$RELEASE_EXISTS" = "true" ]; then
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > "$RAW_NOTES_MD" || : > "$RAW_NOTES_MD"
+          else
+            : > "$RAW_NOTES_MD"
           fi
 
-          # Fetch Release notes markdown from the GitHub Release body.
-          NOTES_MD="$SIGNING_TMP/release-notes.md"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > "$NOTES_MD" || : > "$NOTES_MD"
+          if [ ! -s "$RAW_NOTES_MD" ]; then
+            GEN_ARGS=(-f "tag_name=$TAG" -f "target_commitish=$COMMIT_SHA")
+            if [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
+              GEN_ARGS+=(-f "previous_tag_name=$LATEST_STABLE_TAG")
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -X POST "${GEN_ARGS[@]}" \
+              --jq '.body // ""' > "$RAW_NOTES_MD" 2>/dev/null || : > "$RAW_NOTES_MD"
+          fi
+
+          python3 Packaging/generate_release_notes.py \
+            --channel "$CHANNEL" \
+            --version "$MARKETING_VERSION" \
+            --body-file "$RAW_NOTES_MD" \
+            --output "$FINAL_NOTES_MD"
+
+          if [ "$CHANNEL" = "beta" ]; then
+            grep -q 'receivePrereleaseUpdates' "$FINAL_NOTES_MD"
+            grep -q 'Library/Application Support/RecognizeMe/settings.json' "$FINAL_NOTES_MD"
+          fi
+
+          # 2. Fetch live previous appcast.xml (prefer current Latest stable release's feed).
+          PREV_APPCAST="$SIGNING_TMP/previous-appcast.xml"
+          rm -f "$PREV_APPCAST"
+          PREV_APPCAST_URL=""
+          if [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
+            PREV_APPCAST_URL="$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${LATEST_STABLE_TAG}" \
+                --jq '[.assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
+                2>/dev/null || true
+            )"
+          fi
+          if [ -z "$PREV_APPCAST_URL" ]; then
+            PREV_APPCAST_URL="$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
+                --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
+                2>/dev/null || true
+            )"
+          fi
+          if [ -n "$PREV_APPCAST_URL" ]; then
+            if [[ "$PREV_APPCAST_URL" != https://github.com/* ]]; then
+              echo "::error::Refusing non-GitHub previous appcast URL: $PREV_APPCAST_URL"
+              exit 1
+            fi
+            curl --proto '=https' --tlsv1.2 --max-time 20 -fsSL "$PREV_APPCAST_URL" -o "$PREV_APPCAST"
+          fi
+
+          # Require BOTH stable + beta entries whenever publishing beta after a stable exists,
+          # OR whenever publishing stable after a prior beta already exists in the feed.
+          REQUIRE_BOTH_CHANNELS=0
+          if [ "$CHANNEL" = "beta" ] && [ -n "$LATEST_STABLE_TAG" ]; then
+            REQUIRE_BOTH_CHANNELS=1
+          elif [ "$CHANNEL" = "stable" ] && [ -s "$PREV_APPCAST" ] && grep -q '<sparkle:channel>beta</sparkle:channel>' "$PREV_APPCAST"; then
+            REQUIRE_BOTH_CHANNELS=1
+          fi
 
           EXPECTED_PUB_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" Packaging/RecognizeMe-Info.plist)"
           DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${PKG_NAME}"
@@ -903,9 +1209,10 @@ jobs:
             --download-url "$DOWNLOAD_URL"
             --version "$BUILD_NUMBER"
             --short-version "$MARKETING_VERSION"
+            --channel "$CHANNEL"
             --min-os "15.0"
             --release-notes-url "$RELEASE_NOTES_URL"
-            --release-notes-markdown "$NOTES_MD"
+            --release-notes-markdown "$FINAL_NOTES_MD"
             --ed-key-file "$ED_KEY_FILE"
             --expected-public-key "$EXPECTED_PUB_KEY"
             --output "$OUT_DIR/appcast.xml"
@@ -916,32 +1223,129 @@ jobs:
 
           APPCAST_LOG="$SIGNING_TMP/appcast-gen.log"
           bash Packaging/generate_sparkle_appcast.sh "${APPCAST_ARGS[@]}" | tee "$APPCAST_LOG"
-          rm -f "$ED_KEY_FILE"
 
           ED_SIG="$(awk -F= '/SPARKLE_ED_SIGNATURE=/ {print $2; exit}' "$APPCAST_LOG" | tr -d '[:space:]')"
+          PKG_LEN="$(awk -F= '/PKG_LENGTH=/ {print $2; exit}' "$APPCAST_LOG" | tr -d '[:space:]')"
+
+          # 3. Strict pre-publish appcast verification gate (stops release BEFORE touching GitHub!).
+          VERIFY_ARGS=(
+            --appcast "$OUT_DIR/appcast.xml"
+            --expected-version "$BUILD_NUMBER"
+            --expected-short-version "$MARKETING_VERSION"
+            --expected-channel "$CHANNEL"
+            --expected-download-url "$DOWNLOAD_URL"
+            --expected-length "$PKG_LEN"
+            --expected-signature "$ED_SIG"
+          )
+          if [ -s "$PREV_APPCAST" ]; then
+            VERIFY_ARGS+=(--previous-appcast "$PREV_APPCAST")
+          fi
+          if [ "$REQUIRE_BOTH_CHANNELS" -eq 1 ]; then
+            VERIFY_ARGS+=(--require-both-channels)
+          fi
+          python3 Packaging/verify_sparkle_appcast.py "${VERIFY_ARGS[@]}"
+
+          rm -f "$ED_KEY_FILE"
+
           {
             echo "ed_signature=$ED_SIG"
             echo "appcast_url=https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml"
+            echo "dual_channel_enforced=$REQUIRE_BOTH_CHANNELS"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload PKG, checksum, and Sparkle appcast.xml to GitHub Release
+      - name: Publish GitHub Release and update live Sparkle appcast.xml
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.notarize.outputs.tag }}
+          COMMIT_SHA: ${{ needs.notarize.outputs.commit_sha }}
+          CHANNEL: ${{ needs.notarize.outputs.channel }}
+          RELEASE_EXISTS: ${{ needs.notarize.outputs.release_exists }}
+          LATEST_STABLE_TAG: ${{ needs.notarize.outputs.latest_stable_tag }}
           OUT_DIR: ${{ runner.temp }}/release-artifacts
           PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" \
-            "$OUT_DIR/$PKG_NAME" \
-            "$OUT_DIR/${PKG_NAME}.sha256" \
-            "$OUT_DIR/appcast.xml" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+
+          FINAL_NOTES_MD="$OUT_DIR/release-notes.md"
+
+          if [ "$RELEASE_EXISTS" = "false" ]; then
+            # Create as draft with all assets attached first so no user ever sees a 404 PKG window.
+            CREATE_ARGS=(
+              "$TAG"
+              "$OUT_DIR/$PKG_NAME"
+              "$OUT_DIR/${PKG_NAME}.sha256"
+              "$OUT_DIR/appcast.xml"
+              --repo "$GITHUB_REPOSITORY"
+              --target "$COMMIT_SHA"
+              --title "$TAG"
+              --notes-file "$FINAL_NOTES_MD"
+              --draft
+            )
+            if [ "$CHANNEL" = "beta" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+
+            if [ "$CHANNEL" = "beta" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+            fi
+          else
+            gh release upload "$TAG" \
+              "$OUT_DIR/$PKG_NAME" \
+              "$OUT_DIR/${PKG_NAME}.sha256" \
+              "$OUT_DIR/appcast.xml" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+
+            if [ "$CHANNEL" = "beta" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$FINAL_NOTES_MD" --prerelease --latest=false
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$FINAL_NOTES_MD" --prerelease=false --latest
+            fi
+          fi
+
+          # CRITICAL: `/releases/latest/download/appcast.xml` always redirects to the Latest stable
+          # GitHub Release. Once a beta PKG is live, atomically update `appcast.xml` on the current
+          # Latest stable release so Sparkle beta subscribers immediately see the new prerelease.
+          if [ "$CHANNEL" = "beta" ] && [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
+            echo "==> Updating live appcast.xml on Latest stable release ($LATEST_STABLE_TAG)..."
+            gh release upload "$LATEST_STABLE_TAG" \
+              "$OUT_DIR/appcast.xml" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          fi
+
+          # Post-publish verification: confirm the live SUFeedURL serves our exact signed appcast.xml.
+          if [ "$CHANNEL" = "stable" ] || [ -n "$LATEST_STABLE_TAG" ]; then
+            EXPECTED_APPCAST_SHA="$(shasum -a 256 "$OUT_DIR/appcast.xml" | awk '{print tolower($1)}')"
+            LIVE_FEED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml"
+            LIVE_CHECK="$RUNNER_TEMP/live-verify-appcast.xml"
+            MATCHED=0
+            for attempt in 1 2 3 4 5; do
+              if curl --proto '=https' --tlsv1.2 --max-time 20 -H "Cache-Control: no-cache" -fsSL "$LIVE_FEED_URL" -o "$LIVE_CHECK" 2>/dev/null; then
+                LIVE_SHA="$(shasum -a 256 "$LIVE_CHECK" | awk '{print tolower($1)}')"
+                if [ "$LIVE_SHA" = "$EXPECTED_APPCAST_SHA" ]; then
+                  MATCHED=1
+                  break
+                fi
+              fi
+              sleep 3
+            done
+            rm -f "$LIVE_CHECK"
+            if [ "$MATCHED" -ne 1 ]; then
+              echo "::error::Live feed $LIVE_FEED_URL did not match published appcast.xml SHA-256 ($EXPECTED_APPCAST_SHA) after retries."
+              exit 1
+            fi
+            echo "Verified live SUFeedURL ($LIVE_FEED_URL) matches published dual-channel appcast.xml ($EXPECTED_APPCAST_SHA)."
+          fi
 
       - name: Write workflow summary
         env:
           TAG: ${{ needs.notarize.outputs.tag }}
+          COMMIT_SHA: ${{ needs.notarize.outputs.commit_sha }}
+          CHANNEL: ${{ needs.notarize.outputs.channel }}
           MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
           PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
@@ -952,14 +1356,21 @@ jobs:
           INSTALLER_IDENTITY: ${{ needs.notarize.outputs.installer_identity }}
           ED_SIGNATURE: ${{ steps.appcast.outputs.ed_signature }}
           APPCAST_URL: ${{ steps.appcast.outputs.appcast_url }}
+          DUAL_CHANNEL_ENFORCED: ${{ steps.appcast.outputs.dual_channel_enforced }}
         run: |
+          if [ "$CHANNEL" = "beta" ]; then
+            CHANNEL_DISPLAY="\`beta\` (GitHub Prerelease, \`<sparkle:channel>beta</sparkle:channel>\`, \`RecognizeMeBeta.icon\`)"
+          else
+            CHANNEL_DISPLAY="\`stable\` (GitHub Latest, default Sparkle channel, \`RecognizeMe.icon\`)"
+          fi
+
           if [ "$SIGNING_MODE" = "developer-id" ]; then
-            SUMMARY_TITLE="## RecognizeMe Signed Release PKG & Sparkle Appcast Published"
+            SUMMARY_TITLE="## RecognizeMe Signed ${CHANNEL} Release PKG & Sparkle Appcast Published"
             APP_SIGN_DISPLAY="\`$APP_IDENTITY\`"
             INSTALLER_SIGN_DISPLAY="\`$INSTALLER_IDENTITY\`"
             NOTARY_DISPLAY="Accepted, stapled & Gatekeeper (\`spctl\`) verified"
           else
-            SUMMARY_TITLE="## RecognizeMe Release PKG (Ad-hoc) & Sparkle Appcast Published"
+            SUMMARY_TITLE="## RecognizeMe ${CHANNEL} Release PKG (Ad-hoc) & Sparkle Appcast Published"
             APP_SIGN_DISPLAY="ad-hoc (\`--allow-adhoc\`, temporary until Developer ID signing is enabled)"
             INSTALLER_SIGN_DISPLAY="Unsigned PKG (no Developer ID Installer configured)"
             NOTARY_DISPLAY="Skipped (configure Developer ID & Notary secrets for signed release)"
@@ -970,7 +1381,8 @@ jobs:
 
           | Item | Value |
           | :--- | :--- |
-          | **Release Tag** | \`$TAG\` |
+          | **Channel** | $CHANNEL_DISPLAY |
+          | **Release Tag** | \`$TAG\` (\`${COMMIT_SHA:0:10}\`) |
           | **Version** | \`$MARKETING_VERSION\` (build \`$BUILD_NUMBER\`) |
           | **Signing Mode** | \`$SIGNING_MODE\` |
           | **PKG Asset** | \`$PKG_NAME\` ($PKG_SIZE) |
@@ -979,7 +1391,7 @@ jobs:
           | **Installer Signing** | $INSTALLER_SIGN_DISPLAY |
           | **Notarization** | $NOTARY_DISPLAY |
           | **Sparkle EdDSA Signature** | \`$ED_SIGNATURE\` |
-          | **Sparkle Appcast** | \`$APPCAST_URL\` (EdDSA-signed feed) |
+          | **Sparkle Appcast** | \`$APPCAST_URL\` (EdDSA-signed feed, dual-channel check=\`$DUAL_CHANNEL_ENFORCED\`) |
           EOF
 
       - name: Cleanup temporary signing files and artifacts

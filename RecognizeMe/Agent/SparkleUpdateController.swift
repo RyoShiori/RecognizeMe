@@ -99,9 +99,21 @@ nonisolated struct SparkleUpdateAuditLog: Sendable {
 
 nonisolated enum SparkleUpdatePolicy {
     static let policyErrorDomain = "ryo.RecognizeMe.updater"
+    static let betaChannelName = "beta"
     static let deferredWhileLockedErrorCode = 100
     static let rejectedFeedSigningErrorCode = 101
     static let rejectedInsecureURLErrorCode = 102
+
+    /// Returns the Sparkle 2 allowed channels set for the current `receivePrereleaseUpdates` setting.
+    /// Sparkle always includes the default (stable) channel implicitly; returning `["beta"]` opts into
+    /// prerelease items while still upgrading automatically to any newer stable build.
+    static func allowedChannels(receivePrereleaseUpdates: Bool) -> Set<String> {
+        receivePrereleaseUpdates ? [betaChannelName] : []
+    }
+
+    static func channelsAuditLabel(_ channels: Set<String>) -> String {
+        channels.isEmpty ? "default" : ("default+" + channels.sorted().joined(separator: ","))
+    }
 
     /// Returns `true` when `error` (or any nested underlying error) indicates an EdDSA,
     /// signed-feed, code-signing, downgrade, or archive validation failure.
@@ -295,6 +307,7 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     private let auditLog: SparkleUpdateAuditLog
     private let currentVersion: String
     private let isScreenLockedProvider: @MainActor () -> Bool
+    private let prereleaseUpdatesEnabledProvider: @MainActor () -> Bool
     private let relaunchMarkerDefaults: UserDefaults
     private let onAuditEvent: (@MainActor (String, String) -> Void)?
 
@@ -310,13 +323,18 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     init(
         auditLogURL: URL = RecognizeMeSharedPaths.updateAuditLogFileURL,
         currentVersion: String = RecognizeMeSettingsStore.currentBundleVersionString(),
+        settingsFileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
         isScreenLockedProvider: @escaping @MainActor () -> Bool = { LockScreenSessionMonitor.queryCGSessionIsLocked() },
+        prereleaseUpdatesEnabledProvider: (@MainActor () -> Bool)? = nil,
         relaunchMarkerDefaults: UserDefaults = .standard,
         onAuditEvent: (@MainActor (String, String) -> Void)? = nil
     ) {
         self.auditLog = SparkleUpdateAuditLog(fileURL: auditLogURL)
         self.currentVersion = currentVersion
         self.isScreenLockedProvider = isScreenLockedProvider
+        self.prereleaseUpdatesEnabledProvider = prereleaseUpdatesEnabledProvider ?? {
+            RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsFileURL)
+        }
         self.relaunchMarkerDefaults = relaunchMarkerDefaults
         self.onAuditEvent = onAuditEvent
         super.init()
@@ -367,7 +385,10 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         lastStartError = nil
 
         let feedDisplay = updater.feedURL?.absoluteString ?? "unconfigured"
-        let detail = "feed=\(feedDisplay) autoCheck=\(updater.automaticallyChecksForUpdates) autoDownload=\(updater.automaticallyDownloadsUpdates) intervalSec=\(Int(updater.updateCheckInterval))"
+        let channelsDisplay = SparkleUpdatePolicy.channelsAuditLabel(
+            SparkleUpdatePolicy.allowedChannels(receivePrereleaseUpdates: prereleaseUpdatesEnabledProvider())
+        )
+        let detail = "feed=\(feedDisplay) channels=\(channelsDisplay) autoCheck=\(updater.automaticallyChecksForUpdates) autoDownload=\(updater.automaticallyDownloadsUpdates) intervalSec=\(Int(updater.updateCheckInterval))"
         recordAudit(event: "updater_started", outcome: "ok", detail: detail)
 
         if performInitialBackgroundCheck && updater.automaticallyChecksForUpdates {
@@ -559,7 +580,14 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         pendingDeferredReminderOnUnlock = false
     }
 
-    // MARK: - SPUUpdaterDelegate (Security Policy, Lock-Screen Guard & Audit Trail)
+    // MARK: - SPUUpdaterDelegate (Security Policy, Channels, Lock-Screen Guard & Audit Trail)
+
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        _ = updater
+        return SparkleUpdatePolicy.allowedChannels(
+            receivePrereleaseUpdates: prereleaseUpdatesEnabledProvider()
+        )
+    }
 
     func feedURLString(for updater: SPUUpdater) -> String? {
         _ = updater
@@ -593,11 +621,11 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     }
 
     func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
-        _ = updater
+        let channelsDisplay = SparkleUpdatePolicy.channelsAuditLabel(allowedChannels(for: updater))
         recordAudit(
             event: "appcast_loaded",
             outcome: "ok",
-            detail: "items=\(appcast.items.count)"
+            detail: "items=\(appcast.items.count) channels=\(channelsDisplay)"
         )
     }
 
@@ -605,11 +633,12 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         _ = updater
         activeUpdateInstallationType = item.installationType
         let signing = SparkleUpdatePolicy.signingStatusLabel(item.signingValidationStatus)
+        let itemChannel = item.channel ?? "default"
         recordAudit(
             event: "update_found",
             outcome: "ok",
             item: item,
-            detail: "feedSigning=\(signing)"
+            detail: "feedSigning=\(signing) channel=\(itemChannel)"
         )
     }
 

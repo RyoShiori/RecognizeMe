@@ -19,6 +19,7 @@ if [ -d "$PREFPANE_PATH" ] && [ ! -L "$PREFPANE_PATH" ]; then
     /usr/sbin/chown -R root:wheel "$PREFPANE_PATH" || true
     /bin/chmod -R a+rX "$PREFPANE_PATH" || true
     /usr/bin/xattr -dr com.apple.quarantine "$PREFPANE_PATH" >/dev/null 2>&1 || true
+    /usr/bin/touch "$PREFPANE_PATH" || true
 fi
 
 CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"

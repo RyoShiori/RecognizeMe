@@ -222,6 +222,32 @@ private func testD2CrossHostInstantSync() throws {
     }
     try check(syncedBToA, "Host A did not immediately sync settings written by Host B (got \(hostA.settings))")
 
+    // 2b. Manual disk edit to hidden `receivePrereleaseUpdates: true` must NEVER be clobbered
+    //     when either settings host mutates an unrelated UI toggle before polling catches up.
+    let currentJSON = try String(contentsOf: settingsURL, encoding: .utf8)
+    try check(
+        currentJSON.contains("\"receivePrereleaseUpdates\" : false"),
+        "Saved settings.json must persist receivePrereleaseUpdates=false by default"
+    )
+    let optedInJSON = currentJSON.replacingOccurrences(
+        of: "\"receivePrereleaseUpdates\" : false",
+        with: "\"receivePrereleaseUpdates\" : true"
+    )
+    try optedInJSON.write(to: settingsURL, atomically: true, encoding: .utf8)
+    try check(
+        RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsURL),
+        "External edit to receivePrereleaseUpdates=true must be immediately visible on disk"
+    )
+    hostA.setEdgeLightEnabled(false)
+    let preservedAfterUIWrite = waitForCondition(timeout: 2.0) {
+        hostB.settings.edgeLightEnabled == false
+            && RecognizeMeSettingsStore.loadReceivePrereleaseUpdates(from: settingsURL) == true
+    }
+    try check(
+        preservedAfterUIWrite,
+        "Settings UI mutation must preserve manually enabled receivePrereleaseUpdates=true on disk"
+    )
+
     // 3. Publish a shared agent status snapshot -> BOTH hosts must reflect identical live state immediately.
     let faceID = UUID()
     let snapshot = RecognizeMeAgentStatusSnapshot(

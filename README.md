@@ -166,6 +166,16 @@ RecognizeMe stores its local files in `~/Library/Application Support/RecognizeMe
 
 Encryption keys, lockout state, and your escrowed login password are stored in the local macOS Keychain under the `ryo.RecognizeMe.adjudicator.*` services (`kSecAttrSynchronizable = false`; Data Protection Keychain `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` when provisioned, with automatic local Keychain fallback on unprofiled builds).
 
+### Prerelease (Beta) Update Channel
+
+By default, RecognizeMe only receives stable releases, and there is intentionally no prerelease toggle in the Settings UI. To opt in to beta builds via Sparkle:
+
+1. Open `~/Library/Application Support/RecognizeMe/settings.json`.
+2. Change `"receivePrereleaseUpdates"` from `false` to `true` (or add `"receivePrereleaseUpdates": true` inside the JSON object) and save.
+3. Click **Check for Updates…** in RecognizeMe Settings (or wait for the next automatic check) — no app restart is needed.
+
+Beta builds display a blue grid beta icon and a `-beta.N` version string (for example, `1.6.0-beta.1`). When you change `"receivePrereleaseUpdates"` back to `false`, RecognizeMe does **not** downgrade: you remain on the current beta build and automatically upgrade back to the stable channel (restoring the standard icon) when the next stable release is published. If `settings.json` is missing, malformed, or contains an invalid value for `receivePrereleaseUpdates`, RecognizeMe silently falls back to `false` (stable channel only).
+
 ## Uninstallation
 
 Open **System Settings** > **RecognizeMe** and click **Uninstall…** at the bottom.

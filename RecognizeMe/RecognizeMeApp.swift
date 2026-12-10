@@ -443,7 +443,11 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         settings.lastSeenAppVersion = currentVersion
         let settingsToSave = settings
         _ = await Task.detached(priority: .utility) {
-            RecognizeMeSettingsStore.saveSettings(settingsToSave, notify: false)
+            RecognizeMeSettingsStore.saveSettings(
+                settingsToSave,
+                notify: false,
+                preserveOnDiskPrereleaseFlag: true
+            )
         }.value
         agent.recordFinalizedAppVersion(currentVersion)
         await agent.refreshReadinessState()

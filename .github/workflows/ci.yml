@@ -261,6 +261,15 @@ jobs:
             --stage build \
             --no-xcode-signing
 
+      - name: Run Sparkle 2 & prerelease channel verification
+        env:
+          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+        run: |
+          set -euo pipefail
+          bash Tools/SparkleUpdateVerification/run_verify_sparkle.sh \
+            "$RECOGNIZEME_PKG_BUILD_DIR/DerivedData/Build/Products/Release/RecognizeMe.app" \
+            --ephemeral-key
+
       - name: Cleanup build workspace
         if: always()
         run: |

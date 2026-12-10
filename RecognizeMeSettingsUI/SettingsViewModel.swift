@@ -617,7 +617,8 @@ final class SettingsViewModel {
                 updated,
                 to: settingsURL,
                 notify: true,
-                notificationObject: notifObject
+                notificationObject: notifObject,
+                preserveOnDiskPrereleaseFlag: true
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1143,12 +1144,12 @@ final class SettingsViewModel {
 
     // MARK: - Project & Author Links
 
-    static let projectRepositoryURL = "https://github.com/RyouDYFZ/RecognizeMe"
+    static let projectRepositoryURL = "https://github.com/RyoShiori/RecognizeMe"
     static let projectRepositoryDisplayLabel = "RecognizeMe"
-    static let defaultAntiSpoofModelRepositoryURL = "https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness"
+    static let defaultAntiSpoofModelRepositoryURL = "https://huggingface.co/RyoShiori/RecognizeMe-AntiSpoofLiveness"
     static let defaultAntiSpoofModelRepositoryDisplayLabel = "RecognizeMe-AntiSpoofLiveness"
-    static let authorProfileURL = "https://github.com/RyouDYFZ"
-    static let authorProfileDisplayLabel = "RyouDYFZ"
+    static let authorProfileURL = "https://github.com/RyoShiori"
+    static let authorProfileDisplayLabel = "RyoShiori"
 
     var antiSpoofModelRepositoryURL: String {
         if let repo = antiSpoofModelManifest?.repository?.trimmingCharacters(in: .whitespacesAndNewlines),

@@ -65,6 +65,7 @@
     { "kind": "folder", "path": "RecognizeMeSettingsApp", "target-membership": [ "RecognizeMeSettingsApp" ] },
     { "path": "RecognizeMe/Assets.xcassets", "type": "folder.assetcatalog", "target-membership": [ "RecognizeMeSettingsApp/resources" ] },
     { "path": "RecognizeMe/RecognizeMe.icon", "type": "folder.iconcomposer.icon", "target-membership": [ "RecognizeMeSettingsApp/resources" ] },
+    { "path": "RecognizeMe/RecognizeMeBeta.icon", "type": "folder.iconcomposer.icon", "target-membership": [ "RecognizeMeSettingsApp/resources" ] },
     { "path": "Resources/faceAnimation_03.ca", "type": "folder", "target-membership": [ "RecognizeMe/resources" ] },
     { "path": "Resources/LockScreenCA", "type": "folder", "target-membership": [ "RecognizeMe/resources" ] },
     { "path": "Resources/Sounds", "type": "folder", "target-membership": [ "RecognizeMe/resources" ] },

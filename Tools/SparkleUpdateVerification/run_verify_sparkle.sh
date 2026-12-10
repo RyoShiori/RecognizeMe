@@ -1,18 +1,49 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Compiles and executes the Sparkle 2 verification suite (T1-T5) plus end-to-end
-# EdDSA PKG & signed-appcast generation/tamper-rejection tests.
+# Compiles and executes the Sparkle 2 verification suite (T1-T6) plus end-to-end
+# EdDSA PKG signing, dual-channel (stable + beta) appcast.xml generation, strict
+# verify_sparkle_appcast.py positive/negative gate tests, release-notes template checks,
+# and 1-byte tamper rejection (T7).
+#
+# Usage:
+#   bash Tools/SparkleUpdateVerification/run_verify_sparkle.sh <path-to-RecognizeMe.app> [--sparkle-bin-dir <dir>] [--ephemeral-key]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-APP_PATH="${1:-}"
+APP_PATH=""
+SPARKLE_BIN_DIR=""
+EPHEMERAL_KEY=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ephemeral-key)
+            EPHEMERAL_KEY=1
+            shift
+            ;;
+        --sparkle-bin-dir)
+            [ $# -ge 2 ] || { echo "ERROR: --sparkle-bin-dir requires a value." >&2; exit 2; }
+            SPARKLE_BIN_DIR="$2"
+            shift 2
+            ;;
+        *)
+            if [ -z "$APP_PATH" ]; then
+                APP_PATH="$1"
+            elif [ -z "$SPARKLE_BIN_DIR" ]; then
+                SPARKLE_BIN_DIR="$1"
+            else
+                echo "ERROR: Unexpected argument '$1'." >&2
+                exit 2
+            fi
+            shift
+            ;;
+    esac
+done
 
 if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
-    echo "Usage: $0 <path-to-built-RecognizeMe.app> [sparkle-bin-dir]" >&2
+    echo "Usage: $0 <path-to-built-RecognizeMe.app> [--sparkle-bin-dir <dir>] [--ephemeral-key]" >&2
     exit 2
 fi
 
-SPARKLE_BIN_DIR="${2:-}"
 FW_DIR="$APP_PATH/Contents/Frameworks"
 if [ ! -d "$FW_DIR/Sparkle.framework" ]; then
     echo "ERROR: Sparkle.framework not found in $FW_DIR" >&2
@@ -26,7 +57,7 @@ SIBLING_PRODUCTS_DIR="$(cd "$APP_PATH/.." && pwd)"
 if [ -d "$SIBLING_PRODUCTS_DIR/Sparkle.framework/Versions/B/Modules" ]; then
     COMPILE_FW_DIR="$SIBLING_PRODUCTS_DIR"
 else
-    XC_SLICE="$(find "$HOME/Library/Developer/Xcode/DerivedData" /tmp -path "*/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Modules" -type d 2>/dev/null | head -n 1 || true)"
+    XC_SLICE="$(find "$HOME/Library/Developer/Xcode/DerivedData" "${RUNNER_TEMP:-/tmp}" /tmp -path "*/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Modules" -type d 2>/dev/null | head -n 1 || true)"
     if [ -n "$XC_SLICE" ]; then
         COMPILE_FW_DIR="$(cd "$XC_SLICE/../../../.." && pwd)"
     fi
@@ -64,80 +95,266 @@ xcrun swiftc \
     "$ROOT/Tools/SparkleUpdateVerification/verify_sparkle_update.swift" \
     -o "$BIN"
 
-echo "==> Running T1-T5 Swift verification harness..."
+echo "==> Running T1-T6 Swift verification harness..."
 "$BIN" "$APP_PATH" "$ROOT"
 
 echo ""
-echo "==> Running T6: End-to-end EdDSA PKG & signed appcast.xml generation + tamper rejection..."
-PKG_V1="$WORK_DIR/RecognizeMe-1.0.1.pkg"
-PKG_V2="$WORK_DIR/RecognizeMe-1.0.2.pkg"
-printf 'mock-signed-pkg-v1.0.1-payload\n' > "$PKG_V1"
-printf 'mock-signed-pkg-v1.0.2-payload\n' > "$PKG_V2"
+echo "==> Running T7: End-to-end dual-channel (stable + beta) EdDSA appcast, release notes & tamper checks..."
+PKG_STABLE_1="$WORK_DIR/RecognizeMe-1.5.0.pkg"
+PKG_BETA_1="$WORK_DIR/RecognizeMe-1.6.0-beta.1.pkg"
+PKG_BETA_2="$WORK_DIR/RecognizeMe-1.6.0-beta.2.pkg"
+PKG_STABLE_2="$WORK_DIR/RecognizeMe-1.6.0.pkg"
+printf 'mock-signed-pkg-v1.5.0-payload\n' > "$PKG_STABLE_1"
+printf 'mock-signed-pkg-v1.6.0-beta.1-payload\n' > "$PKG_BETA_1"
+printf 'mock-signed-pkg-v1.6.0-beta.2-payload\n' > "$PKG_BETA_2"
+printf 'mock-signed-pkg-v1.6.0-payload\n' > "$PKG_STABLE_2"
 
-EXPECTED_PUB_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$ROOT/Packaging/RecognizeMe-Info.plist")"
-APPCAST_ARGS=()
+APPCAST_COMMON_ARGS=()
 if [ -n "$SPARKLE_BIN_DIR" ] && [ -x "$SPARKLE_BIN_DIR/sign_update" ]; then
-    APPCAST_ARGS+=(--sparkle-bin-dir "$SPARKLE_BIN_DIR")
+    APPCAST_COMMON_ARGS+=(--sparkle-bin-dir "$SPARKLE_BIN_DIR")
     SIGN_UPDATE="$SPARKLE_BIN_DIR/sign_update"
 else
-    SIGN_UPDATE="$(find "$HOME/Library/Developer/Xcode/DerivedData" /tmp -path "*/artifacts/sparkle/Sparkle/bin/sign_update" -type f 2>/dev/null | head -n 1 || true)"
+    SIGN_UPDATE="$(find "$HOME/Library/Developer/Xcode/DerivedData" "${RUNNER_TEMP:-/tmp}" /tmp -path "*/artifacts/sparkle/Sparkle/bin/sign_update" -type f 2>/dev/null | head -n 1 || true)"
+    if [ -n "$SIGN_UPDATE" ]; then
+        APPCAST_COMMON_ARGS+=(--sparkle-bin-dir "$(dirname "$SIGN_UPDATE")")
+    fi
 fi
 
-APPCAST_V1="$WORK_DIR/appcast-v1.xml"
-APPCAST_V2="$WORK_DIR/appcast-v2.xml"
+KEY_ARGS=()
+VERIFY_SIGN_ARGS=()
+if [ "$EPHEMERAL_KEY" -eq 1 ]; then
+    EPHEMERAL_PRIV_FILE="$WORK_DIR/ephemeral-ed25519.key"
+    EXPECTED_PUB_KEY="$(swift - "$EPHEMERAL_PRIV_FILE" <<'SWIFT_KEY'
+import CryptoKit
+import Foundation
 
-bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
-    ${APPCAST_ARGS[@]+"${APPCAST_ARGS[@]}"} \
-    --pkg "$PKG_V1" \
-    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.0.1/RecognizeMe-1.0.1.pkg" \
-    --version "202612022101" \
-    --short-version "1.0.1" \
-    --min-os "15.0" \
-    --release-notes-url "https://github.com/RyouDYFZ/RecognizeMe/releases/tag/v1.0.1" \
-    --release-notes-markdown "$ROOT/Packaging/release-notes-first-signed-migration.md" \
-    --expected-public-key "$EXPECTED_PUB_KEY" \
-    --output "$APPCAST_V1"
-
-grep -q 'sparkle:installationType="package"' "$APPCAST_V1"
-grep -q '<sparkle:version>202612022101</sparkle:version>' "$APPCAST_V1"
-grep -q 'sparkle-signatures:' "$APPCAST_V1"
-grep -q '迁移须知' "$APPCAST_V1"
-
-# Generate v1.0.2 preserving v1.0.1 item in appcast history.
-bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
-    ${APPCAST_ARGS[@]+"${APPCAST_ARGS[@]}"} \
-    --pkg "$PKG_V2" \
-    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.0.2/RecognizeMe-1.0.2.pkg" \
-    --version "202612022102" \
-    --short-version "1.0.2" \
-    --min-os "15.0" \
-    --release-notes-url "https://github.com/RyouDYFZ/RecognizeMe/releases/tag/v1.0.2" \
-    --previous-appcast "$APPCAST_V1" \
-    --expected-public-key "$EXPECTED_PUB_KEY" \
-    --output "$APPCAST_V2"
-
-grep -q '<sparkle:version>202612022102</sparkle:version>' "$APPCAST_V2"
-grep -q '<sparkle:version>202612022101</sparkle:version>' "$APPCAST_V2"
-
-# Tamper tests: 1-byte mutation to PKG or appcast.xml MUST fail EdDSA verification!
-if [ -n "$SIGN_UPDATE" ] && [ -x "$SIGN_UPDATE" ]; then
-    SIG_V2="$(python3 -c 'import re, sys; m=re.search(r"sparkle:edSignature=\"([^\"]+)\"", open(sys.argv[1]).read()); print(m.group(1))' "$APPCAST_V2")"
-    "$SIGN_UPDATE" --verify "$PKG_V2" "$SIG_V2"
-
-    cp "$PKG_V2" "$WORK_DIR/tampered.pkg"
-    printf 'X' >> "$WORK_DIR/tampered.pkg"
-    if "$SIGN_UPDATE" --verify "$WORK_DIR/tampered.pkg" "$SIG_V2" >/dev/null 2>&1; then
-        echo "FAIL: Tampered PKG unexpectedly passed EdDSA verification!" >&2
-        exit 1
-    fi
-
-    sed 's/1\.0\.2/1.0.9/' "$APPCAST_V2" > "$WORK_DIR/tampered-appcast.xml"
-    if "$SIGN_UPDATE" --verify "$WORK_DIR/tampered-appcast.xml" >/dev/null 2>&1; then
-        echo "FAIL: Tampered appcast.xml unexpectedly passed EdDSA verification!" >&2
-        exit 1
-    fi
-    echo "[PASS] T6: EdDSA PKG signing, signed appcast.xml history preservation, and 1-byte tamper rejection verified."
+let outPath = CommandLine.arguments[1]
+let priv = Curve25519.Signing.PrivateKey()
+try priv.rawRepresentation.base64EncodedString().write(toFile: outPath, atomically: true, encoding: .utf8)
+print(priv.publicKey.rawRepresentation.base64EncodedString())
+SWIFT_KEY
+    )"
+    chmod 600 "$EPHEMERAL_PRIV_FILE"
+    KEY_ARGS=(--ed-key-file "$EPHEMERAL_PRIV_FILE")
+    VERIFY_SIGN_ARGS=(--ed-key-file "$EPHEMERAL_PRIV_FILE")
 else
-    echo "[WARN] sign_update binary not found locally for tamper check." >&2
+    EXPECTED_PUB_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$ROOT/Packaging/RecognizeMe-Info.plist")"
+fi
+
+if [ -z "$SIGN_UPDATE" ] || [ ! -x "$SIGN_UPDATE" ]; then
+    echo "ERROR: sign_update binary not found locally for T7 verification." >&2
     exit 1
 fi
+
+# Verify release notes template generation for beta (required opt-in & no-downgrade instructions) and stable.
+BETA_NOTES="$WORK_DIR/beta-notes.md"
+STABLE_NOTES="$WORK_DIR/stable-notes.md"
+RAW_NOTES="$WORK_DIR/raw-notes.md"
+printf '### Highlights\n\n- Improved lock-screen speed.\n' > "$RAW_NOTES"
+
+python3 "$ROOT/Packaging/generate_release_notes.py" \
+    --channel beta \
+    --version "1.6.0-beta.1" \
+    --body-file "$RAW_NOTES" \
+    --output "$BETA_NOTES"
+grep -q 'Prerelease (Beta)' "$BETA_NOTES"
+grep -q '预发布测试版' "$BETA_NOTES"
+grep -q 'receivePrereleaseUpdates' "$BETA_NOTES"
+grep -q 'Library/Application Support/RecognizeMe/settings.json' "$BETA_NOTES"
+grep -q '不会降级' "$BETA_NOTES"
+grep -q 'Improved lock-screen speed.' "$BETA_NOTES"
+
+# Verify beta template is idempotent if re-run over an already-rendered beta body.
+BETA_NOTES_RE="$(mktemp "$WORK_DIR/beta-notes-re.XXXXXX.md")"
+python3 "$ROOT/Packaging/generate_release_notes.py" \
+    --channel beta \
+    --version "1.6.0-beta.1" \
+    --body-file "$BETA_NOTES" \
+    --output "$BETA_NOTES_RE"
+MARKER_COUNT="$(grep -c 'recognizeme-prerelease-notice' "$BETA_NOTES_RE")"
+[ "$MARKER_COUNT" -eq 1 ] || { echo "FAIL: Beta release notes template duplicated notice marker ($MARKER_COUNT)." >&2; exit 1; }
+
+python3 "$ROOT/Packaging/generate_release_notes.py" \
+    --channel stable \
+    --version "1.6.0" \
+    --body-file "$RAW_NOTES" \
+    --output "$STABLE_NOTES"
+! grep -q 'recognizeme-prerelease-notice' "$STABLE_NOTES"
+! grep -q 'receivePrereleaseUpdates' "$STABLE_NOTES"
+
+# Step 7a: Initial stable release 1.5.0 (build 202612090754) -> NO <sparkle:channel>.
+APPCAST_1="$WORK_DIR/appcast-1-stable.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_1" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.5.0/RecognizeMe-1.5.0.pkg" \
+    --version "202612090754" \
+    --short-version "1.5.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --release-notes-url "https://github.com/RyouDYFZ/RecognizeMe/releases/tag/v1.5.0" \
+    --release-notes-markdown "$ROOT/Packaging/release-notes-first-signed-migration.md" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_1"
+
+! grep -q '<sparkle:channel>' "$APPCAST_1"
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_1" \
+    --expected-version "202612090754" \
+    --expected-short-version "1.5.0" \
+    --expected-channel stable \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+# Step 7b: Beta release 1.6.0-beta.1 (build 202612101500) -> adds <sparkle:channel>beta</sparkle:channel> alongside 1.5.0.
+APPCAST_2="$WORK_DIR/appcast-2-beta1.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_BETA_1" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0-beta.1/RecognizeMe-1.6.0-beta.1.pkg" \
+    --version "202612101500" \
+    --short-version "1.6.0-beta.1" \
+    --channel beta \
+    --min-os "15.0" \
+    --release-notes-url "https://github.com/RyouDYFZ/RecognizeMe/releases/tag/v1.6.0-beta.1" \
+    --release-notes-markdown "$BETA_NOTES" \
+    --previous-appcast "$APPCAST_1" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_2"
+
+grep -q '<sparkle:channel>beta</sparkle:channel>' "$APPCAST_2"
+grep -q '<sparkle:version>202612101500</sparkle:version>' "$APPCAST_2"
+grep -q '<sparkle:version>202612090754</sparkle:version>' "$APPCAST_2"
+grep -q '<blockquote>' "$APPCAST_2"
+! grep -q '<p>&gt;</p>' "$APPCAST_2"
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_2" \
+    --expected-version "202612101500" \
+    --expected-short-version "1.6.0-beta.1" \
+    --expected-channel beta \
+    --previous-appcast "$APPCAST_1" \
+    --require-both-channels \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+# Step 7c: Beta release 1.6.0-beta.2 (build 202612101600) -> replaces beta.1 (only latest beta kept) while preserving 1.5.0 stable.
+APPCAST_3="$WORK_DIR/appcast-3-beta2.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_BETA_2" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0-beta.2/RecognizeMe-1.6.0-beta.2.pkg" \
+    --version "202612101600" \
+    --short-version "1.6.0-beta.2" \
+    --channel beta \
+    --min-os "15.0" \
+    --previous-appcast "$APPCAST_2" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_3"
+
+! grep -q '1.6.0-beta.1' "$APPCAST_3"
+grep -q '1.6.0-beta.2' "$APPCAST_3"
+grep -q '1.5.0' "$APPCAST_3"
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_3" \
+    --expected-version "202612101600" \
+    --expected-short-version "1.6.0-beta.2" \
+    --expected-channel beta \
+    --previous-appcast "$APPCAST_2" \
+    --require-both-channels \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+# Step 7d: Stable release 1.6.0 (build 202612110000 > beta.2) -> preserves latest beta alongside 1.6.0 + 1.5.0 stable!
+APPCAST_4="$WORK_DIR/appcast-4-stable2.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_2" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0/RecognizeMe-1.6.0.pkg" \
+    --version "202612110000" \
+    --short-version "1.6.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --release-notes-markdown "$STABLE_NOTES" \
+    --previous-appcast "$APPCAST_3" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_4"
+
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_4" \
+    --expected-version "202612110000" \
+    --expected-short-version "1.6.0" \
+    --expected-channel stable \
+    --previous-appcast "$APPCAST_3" \
+    --require-both-channels \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+# Step 7e: Negative gate tests -> verifier MUST reject missing channel tag, lower stable build, and 1-byte tamper!
+BAD_NO_BETA_CHANNEL="$WORK_DIR/bad-no-beta-channel.xml"
+sed 's|<sparkle:channel>beta</sparkle:channel>||' "$APPCAST_3" > "$BAD_NO_BETA_CHANNEL"
+if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$BAD_NO_BETA_CHANNEL" \
+    --expected-version "202612101600" \
+    --expected-short-version "1.6.0-beta.2" \
+    --expected-channel beta \
+    --require-both-channels >/dev/null 2>&1; then
+    echo "FAIL: verify_sparkle_appcast.py unexpectedly accepted a beta item missing <sparkle:channel>beta</sparkle:channel>!" >&2
+    exit 1
+fi
+
+BAD_STABLE_LOWER_BUILD="$WORK_DIR/bad-lower-build.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_2" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0/RecognizeMe-1.6.0.pkg" \
+    --version "202612101550" \
+    --short-version "1.6.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --previous-appcast "$APPCAST_3" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$BAD_STABLE_LOWER_BUILD"
+if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$BAD_STABLE_LOWER_BUILD" \
+    --expected-version "202612101550" \
+    --expected-short-version "1.6.0" \
+    --expected-channel stable \
+    --require-both-channels >/dev/null 2>&1; then
+    echo "FAIL: verify_sparkle_appcast.py unexpectedly accepted stable build <= beta build!" >&2
+    exit 1
+fi
+
+BAD_DOCTYPE_XML="$WORK_DIR/bad-doctype.xml"
+python3 -c 'import sys; t=open(sys.argv[1]).read(); open(sys.argv[2],"w").write(t.replace("<rss ", "<!DOCTYPE rss [<!ENTITY x \"y\">]>\n<rss ", 1))' "$APPCAST_4" "$BAD_DOCTYPE_XML"
+if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$BAD_DOCTYPE_XML" \
+    --expected-version "202612110000" \
+    --expected-short-version "1.6.0" \
+    --expected-channel stable >/dev/null 2>&1; then
+    echo "FAIL: verify_sparkle_appcast.py unexpectedly accepted XML with DOCTYPE/ENTITY!" >&2
+    exit 1
+fi
+
+# Tamper tests: 1-byte mutation to PKG or appcast.xml MUST fail EdDSA verification!
+SIG_STABLE_2="$(python3 -c 'import re, sys; m=re.search(r"sparkle:edSignature=\"([^\"]+)\"", open(sys.argv[1]).read()); print(m.group(1))' "$APPCAST_4")"
+"$SIGN_UPDATE" ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"} --verify "$PKG_STABLE_2" "$SIG_STABLE_2"
+
+cp "$PKG_STABLE_2" "$WORK_DIR/tampered.pkg"
+printf 'X' >> "$WORK_DIR/tampered.pkg"
+if "$SIGN_UPDATE" ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"} --verify "$WORK_DIR/tampered.pkg" "$SIG_STABLE_2" >/dev/null 2>&1; then
+    echo "FAIL: Tampered PKG unexpectedly passed EdDSA verification!" >&2
+    exit 1
+fi
+
+sed 's/1\.6\.0/1.6.9/' "$APPCAST_4" > "$WORK_DIR/tampered-appcast.xml"
+if "$SIGN_UPDATE" ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"} --verify "$WORK_DIR/tampered-appcast.xml" >/dev/null 2>&1; then
+    echo "FAIL: Tampered appcast.xml unexpectedly passed EdDSA verification!" >&2
+    exit 1
+fi
+
+echo "[PASS] T7: Dual-channel EdDSA PKG/appcast generation, release-notes templates, channel/monotonicity gates, and 1-byte tamper rejection verified."
