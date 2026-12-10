@@ -19111,6 +19111,496 @@
         }
       }
     },
+    "pane.banner.updateCheckFailed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر بدء التحقق من التحديثات. حاول مرة أخرى أو أعد فتح RecognizeMe."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No s’ha pogut iniciar la cerca d’actualitzacions. Torna-ho a provar o torna a obrir RecognizeMe."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontrolu aktualizací se nepodařilo spustit. Zkuste to znovu nebo znovu otevřete RecognizeMe."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kunne ikke starte søgning efter opdateringer. Prøv igen, eller åbn RecognizeMe igen."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Suche nach Updates konnte nicht gestartet werden. Versuche es erneut oder öffne RecognizeMe neu."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Δεν ήταν δυνατή η έναρξη του ελέγχου ενημερώσεων. Δοκιμάστε ξανά ή ανοίξτε ξανά το RecognizeMe."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to start the update check. Try again or reopen RecognizeMe."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to start the update check. Try again or reopen RecognizeMe."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to start the update check. Try again or reopen RecognizeMe."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se ha podido iniciar la comprobación de actualizaciones. Vuelve a intentarlo o vuelve a abrir RecognizeMe."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo iniciar la búsqueda de actualizaciones. Inténtalo de nuevo o vuelve a abrir RecognizeMe."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Päivitysten tarkistusta ei voitu käynnistää. Yritä uudelleen tai avaa RecognizeMe uudelleen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de lancer la recherche de mises à jour. Réessayez ou rouvrez RecognizeMe."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de lancer la recherche de mises à jour. Réessayez ou rouvrez RecognizeMe."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "לא ניתן היה להתחיל את בדיקת העדכונים. יש לנסות שוב או לפתוח מחדש את RecognizeMe."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "अपडेट जाँच शुरू नहीं हो सकी। कृपया फिर से प्रयास करें या RecognizeMe को दोबारा खोलें।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nije moguće pokrenuti provjeru ažuriranja. Pokušajte ponovno ili ponovno otvorite RecognizeMe."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nem sikerült elindítani a frissítések keresését. Próbálja újra, vagy nyissa meg újra a RecognizeMe appot."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tidak dapat memulai pemeriksaan pembaruan. Coba lagi atau buka kembali RecognizeMe."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossibile avviare la verifica degli aggiornamenti. Riprova o riapri RecognizeMe."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートの確認を開始できませんでした。もう一度お試しいただくか、RecognizeMeを開き直してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "업데이트 확인을 시작할 수 없습니다. 다시 시도하거나 RecognizeMe를 다시 여십시오."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tidak dapat memulakan semakan kemas kini. Cuba lagi atau buka semula RecognizeMe."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kunne ikke starte søket etter oppdateringer. Prøv igjen eller åpne RecognizeMe på nytt."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kan niet controleren op updates. Probeer het opnieuw of open RecognizeMe opnieuw."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nie można rozpocząć sprawdzania aktualizacji. Spróbuj ponownie lub otwórz RecognizeMe ponownie."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Não foi possível iniciar a busca por atualizações. Tente novamente ou abra o RecognizeMe novamente."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Não foi possível iniciar a verificação de atualizações. Tente novamente ou volte a abrir RecognizeMe."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nu s-a putut iniția verificarea actualizărilor. Încercați din nou sau redeschideți RecognizeMe."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось начать проверку обновлений. Повторите попытку или снова откройте RecognizeMe."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontrolu aktualizácií sa nepodarilo spustiť. Skúste to znova alebo znova otvorte RecognizeMe."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preverjanja posodobitev ni bilo mogoče začeti. Poskusite znova ali znova odprite RecognizeMe."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att starta sökningen efter uppdateringar. Försök igen eller öppna RecognizeMe på nytt."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ไม่สามารถเริ่มการตรวจสอบรายการอัปเดตได้ โปรดลองอีกครั้งหรือเปิด RecognizeMe ใหม่"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Güncelleme denetimi başlatılamadı. Yeniden deneyin veya RecognizeMe’yi yeniden açın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не вдалося почати перевірку оновлень. Спробуйте ще раз або знову відкрийте RecognizeMe."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Không thể bắt đầu kiểm tra bản cập nhật. Hãy thử lại hoặc mở lại RecognizeMe."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法開始檢查更新。請再試一次或重新開啟 RecognizeMe。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法发起检查更新，请重试或重新打开 RecognizeMe。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法開始檢查更新。請再試一次或重新開啟 RecognizeMe。"
+          }
+        }
+      }
+    },
+    "pane.banner.updateCheckInProgress" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يجري التحقق من التحديثات في الخلفية بالفعل. ستظهر نافذة التحديث فور انتهائه."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ja hi ha una cerca d’actualitzacions en curs en segon pla. La finestra d’actualització apareixerà quan acabi."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontrola aktualizací již probíhá na pozadí. Okno aktualizace se zobrazí hned po jejím dokončení."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En søgning efter opdateringer er allerede i gang i baggrunden. Opdateringsvinduet vises, når den er færdig."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Hintergrund läuft bereits eine Suche nach Updates. Das Update-Fenster wird angezeigt, sobald sie abgeschlossen ist."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Βρίσκεται ήδη σε εξέλιξη έλεγχος ενημερώσεων στο παρασκήνιο. Το παράθυρο ενημέρωσης θα εμφανιστεί μόλις ολοκληρωθεί."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An update check is already in progress in the background. The update window will appear once it finishes."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An update check is already in progress in the background. The update window will appear once it finishes."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An update check is already in progress in the background. The update window will appear once it finishes."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ya hay una comprobación de actualizaciones en curso en segundo plano. La ventana de actualización aparecerá cuando termine."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ya hay una búsqueda de actualizaciones en curso en segundo plano. La ventana de actualización aparecerá cuando termine."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Päivitysten tarkistus on jo käynnissä taustalla. Päivitysikkuna avautuu, kun se valmistuu."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une recherche de mises à jour est déjà en cours en arrière-plan. La fenêtre de mise à jour s’affichera dès qu’elle sera terminée."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une recherche de mises à jour est déjà en cours en arrière-plan. La fenêtre de mise à jour s’affichera dès qu’elle sera terminée."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "בדיקת עדכונים כבר מתבצעת ברקע. חלון העדכון יופיע מיד עם סיומה."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "पृष्ठभूमि में अपडेट जाँच पहले से चल रही है। इसके पूरा होते ही अपडेट विंडो दिखाई देगी।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Provjera ažuriranja već je u tijeku u pozadini. Prozor ažuriranja pojavit će se čim završi."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A frissítések keresése már folyamatban van a háttérben. A frissítési ablak a befejezés után jelenik meg."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pemeriksaan pembaruan sudah berlangsung di latar belakang. Jendela pembaruan akan muncul setelah selesai."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una verifica degli aggiornamenti è già in corso in background. La finestra di aggiornamento apparirà al termine."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "バックグラウンドでアップデートの確認が進行中です。完了するとアップデートウインドウが表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "백그라운드에서 이미 업데이트를 확인하고 있습니다. 완료되면 업데이트 윈도우가 표시됩니다."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Semakan kemas kini sedang dijalankan di latar belakang. Tetingkap kemas kini akan muncul setelah selesai."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Et søk etter oppdateringer pågår allerede i bakgrunnen. Oppdateringsvinduet vises så snart det er ferdig."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Er wordt op de achtergrond al gecontroleerd op updates. Het updatevenster verschijnt zodra dit is voltooid."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprawdzanie aktualizacji już trwa w tle. Okno aktualizacji pojawi się po jego zakończeniu."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma busca por atualizações já está em andamento em segundo plano. A janela de atualização aparecerá assim que terminar."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Já está a decorrer uma verificação de atualizações em segundo plano. A janela de atualização será apresentada assim que terminar."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O verificare a actualizărilor este deja în desfășurare în fundal. Fereastra de actualizare va apărea imediat ce se finalizează."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка обновлений уже выполняется в фоновом режиме. Окно обновления откроется сразу после ее завершения."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kontrola aktualizácií už prebieha na pozadí. Okno aktualizácie sa zobrazí hneď po jej dokončení."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preverjanje posodobitev že poteka v ozadju. Okno za posodobitev se bo prikazalo takoj, ko se konča."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En sökning efter uppdateringar pågår redan i bakgrunden. Uppdateringsfönstret visas så snart den är klar."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "กำลังตรวจสอบรายการอัปเดตอยู่ในเบื้องหลัง หน้าต่างอัปเดตจะปรากฏขึ้นเมื่อเสร็จสิ้น"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arka planda zaten bir güncelleme denetimi sürüyor. Tamamlandığında güncelleme penceresi görünecektir."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перевірка оновлень уже триває у фоновому режимі. Вікно оновлення з’явиться одразу після завершення."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quá trình kiểm tra bản cập nhật đang diễn ra ở chế độ nền. Cửa sổ cập nhật sẽ xuất hiện ngay khi hoàn tất."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "背景正在檢查或下載更新，完成後將自動顯示更新視窗。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "后台正在检查或下载更新，完成后将自动弹出更新窗口。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "背景正在檢查或下載更新，完成後將自動顯示更新視窗。"
+          }
+        }
+      }
+    },
     "pane.dialog.cancelButton" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -15,6 +15,7 @@
 //
 
 import CryptoKit
+import Darwin
 import Foundation
 import Sparkle
 import Synchronization
@@ -83,6 +84,16 @@ private nonisolated func testT1BundleConfiguration(appURL: URL, repoRoot: URL) t
     )
     try check(prefViewText.contains("pane.footer.checkForUpdatesButton"), "Settings footer missing checkForUpdatesButton")
     try check(!prefViewText.contains("pane.footer.openSetupButton"), "Settings footer still references openSetupButton")
+
+    // Confirm PrefPaneViewModel delegates checkForUpdates via awaited IPC with explicit error/busy banners
+    // (never fire-and-forget `postCommand(.checkForUpdates)`).
+    let prefVMText = try String(
+        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettings/PrefPaneViewModel.swift"),
+        encoding: .utf8
+    )
+    try check(!prefVMText.contains("postCommand(.checkForUpdates)"), "checkForUpdates must not use fire-and-forget postCommand")
+    try check(prefVMText.contains("pane.banner.updateCheckFailed"), "PrefPaneViewModel missing updateCheckFailed banner")
+    try check(prefVMText.contains("pane.banner.updateCheckInProgress"), "PrefPaneViewModel missing updateCheckInProgress banner")
 
     print("[PASS] T1: Info.plist Sparkle keys, 32-byte Ed25519 SUPublicEDKey, embedded Sparkle.framework, license, and Settings button wiring verified.")
 }
@@ -155,8 +166,16 @@ private nonisolated func testT2PolicyRules() throws {
 
     try check(SparkleUpdatePolicy.shouldDeferUpdateCheck(.updatesInBackground, isScreenLocked: true), "Background check must defer while locked")
     try check(!SparkleUpdatePolicy.shouldDeferUpdateCheck(.updatesInBackground, isScreenLocked: false), "Background check must run while unlocked")
-    try check(!SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: "package"), "Guided PKG update must delegate relaunch to postinstall")
+    try check(SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: "package"), "Guided PKG update must allow Sparkle install/relaunch (returning false silently aborts Stage 2)")
     try check(SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: "application"), "App bundle update must allow Sparkle relaunch")
+    try check(SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: nil), "Nil installation type must allow Sparkle relaunch")
+
+    // Quiet Sparkle relaunch marker freshness bounds.
+    try check(SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: 1000.0, now: 1015.0), "Fresh relaunch marker within TTL must be valid")
+    try check(SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: 1002.0, now: 1000.0), "Tiny clock skew within -5s tolerance must be valid")
+    try check(!SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: 1000.0, now: 1300.0), "Expired relaunch marker beyond TTL must be rejected")
+    try check(!SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: nil, now: 1000.0), "Nil relaunch marker must be rejected")
+    try check(!SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: .nan, now: 1000.0), "NaN relaunch marker must be rejected")
 
     print("[PASS] T2: SparkleUpdatePolicy fail-closed verification, HTTPS enforcement, lock-screen deferral, and PKG relaunch rules verified.")
 }
@@ -193,7 +212,7 @@ private nonisolated func testT3AuditLogRoundTrip(tempDir: URL) throws {
     print("[PASS] T3: SparkleUpdateAuditLog JSONL write & Codable round-trip verified.")
 }
 
-// MARK: - T4: IPC Command Round-Trip
+// MARK: - T4: IPC Command & Reply Round-Trip
 
 private nonisolated func testT4IPCCommand() throws {
     try check(RecognizeMeIPC.Command(rawValue: "checkForUpdates") == .checkForUpdates, "checkForUpdates IPC command rawValue mismatch")
@@ -201,7 +220,60 @@ private nonisolated func testT4IPCCommand() throws {
     let encoded = try JSONEncoder().encode(env)
     let decoded = try JSONDecoder().decode(RecognizeMeIPCEnvelope.self, from: encoded)
     try check(decoded.command == "checkForUpdates", "IPC envelope round-trip mismatch")
-    print("[PASS] T4: RecognizeMeIPC.Command.checkForUpdates envelope round-trip verified.")
+
+    // Live Unix-socket round-trip verifying `.ok`, `.busy`, `.serverError`, and `.connectionFailed`.
+    var tmpl = Array("/tmp/rm-spu-XXXXXX".utf8CString)
+    let createdPath: String? = tmpl.withUnsafeMutableBufferPointer { buf in
+        guard let base = buf.baseAddress, let res = mkdtemp(base) else { return nil }
+        return String(cString: res)
+    }
+    guard let shortDirPath = createdPath else {
+        throw VerificationFailure.assertion("mkdtemp failed for Sparkle IPC test directory")
+    }
+    let shortDir = URL(fileURLWithPath: shortDirPath, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: shortDir) }
+    let socketURL = shortDir.appendingPathComponent("a.sock")
+
+    let missing = RecognizeMeCommandClient.sendSyncDetailed(
+        command: RecognizeMeIPC.Command.checkForUpdates.rawValue,
+        timeoutSeconds: 1.0,
+        socketURL: socketURL
+    )
+    try check(missing == .connectionFailed, "Unbound socket must report .connectionFailed (got \(missing))")
+
+    let mode = Mutex<RecognizeMeIPCServerReply>(.ok)
+    let server = RecognizeMeCommandServer(socketURL: socketURL)
+    let started = server.startWithReply { envelope in
+        guard envelope.command == RecognizeMeIPC.Command.checkForUpdates.rawValue else { return .err }
+        return mode.withLock { $0 }
+    }
+    defer { server.stop() }
+    try check(started, "RecognizeMeCommandServer.startWithReply failed to bind test socket")
+
+    let okRes = RecognizeMeCommandClient.sendSyncDetailed(
+        command: RecognizeMeIPC.Command.checkForUpdates.rawValue,
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    try check(okRes == .ok, "Expected .ok from IPC server, got \(okRes)")
+
+    mode.withLock { $0 = .busy }
+    let busyRes = RecognizeMeCommandClient.sendSyncDetailed(
+        command: RecognizeMeIPC.Command.checkForUpdates.rawValue,
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    try check(busyRes == .busy, "Expected .busy from IPC server, got \(busyRes)")
+
+    mode.withLock { $0 = .err }
+    let errRes = RecognizeMeCommandClient.sendSyncDetailed(
+        command: RecognizeMeIPC.Command.checkForUpdates.rawValue,
+        timeoutSeconds: 1.5,
+        socketURL: socketURL
+    )
+    try check(errRes == .serverError, "Expected .serverError from IPC server, got \(errRes)")
+
+    print("[PASS] T4: RecognizeMeIPC.Command.checkForUpdates envelope & live .ok/.busy/.serverError/.connectionFailed round-trip verified.")
 }
 
 // MARK: - T5: SparkleUpdateController Delegate Behavior & Audit Emission
@@ -212,10 +284,15 @@ private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
     let isLocked = Mutex(true)
     var mirroredEvents: [(String, String)] = []
 
+    let suiteName = "ryo.RecognizeMe.sparkleVerify.\(UUID().uuidString)"
+    let testDefaults = UserDefaults(suiteName: suiteName)!
+    defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
     let controller = SparkleUpdateController(
         auditLogURL: auditURL,
         currentVersion: "1.0.1 (202612022100)",
         isScreenLockedProvider: { isLocked.withLock { $0 } },
+        relaunchMarkerDefaults: testDefaults,
         onAuditEvent: { ev, detail in
             mirroredEvents.append((ev, detail))
         }
@@ -260,13 +337,28 @@ private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
     )
     controller.updater(dummyUpdater, didAbortWithError: noUpdateErr)
 
+    // 5. Guided package relaunch gate & one-shot relaunch marker consumption.
+    try check(
+        controller.updaterShouldRelaunchApplication(dummyUpdater),
+        "updaterShouldRelaunchApplication must return true so Sparkle executes Stage 2/3 installation"
+    )
+    controller.updaterWillRelaunchApplication(dummyUpdater)
+    try check(
+        SparkleUpdateController.consumeFreshSparkleRelaunchMarker(from: testDefaults),
+        "First consumeFreshSparkleRelaunchMarker after updaterWillRelaunchApplication must return true"
+    )
+    try check(
+        !SparkleUpdateController.consumeFreshSparkleRelaunchMarker(from: testDefaults),
+        "Second consumeFreshSparkleRelaunchMarker must be one-shot and return false"
+    )
+
     controller.stop()
 
     let lines = try String(contentsOf: auditURL, encoding: .utf8)
         .split(separator: "\n")
         .map { try JSONDecoder().decode(SparkleUpdateAuditRecord.self, from: Data($0.utf8)) }
 
-    try check(lines.count == 3, "Expected 3 audit lines (deferred + sigAbort + noUpdate), got \(lines.count)")
+    try check(lines.count == 4, "Expected 4 audit lines (deferred + sigAbort + noUpdate + relaunchStarting), got \(lines.count)")
     try check(lines[0].event == "check_deferred_screen_locked" && lines[0].outcome == "deferred", "Line 0 must be deferred")
     try check(
         lines[1].event == "update_aborted"
@@ -275,9 +367,15 @@ private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
         "Line 1 must be failed signature error"
     )
     try check(lines[2].event == "update_aborted" && lines[2].outcome == "info", "Line 2 must be benign info")
-    try check(mirroredEvents.count == 1 && mirroredEvents[0].0 == "sparkle_update_aborted", "Only real failure should mirror to agent-events.jsonl")
+    try check(lines[3].event == "relaunch_starting" && lines[3].outcome == "ok", "Line 3 must be relaunch_starting")
+    try check(
+        mirroredEvents.count == 2
+            && mirroredEvents[0].0 == "sparkle_update_aborted"
+            && mirroredEvents[1].0 == "sparkle_relaunch_starting",
+        "Expected mirrored events for real failure and relaunch_starting (got \(mirroredEvents))"
+    )
 
-    print("[PASS] T5: SparkleUpdateController delegate lock-screen guard, signature-failure audit, and agent-event mirroring verified.")
+    print("[PASS] T5: SparkleUpdateController delegate lock-screen guard, relaunch gate/marker, signature-failure audit, and agent-event mirroring verified.")
 }
 
 // MARK: - Entry Point

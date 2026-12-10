@@ -620,7 +620,7 @@ nonisolated enum RecognizeMeIPC {
     }
 
     /// Sends an authenticated control command and returns a detailed outcome distinguishing
-    /// connection failures from explicit server rejections (`err` / `denied`).
+    /// connection failures from explicit server `busy` / `err` / `denied` replies.
     @discardableResult
     static func sendCommandAndWaitResult(
         _ command: Command,
@@ -813,14 +813,19 @@ nonisolated enum RecognizeMeSettingsStore {
 
     /// Launches `RecognizeMe.app` with optional CLI arguments (e.g. `["--open-setup"]` or `["--background"]`).
     @MainActor
-    static func launchMainApp(arguments: [String] = [], lastReportedPath: String? = nil, completion: (@Sendable (Bool) -> Void)? = nil) {
+    static func launchMainApp(
+        arguments: [String] = [],
+        activates: Bool? = nil,
+        lastReportedPath: String? = nil,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
         guard let appURL = resolveAppBundleURL(lastReportedPath: lastReportedPath) else {
             completion?(false)
             return
         }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.arguments = arguments
-        cfg.activates = !arguments.contains("--background")
+        cfg.activates = activates ?? !arguments.contains("--background")
         NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, _ in
             completion?(app != nil)
         }

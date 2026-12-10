@@ -147,13 +147,18 @@ fi
     }
     # Wait for PackageKit to finish post-script bundle registration & installd TCC reset.
     /bin/sleep 1.8
-    if [ -x "$lsreg" ] && [ -d "$app" ] && [ ! -L "$app" ]; then
-        run_user "$lsreg" -f -R -trusted "$app"
-    fi
-    if [ "$mode" = "background" ]; then
-        run_user /usr/bin/open -g -a "$app" --args --background
-    else
-        run_user /usr/bin/open -a "$app" --args --open-setup
+    if [ -d "$app" ] && [ ! -L "$app" ]; then
+        if [ -x "$lsreg" ]; then
+            run_user "$lsreg" -f -R -trusted "$app"
+        fi
+        # Skip fallback launch if Sparkle Updater.app (or the user) already relaunched RecognizeMe.
+        if ! /usr/bin/pgrep -u "$uid" -x RecognizeMe >/dev/null 2>&1; then
+            if [ "$mode" = "background" ]; then
+                run_user /usr/bin/open -g -a "$app" --args --background
+            else
+                run_user /usr/bin/open -a "$app" --args --open-setup
+            fi
+        fi
     fi
 ' _ "$CONSOLE_UID" "$CONSOLE_USER" "$LSREGISTER" "$APP_PATH" "$LAUNCH_MODE" </dev/null >/dev/null 2>&1 &
 

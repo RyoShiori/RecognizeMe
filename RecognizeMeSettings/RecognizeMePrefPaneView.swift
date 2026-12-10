@@ -594,7 +594,7 @@ private struct PrefPaneFooterView: View {
             Button(L10n.string("pane.footer.checkForUpdatesButton")) {
                 model.checkForUpdates()
             }
-            .disabled(model.isPerformingUninstall)
+            .disabled(model.isPerformingUninstall || model.isCheckingForUpdates)
             .fixedSize()
 
             Button(L10n.string("pane.footer.uninstallButton"), role: .destructive) {

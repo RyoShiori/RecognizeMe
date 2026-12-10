@@ -297,6 +297,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         updater.start(performInitialBackgroundCheck: !options.checkForUpdatesOnLaunch)
 
+        let launchedFromSparkleRelaunch = SparkleUpdateController.consumeFreshSparkleRelaunchMarker()
         let launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
         let hasExplicitLaunchAction = options.checkForUpdatesOnLaunch
             || options.exportLogsUIOnLaunch
@@ -308,7 +309,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             || options.requestCameraAccessOnLaunch
 
         if options.checkForUpdatesOnLaunch {
-            updater.checkForUpdatesFromUser()
+            _ = updater.checkForUpdatesFromUser()
         } else if options.exportLogsUIOnLaunch {
             // Defer save-panel presentation until initial policy & readiness refresh completes
             // so `agent-status.json` is never overwritten with an uninitialized cold-start snapshot.
@@ -345,8 +346,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             await self.performVersionFinalizationIfNeeded(agent: agent)
             if !hasExplicitLaunchAction && !self.options.backgroundOnly && !launchedAsLoginItem {
                 if self.isInitialSetupComplete(agent: agent) {
-                    // Already configured -> open System Settings prefPane (ZERO in-app settings window!).
-                    if !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
+                    // Already configured -> keep Sparkle upgrade relaunches quiet (postinstall already
+                    // reopens System Settings if it was open before the update); otherwise open prefPane.
+                    if !launchedFromSparkleRelaunch, !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
                         self.openSetupWindow(stage: .enrollment)
                     }
                 } else {
@@ -470,8 +472,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         distributedObservers = [settingsObs]
 
-        _ = commandServer.start { [weak self] envelope in
-            guard let self else { return false }
+        _ = commandServer.startWithReply { [weak self] envelope in
+            guard let self else { return .err }
             return await self.handleAuthenticatedIPCEnvelope(envelope)
         }
     }
@@ -484,7 +486,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         distributedObservers.removeAll()
     }
 
-    private func handleAuthenticatedIPCEnvelope(_ envelope: RecognizeMeIPCEnvelope) async -> Bool {
+    private func handleAuthenticatedIPCEnvelope(_ envelope: RecognizeMeIPCEnvelope) async -> RecognizeMeIPCServerReply {
         let raw = envelope.command
         let enabledFlag = envelope.extra["enabled"] == "1"
         let rawUserID = envelope.extra["userID"]
@@ -510,8 +512,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         rawRole: String? = nil,
         source: CameraPermissionRequestSource = .ipc,
         deniedAction: CameraPermissionDeniedAction = .openSetupWindow
-    ) async -> Bool {
-        guard let cmd = RecognizeMeIPC.Command(rawValue: raw), let agent else { return false }
+    ) async -> RecognizeMeIPCServerReply {
+        guard let cmd = RecognizeMeIPC.Command(rawValue: raw), let agent else { return .err }
         switch cmd {
         case .openSetup:
             openSetupWindowForCurrentReadiness()
@@ -542,7 +544,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             }
 
         case .revokeExternalCameraApproval:
-            return await agent.revokeExternalCameraApproval()
+            return await agent.revokeExternalCameraApproval() ? .ok : .err
 
         case .rollbackEvolution:
             if let rawUserID, let uid = UUID(uuidString: rawUserID) {
@@ -565,7 +567,15 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             Task { await agent.refreshReadinessState(forcePublish: true) }
 
         case .checkForUpdates:
-            sparkleUpdater?.checkForUpdatesFromUser()
+            guard let updater = sparkleUpdater else { return .err }
+            switch updater.checkForUpdatesFromUser() {
+            case .dispatched:
+                return .ok
+            case .queuedDuringActiveSession:
+                return .busy
+            case .deferredWhileLocked, .failed:
+                return .err
+            }
 
         case .exportDiagnosticLogs:
             presentDiagnosticExportSavePanel()
@@ -578,7 +588,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 NSApp.terminate(nil)
             }
         }
-        return true
+        return .ok
     }
 
     #if DEBUG

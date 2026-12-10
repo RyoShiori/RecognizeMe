@@ -203,12 +203,26 @@ nonisolated enum SparkleUpdatePolicy {
         return isScreenLocked
     }
 
-    /// Guided `.pkg` updates invoke `Packaging/scripts/postinstall`, which already relaunches
-    /// `/Applications/RecognizeMe.app --background` in the active console session (and restores
-    /// System Settings only when it was already open). Returning `false` for package updates
-    /// prevents Sparkle from double-launching without `--background` and popping unwanted UI.
+    static let sparkleRelaunchMarkerKey = "RecognizeMeSparkleRelaunchAt"
+    static let sparkleRelaunchMarkerTTLSeconds: TimeInterval = 180.0
+
+    /// Returns `true` when a Sparkle relaunch marker timestamp is recent enough to identify the
+    /// immediate post-update relaunch of `RecognizeMe.app` by Sparkle's `Updater.app`.
+    static func isFreshSparkleRelaunchMarker(recordedAt: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let recordedAt, recordedAt.isFinite, now.isFinite else { return false }
+        let delta = now - recordedAt
+        return delta >= -5.0 && delta <= sparkleRelaunchMarkerTTLSeconds
+    }
+
+    /// Sparkle 2 checks `updaterShouldRelaunchApplication(_:)` inside `SPUInstallerDriver`'s
+    /// `mayUpdateAndRestart` gate *before* advancing Stage 1 -> Stage 2/3 installation. Returning
+    /// `false` causes Sparkle to silently abort installation with `error = nil` (no install, no
+    /// restart, no alert). Guided `.pkg` updates MUST return `true` so Sparkle terminates the old
+    /// instance, runs `SUGuidedPackageInstaller`, and relaunches the updated app cleanly while
+    /// `RecognizeMeAppDelegate` + `postinstall` coordinate quiet relaunch without duplicate UI.
     static func shouldSparkleRelaunch(installationType: String?) -> Bool {
-        installationType != "package"
+        _ = installationType
+        return true
     }
 
     static func updateCheckLabel(_ updateCheck: SPUUpdateCheck) -> String {
@@ -264,6 +278,13 @@ nonisolated enum SparkleUpdatePolicy {
     }
 }
 
+nonisolated enum SparkleManualCheckOutcome: Equatable, Sendable {
+    case dispatched
+    case queuedDuringActiveSession
+    case deferredWhileLocked
+    case failed
+}
+
 // MARK: - Sparkle 2 Updater Controller (MainActor, Standard Sparkle UI)
 
 @MainActor
@@ -274,22 +295,29 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
     private let auditLog: SparkleUpdateAuditLog
     private let currentVersion: String
     private let isScreenLockedProvider: @MainActor () -> Bool
+    private let relaunchMarkerDefaults: UserDefaults
     private let onAuditEvent: (@MainActor (String, String) -> Void)?
 
     private var isStarted: Bool = false
+    private var lastStartError: NSError?
+    private var isPresentingStartErrorAlert: Bool = false
     private var activeUpdateInstallationType: String?
     private var pendingDeferredCheckOnUnlock: Bool = false
     private var pendingDeferredReminderOnUnlock: Bool = false
+    private var pendingManualCheckAfterActiveSession: Bool = false
+    private var canCheckForUpdatesObservation: NSKeyValueObservation?
 
     init(
         auditLogURL: URL = RecognizeMeSharedPaths.updateAuditLogFileURL,
         currentVersion: String = RecognizeMeSettingsStore.currentBundleVersionString(),
         isScreenLockedProvider: @escaping @MainActor () -> Bool = { LockScreenSessionMonitor.queryCGSessionIsLocked() },
+        relaunchMarkerDefaults: UserDefaults = .standard,
         onAuditEvent: (@MainActor (String, String) -> Void)? = nil
     ) {
         self.auditLog = SparkleUpdateAuditLog(fileURL: auditLogURL)
         self.currentVersion = currentVersion
         self.isScreenLockedProvider = isScreenLockedProvider
+        self.relaunchMarkerDefaults = relaunchMarkerDefaults
         self.onAuditEvent = onAuditEvent
         super.init()
 
@@ -300,15 +328,44 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         )
     }
 
+    /// Consumes and validates the short-lived marker written by `updaterWillRelaunchApplication(_:)`
+    /// right before Sparkle terminates the old version and relaunches the newly installed bundle.
+    static func consumeFreshSparkleRelaunchMarker(
+        from defaults: UserDefaults = .standard,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> Bool {
+        let recorded = defaults.object(forKey: SparkleUpdatePolicy.sparkleRelaunchMarkerKey) as? Double
+        defaults.removeObject(forKey: SparkleUpdatePolicy.sparkleRelaunchMarkerKey)
+        return SparkleUpdatePolicy.isFreshSparkleRelaunchMarker(recordedAt: recorded, now: now)
+    }
+
     // MARK: - Lifecycle & Public Actions
 
-    func start(performInitialBackgroundCheck: Bool = true) {
-        guard !isStarted, let controller = updaterController else { return }
-        isStarted = true
-
-        controller.startUpdater()
+    @discardableResult
+    func start(performInitialBackgroundCheck: Bool = true) -> Bool {
+        if isStarted { return true }
+        guard let controller = updaterController else { return false }
 
         let updater = controller.updater
+        do {
+            try updater.start()
+        } catch {
+            let nsError = error as NSError
+            lastStartError = nsError
+            recordAudit(
+                event: "updater_start_failed",
+                outcome: "failed",
+                error: nsError,
+                detail: "preservedVersion=\(currentVersion) error=\(nsError.localizedDescription)",
+                mirrorToAgentEvents: true
+            )
+            auditLog.flush()
+            return false
+        }
+
+        isStarted = true
+        lastStartError = nil
+
         let feedDisplay = updater.feedURL?.absoluteString ?? "unconfigured"
         let detail = "feed=\(feedDisplay) autoCheck=\(updater.automaticallyChecksForUpdates) autoDownload=\(updater.automaticallyDownloadsUpdates) intervalSec=\(Int(updater.updateCheckInterval))"
         recordAudit(event: "updater_started", outcome: "ok", detail: detail)
@@ -327,27 +384,111 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
                 updater.checkForUpdatesInBackground()
             }
         }
+        return true
     }
 
-    func checkForUpdatesFromUser() {
-        if !isStarted {
-            start(performInitialBackgroundCheck: false)
+    @discardableResult
+    func checkForUpdatesFromUser() -> SparkleManualCheckOutcome {
+        if isPresentingStartErrorAlert {
+            if !isScreenLockedProvider() {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            return .failed
         }
-        guard let controller = updaterController else { return }
+
+        if !isStarted && !start(performInitialBackgroundCheck: false) {
+            if let controller = updaterController,
+               let startError = lastStartError,
+               !isScreenLockedProvider() {
+                isPresentingStartErrorAlert = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard !self.isScreenLockedProvider() else {
+                        self.isPresentingStartErrorAlert = false
+                        return
+                    }
+                    NSApp.activate(ignoringOtherApps: true)
+                    controller.userDriver.showUpdaterError(startError) { [weak self] in
+                        self?.isPresentingStartErrorAlert = false
+                    }
+                }
+            }
+            return .failed
+        }
+        guard let controller = updaterController else { return .failed }
+
+        if isScreenLockedProvider() {
+            pendingDeferredReminderOnUnlock = true
+            recordAudit(
+                event: "check_deferred_screen_locked",
+                outcome: "deferred",
+                detail: "user_initiated_deferred_until_unlock"
+            )
+            return .deferredWhileLocked
+        }
+
+        let updater = controller.updater
+        if !updater.canCheckForUpdates && updater.sessionInProgress {
+            // A silent background check, download, or schedule probe is already in progress;
+            // queue the manual check and wake up as soon as the cycle ends or `canCheckForUpdates`
+            // returns to `true`.
+            pendingManualCheckAfterActiveSession = true
+            observeCanCheckForUpdatesIfNeeded(for: updater)
+            recordAudit(
+                event: "manual_check_queued_during_active_session",
+                outcome: "info",
+                detail: "waiting_for_active_background_session"
+            )
+            return .queuedDuringActiveSession
+        }
+
         pendingDeferredCheckOnUnlock = false
         pendingDeferredReminderOnUnlock = false
+        pendingManualCheckAfterActiveSession = false
+        canCheckForUpdatesObservation = nil
 
         recordAudit(event: "manual_check_requested", outcome: "info", detail: "user_initiated_from_settings")
 
         // Resident `LSUIElement` agent must activate so Sparkle's standard update window appears in front.
         NSApp.activate(ignoringOtherApps: true)
         controller.checkForUpdates(nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isScreenLockedProvider() else { return }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return .dispatched
     }
 
     func stop() {
+        isPresentingStartErrorAlert = false
         pendingDeferredCheckOnUnlock = false
         pendingDeferredReminderOnUnlock = false
+        pendingManualCheckAfterActiveSession = false
+        canCheckForUpdatesObservation = nil
         auditLog.flush()
+    }
+
+    private func observeCanCheckForUpdatesIfNeeded(for updater: SPUUpdater) {
+        guard canCheckForUpdatesObservation == nil else { return }
+        canCheckForUpdatesObservation = updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, change in
+            guard change.newValue == true else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingManualCheckAfterActiveSession else { return }
+                guard let updater = self.updaterController?.updater, updater.canCheckForUpdates else { return }
+                self.resumePendingManualCheckIfNeeded()
+            }
+        }
+    }
+
+    private func resumePendingManualCheckIfNeeded() {
+        guard pendingManualCheckAfterActiveSession else { return }
+        pendingManualCheckAfterActiveSession = false
+        canCheckForUpdatesObservation = nil
+        if isScreenLockedProvider() {
+            pendingDeferredReminderOnUnlock = true
+        } else {
+            _ = checkForUpdatesFromUser()
+        }
     }
 
     // MARK: - Screen Unlock Deferral Callback (Routed From LockScreenSessionMonitor)
@@ -357,8 +498,7 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         if pendingDeferredReminderOnUnlock {
             pendingDeferredReminderOnUnlock = false
             pendingDeferredCheckOnUnlock = false
-            NSApp.activate(ignoringOtherApps: true)
-            controller.checkForUpdates(nil)
+            _ = checkForUpdatesFromUser()
         } else if pendingDeferredCheckOnUnlock {
             pendingDeferredCheckOnUnlock = false
             if controller.updater.automaticallyChecksForUpdates && !controller.updater.sessionInProgress {
@@ -400,8 +540,12 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
 
         if !handleShowingUpdate {
             pendingDeferredReminderOnUnlock = true
-        } else if state.userInitiated || !isScreenLockedProvider() {
-            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            pendingManualCheckAfterActiveSession = false
+            canCheckForUpdatesObservation = nil
+            if !isScreenLockedProvider() {
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
     }
 
@@ -592,6 +736,7 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
             detail: "installing_verified_update",
             mirrorToAgentEvents: true
         )
+        auditLog.flush()
     }
 
     func updater(
@@ -613,15 +758,19 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
 
     func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
         _ = updater
-        let shouldRelaunch = SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: activeUpdateInstallationType)
-        if !shouldRelaunch {
-            recordAudit(
-                event: "relaunch_delegated_to_postinstall",
-                outcome: "info",
-                detail: "installationType=\(activeUpdateInstallationType ?? "unknown")"
-            )
-        }
-        return shouldRelaunch
+        return SparkleUpdatePolicy.shouldSparkleRelaunch(installationType: activeUpdateInstallationType)
+    }
+
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        _ = updater
+        relaunchMarkerDefaults.set(Date().timeIntervalSince1970, forKey: SparkleUpdatePolicy.sparkleRelaunchMarkerKey)
+        recordAudit(
+            event: "relaunch_starting",
+            outcome: "ok",
+            detail: "installationType=\(activeUpdateInstallationType ?? "unknown")",
+            mirrorToAgentEvents: true
+        )
+        auditLog.flush()
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
@@ -660,6 +809,11 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
                 detail: "check=\(checkLabel)"
             )
         }
+
+        // Invoke synchronously inside `didFinishUpdateCycleFor` (where `sessionInProgress`
+        // is already `false`) so Sparkle skips `scheduleNextUpdateCheckFiringImmediately`
+        // instead of starting a transient status probe before our manual check runs.
+        resumePendingManualCheckIfNeeded()
     }
 
     // MARK: - Audit Emission Helper

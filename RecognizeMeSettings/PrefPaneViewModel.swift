@@ -47,6 +47,7 @@ final class PrefPaneViewModel {
     private(set) var isPerformingUninstall: Bool = false
     private(set) var isRevokingExternalCameraApproval: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
+    private(set) var isCheckingForUpdates: Bool = false
     var pendingConfirmation: PrefPaneConfirmation? = nil
 
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
@@ -58,6 +59,7 @@ final class PrefPaneViewModel {
     @ObservationIgnored private var isRefreshing: Bool = false
     @ObservationIgnored private var needsFollowUpRefresh: Bool = false
     @ObservationIgnored private var lastManifestAppPath: String? = nil
+    @ObservationIgnored private var updateCheckGeneration: UInt64 = 0
 
     init() {
         self.lastManifestAppPath = status?.appBundlePath
@@ -301,7 +303,7 @@ final class PrefPaneViewModel {
     }
 
     var appVersionDisplay: String {
-        if let v = status?.appVersion, !v.isEmpty {
+        if isAgentProcessAlive, let v = status?.appVersion, !v.isEmpty {
             return v
         }
         return RecognizeMeSettingsStore.currentBundleVersionString(bundle: Bundle(for: RecognizeMePrefPane.self))
@@ -381,6 +383,8 @@ final class PrefPaneViewModel {
         }
         followUpTasks.removeAll()
         isExportingDiagnostics = false
+        updateCheckGeneration &+= 1
+        isCheckingForUpdates = false
     }
 
     /// Coalesced off-main disk refresh that updates `@Observable` properties only while the pane
@@ -573,20 +577,108 @@ final class PrefPaneViewModel {
     }
 
     func checkForUpdates() {
+        guard !isPerformingUninstall, !isCheckingForUpdates else { return }
         statusBannerMessage = nil
-        if RecognizeMeSettingsStore.isMainAppRunning() {
-            RecognizeMeIPC.postCommand(.checkForUpdates)
-        } else {
-            RecognizeMeSettingsStore.launchMainApp(
-                arguments: ["--background", "--check-for-updates"],
-                lastReportedPath: status?.appBundlePath
-            ) { [weak self] ok in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isActive else { return }
-                    if !ok {
-                        self.statusBannerMessage = L10n.string("pane.banner.appNotFound")
+        isCheckingForUpdates = true
+        updateCheckGeneration &+= 1
+        let generation = updateCheckGeneration
+
+        guard RecognizeMeSettingsStore.isMainAppRunning() else {
+            launchAppForUpdateCheck(generation: generation)
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Retry briefly on fast `.connectionFailed` (e.g., resident agent just launched and
+            // is still binding `agent.sock`), bounded by a total retry budget so a wedged agent
+            // fails promptly instead of holding the button disabled across multiple read timeouts.
+            let retryDeadline = ContinuousClock.now + .milliseconds(2200)
+            retryLoop: for attempt in 0..<6 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                guard !Task.isCancelled, self.updateCheckGeneration == generation else { return }
+                guard RecognizeMeSettingsStore.isMainAppRunning() else {
+                    self.launchAppForUpdateCheck(generation: generation)
+                    return
+                }
+                let result = await RecognizeMeIPC.sendCommandAndWaitResult(
+                    .checkForUpdates,
+                    timeoutSeconds: 2.5
+                )
+                guard !Task.isCancelled, self.updateCheckGeneration == generation else { return }
+                switch result {
+                case .ok:
+                    self.finishUpdateCheck(generation: generation, banner: nil)
+                    return
+                case .busy:
+                    self.finishUpdateCheck(
+                        generation: generation,
+                        banner: L10n.string("pane.banner.updateCheckInProgress")
+                    )
+                    return
+                case .serverError, .denied:
+                    self.finishUpdateCheck(
+                        generation: generation,
+                        banner: L10n.string("pane.banner.updateCheckFailed")
+                    )
+                    return
+                case .connectionFailed:
+                    if ContinuousClock.now >= retryDeadline {
+                        break retryLoop
                     }
                 }
+            }
+
+            guard RecognizeMeSettingsStore.isMainAppRunning() else {
+                self.launchAppForUpdateCheck(generation: generation)
+                return
+            }
+            self.finishUpdateCheck(
+                generation: generation,
+                banner: L10n.string("pane.banner.updateCheckFailed")
+            )
+        }
+        trackFollowUpTask(task)
+    }
+
+    private func finishUpdateCheck(generation: UInt64, banner: String?) {
+        guard updateCheckGeneration == generation else { return }
+        isCheckingForUpdates = false
+        if isActive {
+            statusBannerMessage = banner
+        }
+    }
+
+    private func launchAppForUpdateCheck(generation: UInt64) {
+        guard updateCheckGeneration == generation else { return }
+        guard isActive else {
+            finishUpdateCheck(generation: generation, banner: nil)
+            return
+        }
+        RecognizeMeSettingsStore.launchMainApp(
+            arguments: ["--background", "--check-for-updates"],
+            activates: true,
+            lastReportedPath: status?.appBundlePath
+        ) { [weak self] ok in
+            Task { @MainActor [weak self] in
+                guard let self, self.updateCheckGeneration == generation else { return }
+                if !ok {
+                    self.finishUpdateCheck(
+                        generation: generation,
+                        banner: L10n.string("pane.banner.appNotFound")
+                    )
+                    return
+                }
+                self.finishUpdateCheck(generation: generation, banner: nil)
+                guard self.isActive else { return }
+                let refreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled, let self, self.isActive else { return }
+                    self.refreshNow()
+                }
+                self.trackFollowUpTask(refreshTask)
             }
         }
     }
@@ -730,7 +822,7 @@ final class PrefPaneViewModel {
                     self.statusBannerMessage = nil
                     self.refreshNow()
                     return
-                case .serverError, .denied:
+                case .busy, .serverError, .denied:
                     if self.isActive {
                         self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
                     }

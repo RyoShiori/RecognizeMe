@@ -166,12 +166,27 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
 
 // MARK: - Authenticated Command Server (Owned by `RecognizeMe.app`)
 
+nonisolated enum RecognizeMeIPCServerReply: Sendable {
+    case ok
+    case busy
+    case err
+
+    var wireLine: String {
+        switch self {
+        case .ok: return "ok\n"
+        case .busy: return "busy\n"
+        case .err: return "err\n"
+        }
+    }
+}
+
 nonisolated final class RecognizeMeCommandServer: Sendable {
     typealias CommandHandler = @Sendable (RecognizeMeIPCEnvelope) async -> Bool
+    typealias CommandReplyHandler = @Sendable (RecognizeMeIPCEnvelope) async -> RecognizeMeIPCServerReply
 
     private struct ServerState: @unchecked Sendable {
         var acceptSource: DispatchSourceRead?
-        var handler: CommandHandler?
+        var handler: CommandReplyHandler?
     }
 
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "CommandIPC")
@@ -192,6 +207,13 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
 
     @discardableResult
     func start(handler: @escaping CommandHandler) -> Bool {
+        startWithReply { envelope in
+            await handler(envelope) ? .ok : .err
+        }
+    }
+
+    @discardableResult
+    func startWithReply(handler: @escaping CommandReplyHandler) -> Bool {
         stop()
 
         let dir = socketURL.deletingLastPathComponent()
@@ -334,7 +356,7 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
     private static func handleClient(
         clientFD: Int32,
         replyQueue: DispatchQueue,
-        handler: CommandHandler?
+        handler: CommandReplyHandler?
     ) {
         guard RecognizeMeIPCPeerVerifier.isAuthorizedPeer(clientFD: clientFD) else {
             Self.writeReply("denied\n", to: clientFD)
@@ -351,9 +373,9 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
         }
 
         Task.detached(priority: .userInitiated) {
-            let ok = await handler(envelope)
+            let reply = await handler(envelope)
             replyQueue.async {
-                Self.writeReply(ok ? "ok\n" : "err\n", to: clientFD)
+                Self.writeReply(reply.wireLine, to: clientFD)
                 close(clientFD)
             }
         }
@@ -402,6 +424,7 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
 
 nonisolated enum RecognizeMeIPCResult: Equatable, Sendable {
     case ok
+    case busy
     case connectionFailed
     case serverError
     case denied
@@ -417,7 +440,7 @@ nonisolated enum RecognizeMeIPCResult: Equatable, Sendable {
 
 nonisolated enum RecognizeMeCommandClient {
     /// Sends a command synchronously over the local authenticated Unix socket and distinguishes
-    /// transient transport/connection failures from explicit server `err` / `denied` replies.
+    /// transient transport/connection failures from explicit server `busy` / `err` / `denied` replies.
     @discardableResult
     static func sendSyncDetailed(
         command: String,
@@ -439,6 +462,10 @@ nonisolated enum RecognizeMeCommandClient {
         guard fd >= 0 else { return .connectionFailed }
         defer { close(fd) }
 
+        let fdFlags = fcntl(fd, F_GETFD, 0)
+        if fdFlags >= 0 {
+            _ = fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC)
+        }
         RecognizeMeCommandSocket.configureTimeouts(fd: fd, seconds: timeoutSeconds)
 
         var mutableAddr = addr
@@ -465,22 +492,30 @@ nonisolated enum RecognizeMeCommandClient {
         }
         guard wroteAll else { return .connectionFailed }
 
-        var replyBuf = [UInt8](repeating: 0, count: 16)
-        var n: Int = -1
-        while true {
-            n = read(fd, &replyBuf, replyBuf.count)
-            if n < 0 && errno == EINTR { continue }
-            break
+        var replyData = Data()
+        var chunk = [UInt8](repeating: 0, count: 16)
+        while replyData.count < 16 {
+            let n = read(fd, &chunk, 16 - replyData.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            replyData.append(contentsOf: chunk[0..<n])
+            if replyData.contains(0x0A) { break }
         }
-        guard n > 0 else { return .connectionFailed }
-        let reply = String(decoding: replyBuf[0..<n], as: UTF8.self)
-        if reply.hasPrefix("ok") {
+        guard !replyData.isEmpty else { return .connectionFailed }
+        let lineBytes = replyData.firstIndex(of: 0x0A).map { replyData[..<$0] } ?? replyData[...]
+        switch String(decoding: lineBytes, as: UTF8.self) {
+        case "ok":
             return .ok
-        }
-        if reply.hasPrefix("denied") {
+        case "busy":
+            return .busy
+        case "denied":
             return .denied
+        default:
+            return .serverError
         }
-        return .serverError
     }
 
     /// Sends a command synchronously over the local authenticated Unix socket and waits for the server's reply.
