@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # RecognizeMe Unified PKG Builder
 #
-# Builds BOTH `RecognizeMe.app` and `RecognizeMe.prefPane` in Release mode, verifies strict
-# version parity and signing consistency, attaches bilingual (zh-Hans / en) Light & Dark
-# installer UI resources (Welcome, ReadMe, Component Licenses, Conclusion, Retina watermarks),
-# and produces a single unified macOS installer package:
-#   - `/Applications/RecognizeMe.app`
-#   - `/Library/PreferencePanes/RecognizeMe.prefPane`
+# Builds `RecognizeMe.app`, `RecognizeMe.prefPane`, and `RecognizeMe Settings.app` in Release mode,
+# verifies strict 3-way version parity and signing consistency, attaches bilingual (zh-Hans / en)
+# Light & Dark installer UI resources (Welcome, ReadMe, Component Licenses, Conclusion, Retina watermarks),
+# and produces a single customizable macOS installer package:
+#   - `/Applications/RecognizeMe.app` (required core agent)
+#   - `/Library/PreferencePanes/RecognizeMe.prefPane` (Host A — selected by default)
+#   - `/Applications/RecognizeMe Settings.app` (Host B — optional via Customize)
 #
 # Usage:
 #   bash Packaging/build_pkg.sh [options]
@@ -37,7 +38,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 STAGE="all"
@@ -209,13 +210,16 @@ fi
 DERIVED_DATA="$BUILD_ROOT/DerivedData"
 STAGE_APP="$BUILD_ROOT/stage_app"
 STAGE_PREFPANE="$BUILD_ROOT/stage_prefpane"
+STAGE_SETTINGS_APP="$BUILD_ROOT/stage_settings_app"
 STAGE_RESOURCES="$BUILD_ROOT/installer_resources"
-SCRIPTS_PRE="$BUILD_ROOT/scripts_pre"
-SCRIPTS_POST="$BUILD_ROOT/scripts_post"
+SCRIPTS_APP="$BUILD_ROOT/scripts_app"
+SCRIPTS_PREFPANE="$BUILD_ROOT/scripts_prefpane"
+SCRIPTS_SETTINGS_APP="$BUILD_ROOT/scripts_settings_app"
 COMP_DIR="$BUILD_ROOT/components"
 
 APP_SRC="$DERIVED_DATA/Build/Products/Release/RecognizeMe.app"
 PREFPANE_SRC="$DERIVED_DATA/Build/Products/Release/RecognizeMe.prefPane"
+SETTINGS_APP_SRC="$DERIVED_DATA/Build/Products/Release/RecognizeMe Settings.app"
 
 # Default build number uses local timestamp (YYYYMMDDHHMM) so every PKG cleanly triggers
 # upgrade detection & SMAppService finalization without colliding on identical CFBundleVersion.
@@ -252,13 +256,17 @@ APP_MIN_OS=""
 APP_ICON_NAME=""
 PANE_SHORT_VER=""
 PANE_BUILD_VER=""
+SETTINGS_APP_SHORT_VER=""
+SETTINGS_APP_BUILD_VER=""
+SETTINGS_APP_ICON_NAME=""
 ACTIVE_SIGN_LABEL=""
 FINAL_PKG=""
 
 verify_bundle_metadata() {
     local app_bundle="$1"
     local prefpane_bundle="$2"
-    local enforce_requested_version="${3:-0}"
+    local settings_app_bundle="$3"
+    local enforce_requested_version="${4:-0}"
 
     if [ ! -d "$app_bundle" ]; then
         echo "ERROR: RecognizeMe.app not found at $app_bundle" >&2
@@ -266,6 +274,10 @@ verify_bundle_metadata() {
     fi
     if [ ! -d "$prefpane_bundle" ]; then
         echo "ERROR: RecognizeMe.prefPane not found at $prefpane_bundle" >&2
+        exit 1
+    fi
+    if [ ! -d "$settings_app_bundle" ]; then
+        echo "ERROR: RecognizeMe Settings.app not found at $settings_app_bundle" >&2
         exit 1
     fi
 
@@ -304,14 +316,24 @@ verify_bundle_metadata() {
 
     PANE_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$prefpane_bundle/Contents/Info.plist")
     PANE_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$prefpane_bundle/Contents/Info.plist")
+    SETTINGS_APP_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$settings_app_bundle/Contents/Info.plist")
+    SETTINGS_APP_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$settings_app_bundle/Contents/Info.plist")
+    SETTINGS_APP_ICON_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$settings_app_bundle/Contents/Info.plist" 2>/dev/null || true)
+
     local pane_pkg_type pane_principal pane_icon pane_label
     pane_pkg_type=$(/usr/libexec/PlistBuddy -c "Print :CFBundlePackageType" "$prefpane_bundle/Contents/Info.plist")
     pane_principal=$(/usr/libexec/PlistBuddy -c "Print :NSPrincipalClass" "$prefpane_bundle/Contents/Info.plist")
     pane_icon=$(/usr/libexec/PlistBuddy -c "Print :NSPrefPaneIconFile" "$prefpane_bundle/Contents/Info.plist")
     pane_label=$(/usr/libexec/PlistBuddy -c "Print :NSPrefPaneIconLabel" "$prefpane_bundle/Contents/Info.plist")
 
-    if [ "$APP_SHORT_VER" != "$PANE_SHORT_VER" ] || [ "$APP_BUILD_VER" != "$PANE_BUILD_VER" ]; then
-        echo "ERROR: Version mismatch! App=${APP_SHORT_VER}(${APP_BUILD_VER}) vs PrefPane=${PANE_SHORT_VER}(${PANE_BUILD_VER})" >&2
+    local settings_app_id settings_app_pkg_type settings_app_min_os
+    settings_app_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$settings_app_bundle/Contents/Info.plist")
+    settings_app_pkg_type=$(/usr/libexec/PlistBuddy -c "Print :CFBundlePackageType" "$settings_app_bundle/Contents/Info.plist")
+    settings_app_min_os=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$settings_app_bundle/Contents/Info.plist")
+
+    if [ "$APP_SHORT_VER" != "$PANE_SHORT_VER" ] || [ "$APP_BUILD_VER" != "$PANE_BUILD_VER" ] \
+       || [ "$APP_SHORT_VER" != "$SETTINGS_APP_SHORT_VER" ] || [ "$APP_BUILD_VER" != "$SETTINGS_APP_BUILD_VER" ]; then
+        echo "ERROR: Version mismatch! App=${APP_SHORT_VER}(${APP_BUILD_VER}) vs PrefPane=${PANE_SHORT_VER}(${PANE_BUILD_VER}) vs SettingsApp=${SETTINGS_APP_SHORT_VER}(${SETTINGS_APP_BUILD_VER})" >&2
         exit 1
     fi
     if [ "$enforce_requested_version" -eq 1 ]; then
@@ -341,7 +363,28 @@ verify_bundle_metadata() {
         echo "ERROR: NSMainNibFile must NOT be present in RecognizeMe.prefPane/Contents/Info.plist" >&2
         exit 1
     fi
-    echo "    Version parity OK: ${APP_SHORT_VER} (${APP_BUILD_VER}) | minOS=${APP_MIN_OS} | BNDL | ${pane_principal} | ${pane_icon} | ${pane_label}"
+    if [ "$settings_app_id" != "ryo.RecognizeMe.settingsApp" ] || [ "$settings_app_pkg_type" != "APPL" ] || [ "$settings_app_min_os" != "$APP_MIN_OS" ]; then
+        echo "ERROR: Invalid RecognizeMe Settings.app Info.plist keys: id=$settings_app_id type=$settings_app_pkg_type minOS=$settings_app_min_os" >&2
+        exit 1
+    fi
+    if [ -z "$SETTINGS_APP_ICON_NAME" ]; then
+        echo "ERROR: CFBundleIconName missing from RecognizeMe Settings.app/Contents/Info.plist" >&2
+        exit 1
+    fi
+    if /usr/libexec/PlistBuddy -c "Print :LSUIElement" "$settings_app_bundle/Contents/Info.plist" >/dev/null 2>&1; then
+        echo "ERROR: LSUIElement must NOT be set on standalone RecognizeMe Settings.app" >&2
+        exit 1
+    fi
+    if /usr/libexec/PlistBuddy -c "Print :SUFeedURL" "$settings_app_bundle/Contents/Info.plist" >/dev/null 2>&1 \
+       || [ -d "$settings_app_bundle/Contents/Frameworks/Sparkle.framework" ]; then
+        echo "ERROR: RecognizeMe Settings.app must delegate updates to RecognizeMe.app and never embed Sparkle" >&2
+        exit 1
+    fi
+    if /usr/libexec/PlistBuddy -c "Print :NSCameraUsageDescription" "$settings_app_bundle/Contents/Info.plist" >/dev/null 2>&1; then
+        echo "ERROR: RecognizeMe Settings.app must NOT declare NSCameraUsageDescription (camera access belongs exclusively to RecognizeMe.app)" >&2
+        exit 1
+    fi
+    echo "    3-way version parity OK: ${APP_SHORT_VER} (${APP_BUILD_VER}) | minOS=${APP_MIN_OS} | BNDL:${pane_principal} | APPL:${settings_app_id}"
 }
 
 resolve_final_pkg_path() {
@@ -380,13 +423,26 @@ run_xcodebuild() {
     fi
 }
 
+validate_install_scripts() {
+    local comp hook script
+    for comp in app prefpane settingsapp; do
+        for hook in preinstall postinstall; do
+            script="$PACKAGING_DIR/scripts/$comp/$hook"
+            if [ ! -f "$script" ]; then
+                echo "ERROR: Missing installer script: $script" >&2
+                exit 1
+            fi
+            bash -n "$script"
+        done
+    done
+}
+
 stage_build() {
     # Validate install script syntax & pinned AntiSpoofLiveness model SHA-256 upfront before compiling.
-    bash -n "$PACKAGING_DIR/scripts/preinstall"
-    bash -n "$PACKAGING_DIR/scripts/postinstall"
+    validate_install_scripts
     bash "$PACKAGING_DIR/verify_antispoof_model.sh"
 
-    mkdir -p "$DERIVED_DATA" "$STAGE_APP" "$STAGE_PREFPANE"
+    mkdir -p "$DERIVED_DATA" "$STAGE_APP" "$STAGE_PREFPANE" "$STAGE_SETTINGS_APP"
 
     XCODEBUILD_ARGS=(
       "CURRENT_PROJECT_VERSION=$BUILD_NUM"
@@ -402,25 +458,28 @@ stage_build() {
         )
     fi
 
-    echo "==> [1/6] Building Release RecognizeMe.app & RecognizeMe.prefPane (version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
-    # RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while
-    # RecognizeMeSettings does not link Sparkle and retains arm64 + arm64e pointer authentication.
+    echo "==> [1/6] Building Release RecognizeMe.app, RecognizeMe.prefPane, & RecognizeMe Settings.app (version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
+    # RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while both
+    # settings hosts link only Apple system frameworks and retain arm64 + arm64e pointer authentication.
     run_xcodebuild RecognizeMe "arm64"
     run_xcodebuild RecognizeMeSettings "arm64 arm64e"
+    run_xcodebuild RecognizeMeSettingsApp "arm64 arm64e"
 
-    echo "==> [2/6] Verifying version parity, minimum OS, compiled localizations, & required prefPane Info.plist keys..."
-    verify_bundle_metadata "$APP_SRC" "$PREFPANE_SRC" 1
+    echo "==> [2/6] Verifying 3-way version parity, minimum OS, compiled localizations, & required bundle Info.plist keys..."
+    verify_bundle_metadata "$APP_SRC" "$PREFPANE_SRC" "$SETTINGS_APP_SRC" 1
     python3 "$ROOT/Tools/verify_localization.py" \
       --skip-source-checks \
       --verify-bundle "$APP_SRC" \
       --verify-bundle "$PREFPANE_SRC" \
+      --verify-bundle "$SETTINGS_APP_SRC" \
       --runtime-check
 
     # Stage clean copies (strip Finder info / resource-fork detritus so strict codesign & notarization always pass)
-    rm -rf "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane"
+    rm -rf "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
     ditto --norsrc --noextattr "$APP_SRC" "$STAGE_APP/RecognizeMe.app"
     ditto --norsrc --noextattr "$PREFPANE_SRC" "$STAGE_PREFPANE/RecognizeMe.prefPane"
-    xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane"
+    ditto --norsrc --noextattr "$SETTINGS_APP_SRC" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
+    xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
     echo "    Staged clean bundles under $BUILD_ROOT"
 }
 
@@ -463,11 +522,11 @@ sign_sparkle_framework() {
 
 stage_sign() {
     echo "==> [3/6] Code signing check & TCC/Keychain identity consistency guard..."
-    if [ ! -d "$STAGE_APP/RecognizeMe.app" ] || [ ! -d "$STAGE_PREFPANE/RecognizeMe.prefPane" ]; then
-        echo "ERROR: Staged bundles not found under $STAGE_APP / $STAGE_PREFPANE. Run --stage build first." >&2
+    if [ ! -d "$STAGE_APP/RecognizeMe.app" ] || [ ! -d "$STAGE_PREFPANE/RecognizeMe.prefPane" ] || [ ! -d "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" ]; then
+        echo "ERROR: Staged bundles not found under $STAGE_APP / $STAGE_PREFPANE / $STAGE_SETTINGS_APP. Run --stage build first." >&2
         exit 1
     fi
-    xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane"
+    xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
 
     CODESIGN_KEYCHAIN_ARGS=()
     if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
@@ -483,6 +542,7 @@ stage_sign() {
     # whenever an embedded provisioning profile is present (or supplied via `DEVELOPER_ID_PROVISIONING_PROFILE`);
     # otherwise use `RecognizeMe.entitlements` so `amfid` never rejects unprofiled builds.
     local app_entitlements="$ROOT/RecognizeMe/RecognizeMe.entitlements"
+    local settings_app_entitlements="$ROOT/RecognizeMeSettingsApp/RecognizeMeSettingsApp.entitlements"
     if [ -n "${DEVELOPER_ID_PROVISIONING_PROFILE:-}" ]; then
         if [ ! -f "$DEVELOPER_ID_PROVISIONING_PROFILE" ]; then
             echo "ERROR: DEVELOPER_ID_PROVISIONING_PROFILE not found: $DEVELOPER_ID_PROVISIONING_PROFILE" >&2
@@ -518,7 +578,7 @@ PY_ENT
     ACTIVE_SIGN_LABEL=""
     if [ -n "${DEVELOPER_ID_APP:-}" ]; then
         ACTIVE_SIGN_LABEL="$DEVELOPER_ID_APP"
-        echo "    Signing Sparkle.framework and bundles with Developer ID Application: $DEVELOPER_ID_APP"
+        echo "    Signing Sparkle.framework and all 3 bundles with Developer ID Application: $DEVELOPER_ID_APP"
         sign_sparkle_framework "$DEVELOPER_ID_APP" "developer-id"
         codesign --force --options runtime --timestamp \
           ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} \
@@ -529,6 +589,11 @@ PY_ENT
           ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} \
           --sign "$DEVELOPER_ID_APP" \
           "$STAGE_PREFPANE/RecognizeMe.prefPane"
+        codesign --force --options runtime --timestamp \
+          ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} \
+          --entitlements "$settings_app_entitlements" \
+          --sign "$DEVELOPER_ID_APP" \
+          "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
     else
         local local_sign_id
         local_sign_id="$({ codesign -dvv "$inspect_app_path" 2>&1 || true; } | awk -F= '!f && /^Authority=Apple Development:/ {print $2; f=1}')"
@@ -543,6 +608,10 @@ PY_ENT
             codesign --force --options runtime \
               --sign "$local_sign_id" \
               "$STAGE_PREFPANE/RecognizeMe.prefPane"
+            codesign --force --options runtime \
+              --entitlements "$settings_app_entitlements" \
+              --sign "$local_sign_id" \
+              "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
         elif [ "$ALLOW_ADHOC" -eq 1 ]; then
             ACTIVE_SIGN_LABEL="ad-hoc (--allow-adhoc)"
             echo "    WARNING: Falling back to ad-hoc signing (--allow-adhoc). Camera/Accessibility TCC & Keychain ACLs may need re-granting."
@@ -552,6 +621,9 @@ PY_ENT
               "$STAGE_APP/RecognizeMe.app"
             codesign --force --sign - \
               "$STAGE_PREFPANE/RecognizeMe.prefPane"
+            codesign --force --sign - \
+              --entitlements "$settings_app_entitlements" \
+              "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
         else
             echo "ERROR: No stable signing identity found (neither DEVELOPER_ID_APP nor Apple Development)." >&2
             echo "       Refusing silent fallback to ad-hoc signing because it invalidates macOS TCC permissions and Keychain ACLs." >&2
@@ -565,34 +637,46 @@ PY_ENT
     codesign --verify --strict "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
     codesign --verify --strict "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app"
     codesign --verify --deep --strict "$STAGE_PREFPANE/RecognizeMe.prefPane"
+    codesign --verify --deep --strict "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
 
     if [ "$ACTIVE_SIGN_LABEL" != "ad-hoc (--allow-adhoc)" ]; then
-        local app_team_id sparkle_team_id
+        local app_team_id sparkle_team_id pane_team_id settings_app_team_id
         app_team_id="$(codesign -dvv "$STAGE_APP/RecognizeMe.app" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
         sparkle_team_id="$(codesign -dvv "$STAGE_APP/RecognizeMe.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
-        if [ -z "$app_team_id" ] || [ "$app_team_id" = "not set" ] || [ "$app_team_id" != "$sparkle_team_id" ]; then
-            echo "ERROR: Team ID mismatch between RecognizeMe.app ($app_team_id) and Sparkle Autoupdate ($sparkle_team_id)." >&2
+        pane_team_id="$(codesign -dvv "$STAGE_PREFPANE/RecognizeMe.prefPane" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
+        settings_app_team_id="$(codesign -dvv "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
+        if [ -z "$app_team_id" ] || [ "$app_team_id" = "not set" ] \
+           || [ "$app_team_id" != "$sparkle_team_id" ] \
+           || [ "$app_team_id" != "$pane_team_id" ] \
+           || [ "$app_team_id" != "$settings_app_team_id" ]; then
+            echo "ERROR: Team ID mismatch! App=$app_team_id Sparkle=$sparkle_team_id PrefPane=$pane_team_id SettingsApp=$settings_app_team_id" >&2
             exit 1
         fi
-        echo "    Sparkle Team ID parity OK: $app_team_id"
+        echo "    Team ID parity OK across App, Sparkle, PrefPane, and SettingsApp: $app_team_id"
     fi
 }
 
 stage_package() {
-    bash -n "$PACKAGING_DIR/scripts/preinstall"
-    bash -n "$PACKAGING_DIR/scripts/postinstall"
+    validate_install_scripts
 
     if [ -z "$APP_SHORT_VER" ] || [ -z "$APP_BUILD_VER" ] || [ -z "$APP_MIN_OS" ]; then
-        verify_bundle_metadata "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" 0
+        verify_bundle_metadata "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" 0
     fi
 
-    mkdir -p "$STAGE_RESOURCES" "$SCRIPTS_PRE" "$SCRIPTS_POST" "$COMP_DIR" "$OUT_DIR"
+    mkdir -p "$STAGE_RESOURCES" "$SCRIPTS_APP" "$SCRIPTS_PREFPANE" "$SCRIPTS_SETTINGS_APP" "$COMP_DIR" "$OUT_DIR"
 
     echo "==> [4/6] Building non-relocatable component packages via pkgbuild (--compression latest)..."
-    cp "$PACKAGING_DIR/scripts/preinstall" "$SCRIPTS_PRE/preinstall"
-    chmod 755 "$SCRIPTS_PRE/preinstall"
-    cp "$PACKAGING_DIR/scripts/postinstall" "$SCRIPTS_POST/postinstall"
-    chmod 755 "$SCRIPTS_POST/postinstall"
+    cp "$PACKAGING_DIR/scripts/app/preinstall" "$SCRIPTS_APP/preinstall"
+    cp "$PACKAGING_DIR/scripts/app/postinstall" "$SCRIPTS_APP/postinstall"
+    chmod 755 "$SCRIPTS_APP/preinstall" "$SCRIPTS_APP/postinstall"
+
+    cp "$PACKAGING_DIR/scripts/prefpane/preinstall" "$SCRIPTS_PREFPANE/preinstall"
+    cp "$PACKAGING_DIR/scripts/prefpane/postinstall" "$SCRIPTS_PREFPANE/postinstall"
+    chmod 755 "$SCRIPTS_PREFPANE/preinstall" "$SCRIPTS_PREFPANE/postinstall"
+
+    cp "$PACKAGING_DIR/scripts/settingsapp/preinstall" "$SCRIPTS_SETTINGS_APP/preinstall"
+    cp "$PACKAGING_DIR/scripts/settingsapp/postinstall" "$SCRIPTS_SETTINGS_APP/postinstall"
+    chmod 755 "$SCRIPTS_SETTINGS_APP/preinstall" "$SCRIPTS_SETTINGS_APP/postinstall"
 
     # Explicit non-relocatable component plists so macOS Installer NEVER redirects bundles into DerivedData!
     cat > "$COMP_DIR/app-components.plist" <<'EOF_APP_PLIST'
@@ -637,10 +721,31 @@ EOF_APP_PLIST
 </plist>
 EOF_PANE_PLIST
 
+    cat > "$COMP_DIR/settingsapp-components.plist" <<'EOF_SETTINGS_APP_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>BundleHasStrictIdentifier</key>
+		<true/>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<true/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+		<key>RootRelativeBundlePath</key>
+		<string>RecognizeMe Settings.app</string>
+	</dict>
+</array>
+</plist>
+EOF_SETTINGS_APP_PLIST
+
     pkgbuild \
       --root "$STAGE_APP" \
       --component-plist "$COMP_DIR/app-components.plist" \
-      --scripts "$SCRIPTS_PRE" \
+      --scripts "$SCRIPTS_APP" \
       --compression latest \
       --min-os-version "$APP_MIN_OS" \
       --identifier "ryo.RecognizeMe.pkg.app" \
@@ -651,13 +756,24 @@ EOF_PANE_PLIST
     pkgbuild \
       --root "$STAGE_PREFPANE" \
       --component-plist "$COMP_DIR/prefpane-components.plist" \
-      --scripts "$SCRIPTS_POST" \
+      --scripts "$SCRIPTS_PREFPANE" \
       --compression latest \
       --min-os-version "$APP_MIN_OS" \
       --identifier "ryo.RecognizeMe.pkg.prefpane" \
       --version "${PANE_SHORT_VER}.${PANE_BUILD_VER}" \
       --install-location "/Library/PreferencePanes" \
       "$COMP_DIR/RecognizeMePrefPane.pkg"
+
+    pkgbuild \
+      --root "$STAGE_SETTINGS_APP" \
+      --component-plist "$COMP_DIR/settingsapp-components.plist" \
+      --scripts "$SCRIPTS_SETTINGS_APP" \
+      --compression latest \
+      --min-os-version "$APP_MIN_OS" \
+      --identifier "ryo.RecognizeMe.pkg.settingsapp" \
+      --version "${SETTINGS_APP_SHORT_VER}.${SETTINGS_APP_BUILD_VER}" \
+      --install-location "/Applications" \
+      "$COMP_DIR/RecognizeMeSettingsApp.pkg"
 
     echo "==> [5/6] Staging bilingual installer resources & assembling unified PKG via productbuild..."
     rm -rf "$STAGE_RESOURCES/en.lproj" "$STAGE_RESOURCES/zh-Hans.lproj"
@@ -782,12 +898,14 @@ stage_verify() {
 
     local expanded_app="$expand_dir/RecognizeMeApp.pkg/Payload/RecognizeMe.app"
     local expanded_prefpane="$expand_dir/RecognizeMePrefPane.pkg/Payload/RecognizeMe.prefPane"
+    local expanded_settings_app="$expand_dir/RecognizeMeSettingsApp.pkg/Payload/RecognizeMe Settings.app"
 
-    verify_bundle_metadata "$expanded_app" "$expanded_prefpane" 0
+    verify_bundle_metadata "$expanded_app" "$expanded_prefpane" "$expanded_settings_app" 0
     python3 "$ROOT/Tools/verify_localization.py" \
       --skip-source-checks \
       --verify-bundle "$expanded_app" \
       --verify-bundle "$expanded_prefpane" \
+      --verify-bundle "$expanded_settings_app" \
       --runtime-check
 
     test -d "$expanded_app"
@@ -806,15 +924,44 @@ stage_verify() {
     test -f "$expanded_app/Contents/Resources/Models/LICENSE.md"
     test ! -e "$expanded_app/Contents/Resources/AntiSpoofLiveness_fp32.mlmodelc"
     test ! -e "$expanded_app/Contents/Resources/AntiSpoofLiveness_fp32.mlpackage"
+
     test -d "$expanded_prefpane"
     test -f "$expanded_prefpane/Contents/Resources/manifest.json"
-    test -x "$expand_dir/RecognizeMeApp.pkg/Scripts/preinstall"
-    test -x "$expand_dir/RecognizeMePrefPane.pkg/Scripts/postinstall"
     test -f "$expanded_prefpane/Contents/Resources/RecognizeMePrefPane.icns"
+
+    test -d "$expanded_settings_app"
+    test -f "$expanded_settings_app/Contents/Resources/Assets.car"
+    test -f "$expanded_settings_app/Contents/Resources/${SETTINGS_APP_ICON_NAME}.icns"
+    test -f "$expanded_settings_app/Contents/Resources/manifest.json"
+    test ! -e "$expanded_settings_app/Contents/Frameworks/Sparkle.framework"
+
+    local settings_app_archs settings_app_entitlements_xml
+    settings_app_archs="$(lipo -archs "$expanded_settings_app/Contents/MacOS/RecognizeMe Settings")"
+    if [[ " $settings_app_archs " != *" arm64 "* ]] || [[ " $settings_app_archs " != *" arm64e "* ]]; then
+        echo "ERROR: RecognizeMe Settings.app must contain both arm64 and arm64e slices (got: $settings_app_archs)" >&2
+        exit 1
+    fi
+    settings_app_entitlements_xml="$(codesign -d --entitlements :- "$expanded_settings_app" 2>/dev/null || true)"
+    if printf '%s' "$settings_app_entitlements_xml" | grep -q "com.apple.security.device.camera"; then
+        echo "ERROR: RecognizeMe Settings.app must NOT carry com.apple.security.device.camera entitlement" >&2
+        exit 1
+    fi
+    if ! printf '%s' "$settings_app_entitlements_xml" | grep -q "com.apple.security.hardened-process"; then
+        echo "ERROR: RecognizeMe Settings.app missing Enhanced Security hardened-process entitlement" >&2
+        exit 1
+    fi
+
+    test -x "$expand_dir/RecognizeMeApp.pkg/Scripts/preinstall"
+    test -x "$expand_dir/RecognizeMeApp.pkg/Scripts/postinstall"
+    test -x "$expand_dir/RecognizeMePrefPane.pkg/Scripts/preinstall"
+    test -x "$expand_dir/RecognizeMePrefPane.pkg/Scripts/postinstall"
+    test -x "$expand_dir/RecognizeMeSettingsApp.pkg/Scripts/preinstall"
+    test -x "$expand_dir/RecognizeMeSettingsApp.pkg/Scripts/postinstall"
 
     # Confirm bundle signatures survived packaging and notarization intact.
     codesign --verify --deep --strict "$expanded_app"
     codesign --verify --deep --strict "$expanded_prefpane"
+    codesign --verify --deep --strict "$expanded_settings_app"
 
     # Verify installer UI resources, backgrounds, localization, and substituted distribution XML
     test -f "$expand_dir/Resources/background-light.tiff"
@@ -825,7 +972,15 @@ stage_verify() {
             test -f "$expand_dir/Resources/$lang_dir/$page"
         done
     done
+    grep -q 'customize="allow"' "$expand_dir/Distribution"
     grep -q "pm_install_check" "$expand_dir/Distribution"
+    grep -q "pm_default_select_prefpane" "$expand_dir/Distribution"
+    grep -q "pm_default_select_settings_app" "$expand_dir/Distribution"
+    grep -q "pm_prefpane_enabled" "$expand_dir/Distribution"
+    grep -q "pm_settings_app_enabled" "$expand_dir/Distribution"
+    grep -q "choice_app" "$expand_dir/Distribution"
+    grep -q "choice_prefpane" "$expand_dir/Distribution"
+    grep -q "choice_settings_app" "$expand_dir/Distribution"
     grep -q "os-version min=\"${APP_MIN_OS}\"" "$expand_dir/Distribution"
     if grep -qE "__VERSION__|__MIN_OS_VERSION__" "$expand_dir/Distribution"; then
         echo "ERROR: Unsubstituted placeholder found in Distribution XML!" >&2
@@ -846,8 +1001,9 @@ print_summary() {
     echo "  Version   : ${APP_SHORT_VER} (build ${APP_BUILD_VER}, minOS ${APP_MIN_OS})"
     echo "  Signing   : ${ACTIVE_SIGN_LABEL:-unknown}"
     echo "  UI Pages  : Welcome + ReadMe + Component Licenses + Conclusion (zh-Hans / en)"
-    echo "  Payloads  : /Applications/RecognizeMe.app"
-    echo "              /Library/PreferencePanes/RecognizeMe.prefPane"
+    echo "  Payloads  : /Applications/RecognizeMe.app (required)"
+    echo "              /Library/PreferencePanes/RecognizeMe.prefPane (default)"
+    echo "              /Applications/RecognizeMe Settings.app (optional via Customize)"
     echo "================================================================"
 }
 

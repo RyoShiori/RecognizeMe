@@ -77,23 +77,34 @@ private nonisolated func testT1BundleConfiguration(appURL: URL, repoRoot: URL) t
         "Bundled Sparkle-LICENSE.txt missing"
     )
 
-    // Confirm repo Settings view uses `pane.footer.checkForUpdatesButton` and NOT `pane.footer.openSetupButton`.
-    let prefViewText = try String(
-        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettings/RecognizeMePrefPaneView.swift"),
+    // Confirm shared Settings view uses `pane.footer.checkForUpdatesButton` and NOT `pane.footer.openSetupButton`.
+    let settingsViewText = try String(
+        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettingsUI/RecognizeMeSettingsView.swift"),
         encoding: .utf8
     )
-    try check(prefViewText.contains("pane.footer.checkForUpdatesButton"), "Settings footer missing checkForUpdatesButton")
-    try check(!prefViewText.contains("pane.footer.openSetupButton"), "Settings footer still references openSetupButton")
+    try check(settingsViewText.contains("pane.footer.checkForUpdatesButton"), "Shared Settings view missing checkForUpdatesButton")
+    try check(!settingsViewText.contains("pane.footer.openSetupButton"), "Shared Settings view still references openSetupButton")
 
-    // Confirm PrefPaneViewModel delegates checkForUpdates via awaited IPC with explicit error/busy banners
-    // (never fire-and-forget `postCommand(.checkForUpdates)`).
-    let prefVMText = try String(
-        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettings/PrefPaneViewModel.swift"),
+    // Confirm shared SettingsViewModel delegates checkForUpdates via awaited IPC with explicit error/busy banners
+    // (never fire-and-forget `postCommand(.checkForUpdates)`), and both hosts reuse it without embedding Sparkle.
+    let settingsVMText = try String(
+        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettingsUI/SettingsViewModel.swift"),
         encoding: .utf8
     )
-    try check(!prefVMText.contains("postCommand(.checkForUpdates)"), "checkForUpdates must not use fire-and-forget postCommand")
-    try check(prefVMText.contains("pane.banner.updateCheckFailed"), "PrefPaneViewModel missing updateCheckFailed banner")
-    try check(prefVMText.contains("pane.banner.updateCheckInProgress"), "PrefPaneViewModel missing updateCheckInProgress banner")
+    try check(!settingsVMText.contains("postCommand(.checkForUpdates)"), "checkForUpdates must not use fire-and-forget postCommand")
+    try check(settingsVMText.contains("pane.banner.updateCheckFailed"), "SettingsViewModel missing updateCheckFailed banner")
+    try check(settingsVMText.contains("pane.banner.updateCheckInProgress"), "SettingsViewModel missing updateCheckInProgress banner")
+
+    let prefPaneHostText = try String(
+        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettings/RecognizeMePrefPane.swift"),
+        encoding: .utf8
+    )
+    let settingsAppHostText = try String(
+        contentsOf: repoRoot.appendingPathComponent("RecognizeMeSettingsApp/RecognizeMeSettingsApp.swift"),
+        encoding: .utf8
+    )
+    try check(prefPaneHostText.contains("RecognizeMeSettingsView") && !prefPaneHostText.contains("import Sparkle"), "PrefPane host must embed shared RecognizeMeSettingsView without Sparkle")
+    try check(settingsAppHostText.contains("RecognizeMeSettingsView") && !settingsAppHostText.contains("import Sparkle"), "Standalone Settings app host must embed shared RecognizeMeSettingsView without Sparkle")
 
     print("[PASS] T1: Info.plist Sparkle keys, 32-byte Ed25519 SUPublicEDKey, embedded Sparkle.framework, license, and Settings button wiring verified.")
 }

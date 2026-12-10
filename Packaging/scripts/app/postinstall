@@ -1,0 +1,103 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# RecognizeMeApp.pkg postinstall script:
+#   1. Fixes ownership, permissions, and strips quarantine attributes on `/Applications/RecognizeMe.app`.
+#   2. Refreshes LaunchServices registration as `$CONSOLE_USER` so Finder / System Settings / TCC
+#      always resolve the canonical `/Applications/RecognizeMe.app` bundle rather than stale copies.
+#   3. Differentiates enrolled upgrade vs fresh / incomplete onboarding (after PackageKit finishes
+#      bundle registration & TCC cache refresh):
+#        - Enrolled upgrade (existing template in `Vault/*.enc`): silently relaunches `--background`
+#          for one-shot version-change finalization (`SMAppService` refresh + live agent startup).
+#        - Fresh install or incomplete onboarding (no enrolled template yet): asynchronously opens
+#          the guided First-Launch Setup window (`--open-setup`) in the active console user's GUI session.
+set -u
+
+log() {
+    echo "[RecognizeMeApp postinstall] $*"
+}
+
+APP_PATH="/Applications/RecognizeMe.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# 1. Ownership, permissions, and quarantine cleanup (refuse symlink targets)
+if [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
+    /usr/sbin/chown -R root:wheel "$APP_PATH" || true
+    /bin/chmod -R a+rX "$APP_PATH" || true
+    /usr/bin/xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ] || [[ ! "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    log "No active GUI console user; skipping session launch."
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+if [ -z "$CONSOLE_UID" ] || [[ ! "$CONSOLE_UID" =~ ^[0-9]+$ ]] || [ -z "$CONSOLE_HOME" ] || [ "$CONSOLE_HOME" = "/" ]; then
+    log "Unable to resolve console UID/home; skipping session launch."
+    exit 0
+fi
+
+run_as_console_user() {
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- "$@"
+}
+
+# 2. Immediate LaunchServices refresh as `$CONSOLE_USER` (refreshed once more after PackageKit finishes).
+if [ -x "$LSREGISTER" ] && [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ]; then
+    run_as_console_user "$LSREGISTER" -f -R -trusted "$APP_PATH" >/dev/null 2>&1 || true
+fi
+
+# 3. Enrolled upgrade vs fresh / incomplete onboarding handoff (detached so Installer finishes
+#    all selected component packages, PackageKit bundle registration & TCC cache reset before launch).
+#    Check `Vault/*.enc` safely as `$CONSOLE_USER` (never traverse `$HOME` as `root`).
+VAULT_DIR="$CONSOLE_HOME/Library/Application Support/RecognizeMe/Vault"
+LAUNCH_MODE="setup"
+if /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- /bin/bash -c '
+    vault="$1"
+    [ -d "$vault" ] && [ ! -L "$vault" ] || exit 1
+    shopt -s nullglob
+    for f in "$vault"/*.enc; do
+        if [ -f "$f" ] && [ ! -L "$f" ]; then
+            exit 0
+        fi
+    done
+    exit 1
+' _ "$VAULT_DIR" >/dev/null 2>&1; then
+    LAUNCH_MODE="background"
+fi
+
+if [ "$LAUNCH_MODE" = "background" ]; then
+    log "Existing enrolled face template detected -> scheduling silent background agent launch."
+else
+    log "No enrolled face template detected -> scheduling RecognizeMe First-Launch Setup window."
+fi
+
+/usr/bin/nohup /bin/bash -c '
+    uid="$1"
+    user="$2"
+    lsreg="$3"
+    app="$4"
+    mode="$5"
+    run_user() {
+        /bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "$user" -- "$@" >/dev/null 2>&1 || true
+    }
+    # Wait for PackageKit to finish sibling component packages, bundle registration & installd TCC reset.
+    /bin/sleep 2.0
+    if [ -d "$app" ] && [ ! -L "$app" ]; then
+        if [ -x "$lsreg" ]; then
+            run_user "$lsreg" -f -R -trusted "$app"
+        fi
+        # Skip fallback launch if Sparkle Updater.app (or the user) already relaunched RecognizeMe.
+        if ! /usr/bin/pgrep -u "$uid" -x RecognizeMe >/dev/null 2>&1; then
+            if [ "$mode" = "background" ]; then
+                run_user /usr/bin/open -g -a "$app" --args --background
+            else
+                run_user /usr/bin/open -a "$app" --args --open-setup
+            fi
+        fi
+    fi
+' _ "$CONSOLE_UID" "$CONSOLE_USER" "$LSREGISTER" "$APP_PATH" "$LAUNCH_MODE" </dev/null >/dev/null 2>&1 &
+
+log "Postinstall complete."
+exit 0

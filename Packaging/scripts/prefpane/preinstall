@@ -1,15 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
-# RecognizeMe PKG preinstall script
-#   1. Gracefully stops any running RecognizeMe agent via SIGTERM (zero osascript / TCC Automation prompts).
-#   2. If macOS System Settings is open, records a marker and closes it + LegacySettingsExtension so
+# RecognizeMePrefPane.pkg preinstall script:
+#   1. If macOS System Settings is open, records a marker and closes it + LegacySettingsExtension so
 #      replacing `/Library/PreferencePanes/RecognizeMe.prefPane` never collides with cached UI.
-#   3. Removes any duplicate user-scoped `~/Library/PreferencePanes/RecognizeMe.prefPane` so System
+#   2. Removes any duplicate user-scoped `~/Library/PreferencePanes/RecognizeMe.prefPane` so System
 #      Settings never shows two RecognizeMe entries or loads a stale copy.
 set -u
 
 log() {
-    echo "[RecognizeMe preinstall] $*"
+    echo "[RecognizeMePrefPane preinstall] $*"
 }
 
 REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
@@ -18,9 +17,12 @@ REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
 CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
 CONSOLE_UID=""
 CONSOLE_HOME=""
-if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
-    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
-    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [[ "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    CANDIDATE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [[ "$CANDIDATE_UID" =~ ^[0-9]+$ ]]; then
+        CONSOLE_UID="$CANDIDATE_UID"
+        CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+    fi
 fi
 
 has_user_process() {
@@ -42,26 +44,7 @@ signal_user_process() {
     fi
 }
 
-# 1. Gracefully stop any running RecognizeMe agent via SIGTERM (avoids TCC Automation popups).
-#    Note: On macOS BSD pkill, the signal flag (`-TERM` / `-KILL`) MUST precede `-u <uid>`.
-if has_user_process "RecognizeMe"; then
-    log "Stopping running RecognizeMe agent..."
-    signal_user_process "-TERM" "RecognizeMe"
-
-    for _ in 1 2 3 4 5 6 7 8; do
-        if ! has_user_process "RecognizeMe"; then
-            break
-        fi
-        /bin/sleep 0.25
-    done
-
-    if has_user_process "RecognizeMe"; then
-        log "RecognizeMe did not exit cleanly; sending SIGKILL."
-        signal_user_process "-KILL" "RecognizeMe"
-    fi
-fi
-
-# 2. If System Settings is open in the console session, close it cleanly (with SIGKILL fallback)
+# 1. If System Settings is open in the console session, close it cleanly (with SIGKILL fallback)
 #    and remember to reopen in postinstall so replacing the `.prefPane` bundle never leaves stale
 #    code or a stuck `PrefPaneModel` state in `System Settings` or `legacyLoader-*`.
 if [ -n "$CONSOLE_UID" ] && /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
@@ -97,16 +80,17 @@ for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtensio
     fi
 done
 
-# 3. Clean any duplicate user-scoped prefPane copy as `$CONSOLE_USER` (never traverse `$HOME` as `root`).
-if [ -n "$CONSOLE_USER" ] && [ -n "$CONSOLE_HOME" ] && [ "$CONSOLE_HOME" != "/" ]; then
+# 2. Clean any duplicate user-scoped prefPane copy strictly as `$CONSOLE_USER` (never stat or traverse `$HOME` as `root`).
+if [ -n "$CONSOLE_UID" ] && [ -n "$CONSOLE_HOME" ] && [ "$CONSOLE_HOME" != "/" ]; then
     USER_PREFPANE="$CONSOLE_HOME/Library/PreferencePanes/RecognizeMe.prefPane"
-    if [ -L "$USER_PREFPANE" ]; then
-        log "Removing user-scoped prefPane symlink at $USER_PREFPANE"
-        /usr/bin/sudo -u "$CONSOLE_USER" -- /bin/rm -f "$USER_PREFPANE" >/dev/null 2>&1 || true
-    elif [ -e "$USER_PREFPANE" ]; then
-        log "Removing duplicate user-scoped prefPane at $USER_PREFPANE"
-        /usr/bin/sudo -u "$CONSOLE_USER" -- /bin/rm -rf "$USER_PREFPANE" >/dev/null 2>&1 || true
-    fi
+    /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- /bin/bash -c '
+        target="$1"
+        if [ -L "$target" ]; then
+            /bin/rm -f "$target"
+        elif [ -e "$target" ]; then
+            /bin/rm -rf "$target"
+        fi
+    ' _ "$USER_PREFPANE" >/dev/null 2>&1 || true
 fi
 
 log "Preinstall cleanup complete."

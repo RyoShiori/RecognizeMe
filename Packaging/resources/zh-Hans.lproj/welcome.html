@@ -59,10 +59,11 @@
   <p>RecognizeMe 为 Apple Silicon Mac 提供原生刘海灵动岛风格的锁屏面容识别解锁体验。全部识别计算与数据存储均在本机离线完成，联网的唯一用途是通过 Sparkle 检查签名更新。</p>
 
   <div class="card">
-    <div class="card-title">本次安装将同步部署以下两个组件：</div>
+    <div class="card-title">本次安装包含以下组件（可在“自定义”中调整设置入口）：</div>
     <ul>
-      <li><strong>RecognizeMe.app</strong>（<code>/Applications</code>）：后台常驻的锁屏识别服务与首次人脸录入引导。</li>
-      <li><strong>RecognizeMe 系统设置面板</strong>（<code>/Library/PreferencePanes</code>）：在“系统设置”中管理开关、模板渐进更新、防漂移策略与一键卸载。</li>
+      <li><strong>RecognizeMe.app</strong>（<code>/Applications</code>，必需）：后台常驻的锁屏识别服务与首次人脸录入引导。</li>
+      <li><strong>RecognizeMe 系统设置面板</strong>（<code>/Library/PreferencePanes</code>，默认安装）：在“系统设置”中管理开关、模板渐进更新、防漂移策略与一键卸载。</li>
+      <li><strong>RecognizeMe Settings.app</strong>（<code>/Applications</code>，可选）：脱离系统设置的独立设置应用，界面与功能与系统设置面板完全一致。点击“自定义”可选择只装面板、只装应用版或两处都装。</li>
     </ul>
   </div>
 

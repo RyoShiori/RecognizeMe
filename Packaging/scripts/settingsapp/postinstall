@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# RecognizeMeSettingsApp.pkg postinstall script:
+#   1. Fixes ownership, permissions, and strips quarantine attributes on
+#      `/Applications/RecognizeMe Settings.app`.
+#   2. Refreshes LaunchServices registration as `$CONSOLE_USER`.
+#   3. Reopens `/Applications/RecognizeMe Settings.app` if it was open prior to upgrade.
+set -u
+
+log() {
+    echo "[RecognizeMeSettingsApp postinstall] $*"
+}
+
+SETTINGS_APP_PATH="/Applications/RecognizeMe Settings.app"
+REOPEN_SETTINGS_APP_FLAG="/private/var/run/recognizeme-pkg-reopen-settings-app.flag"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# 1. Ownership, permissions, and quarantine cleanup (refuse symlink targets)
+if [ -d "$SETTINGS_APP_PATH" ] && [ ! -L "$SETTINGS_APP_PATH" ]; then
+    /usr/sbin/chown -R root:wheel "$SETTINGS_APP_PATH" || true
+    /bin/chmod -R a+rX "$SETTINGS_APP_PATH" || true
+    /usr/bin/xattr -dr com.apple.quarantine "$SETTINGS_APP_PATH" >/dev/null 2>&1 || true
+fi
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ] || [[ ! "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    /bin/rm -f "$REOPEN_SETTINGS_APP_FLAG" >/dev/null 2>&1 || true
+    log "No active GUI console user; skipping LaunchServices refresh."
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+if [ -z "$CONSOLE_UID" ] || [[ ! "$CONSOLE_UID" =~ ^[0-9]+$ ]]; then
+    /bin/rm -f "$REOPEN_SETTINGS_APP_FLAG" >/dev/null 2>&1 || true
+    log "Unable to resolve console UID; skipping LaunchServices refresh."
+    exit 0
+fi
+
+run_as_console_user() {
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- "$@"
+}
+
+# 2. LaunchServices registration refresh as `$CONSOLE_USER`.
+if [ -x "$LSREGISTER" ] && [ -d "$SETTINGS_APP_PATH" ] && [ ! -L "$SETTINGS_APP_PATH" ]; then
+    run_as_console_user "$LSREGISTER" -f -R -trusted "$SETTINGS_APP_PATH" >/dev/null 2>&1 || true
+fi
+
+# 3. Reopen RecognizeMe Settings.app if it was open before upgrade closed it.
+if [ ! -L "$REOPEN_SETTINGS_APP_FLAG" ] && [ -f "$REOPEN_SETTINGS_APP_FLAG" ] \
+   && [ "$(/usr/bin/stat -f '%u' "$REOPEN_SETTINGS_APP_FLAG" 2>/dev/null || echo 1)" = "0" ]; then
+    /bin/rm -f "$REOPEN_SETTINGS_APP_FLAG" >/dev/null 2>&1 || true
+    if [ -d "$SETTINGS_APP_PATH" ] && [ ! -L "$SETTINGS_APP_PATH" ]; then
+        log "Reopening $SETTINGS_APP_PATH for user $CONSOLE_USER."
+        run_as_console_user /usr/bin/open "$SETTINGS_APP_PATH" >/dev/null 2>&1 || true
+    fi
+fi
+
+log "Postinstall complete."
+exit 0

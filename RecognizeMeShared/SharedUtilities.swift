@@ -775,6 +775,53 @@ nonisolated enum RecognizeMeSecureFileIO {
         }
     }
 
+    /// Returns `true` iff `url` exists on disk as a real directory (never following a symlink).
+    static func isNonSymlinkDirectory(at url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// Returns `true` iff `url` exists on disk as a real regular file (never following a symlink).
+    static func isNonSymlinkRegularFile(at url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Exclusively creates a `0o700` executable script file (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW`)
+    /// with zero default-umask exposure window and zero symlink-follow risk (CWE-377 / CWE-59).
+    static func writePrivateExecutableScript(_ content: String, to fileURL: URL) throws {
+        let data = Data(content.utf8)
+        let path = fileURL.path
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o700)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        do {
+            try data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = write(fd, base.advanced(by: written), rawBuf.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    written += n
+                }
+            }
+            guard fchmod(fd, 0o700) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+            }
+            close(fd)
+        } catch {
+            close(fd)
+            unlink(path)
+            throw error
+        }
+    }
+
     /// Overwrites a single file's bytes with zeros, flushes to storage, and unlinks it.
     static func securelyDeleteFile(at fileURL: URL) {
         let fm = FileManager.default

@@ -4,7 +4,8 @@
 //  RecognizeMeShared
 //
 //  Cross-process configuration & non-secret status store shared between:
-//    - `RecognizeMe.prefPane` (System Settings preference pane — sole settings UI, writes settings)
+//    - `RecognizeMe.prefPane` (System Settings preference pane — Host A, writes settings)
+//    - `RecognizeMe Settings.app` (standalone settings app — Host B, writes settings)
 //    - `RecognizeMe.app` (resident lock-screen unlock agent — reads settings, publishes status)
 //
 //  Strict security discipline:
@@ -23,19 +24,25 @@ import Foundation
 nonisolated enum RecognizeMeSharedPaths {
     static let appBundleIdentifier = "ryo.RecognizeMe"
     static let prefPaneBundleIdentifier = "ryo.RecognizeMe.prefPane"
+    static let settingsAppBundleIdentifier = "ryo.RecognizeMe.settingsApp"
+    static let settingsAppProcessName = "RecognizeMe Settings"
     /// Maximum supported enrolled faces for this Mac user (1 Primary Face + 1 Alternate Face).
     static let maxEnrolledFaces: Int = 2
     static let pkgReceiptIdentifiers: [String] = [
         "ryo.RecognizeMe.pkg.app",
         "ryo.RecognizeMe.pkg.prefpane",
+        "ryo.RecognizeMe.pkg.settingsapp",
         "ryo.RecognizeMe.pkg",
     ]
 
     static let installedAppURL = URL(fileURLWithPath: "/Applications/RecognizeMe.app", isDirectory: true)
+    static let installedSettingsAppURL = URL(fileURLWithPath: "/Applications/RecognizeMe Settings.app", isDirectory: true)
     static let systemPrefPaneURL = URL(fileURLWithPath: "/Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
 
     static let userPrefPaneURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/PreferencePanes/RecognizeMe.prefPane", isDirectory: true)
+    static let userSettingsAppURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Applications/RecognizeMe Settings.app", isDirectory: true)
 
     static let applicationSupportDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -333,7 +340,7 @@ nonisolated enum EnrolledFaceRole: String, Codable, Equatable, Hashable, Sendabl
     }
 }
 
-/// Non-secret per-face runtime status snapshot published by `RecognizeMe.app` for `RecognizeMe.prefPane`.
+/// Non-secret per-face runtime status snapshot published by `RecognizeMe.app` for RecognizeMe's settings hosts.
 /// Contains ZERO passwords, ZERO embeddings, and ZERO calibrated floating-point probabilities.
 nonisolated struct EnrolledFaceSlotSnapshot: Codable, Equatable, Hashable, Identifiable, Sendable {
     static let defaultMaxDynamicObservations: Int = 40
@@ -582,19 +589,19 @@ nonisolated enum RecognizeMeIPC {
         case prepareUninstall = "prepareUninstall"
     }
 
-    static func postSettingsDidChange() {
+    static func postSettingsDidChange(object: String = RecognizeMeSharedPaths.appBundleIdentifier) {
         DistributedNotificationCenter.default().postNotificationName(
             settingsDidChangeNotification,
-            object: RecognizeMeSharedPaths.appBundleIdentifier,
+            object: object,
             userInfo: nil,
             deliverImmediately: true
         )
     }
 
-    static func postStatusDidUpdate() {
+    static func postStatusDidUpdate(object: String = RecognizeMeSharedPaths.appBundleIdentifier) {
         DistributedNotificationCenter.default().postNotificationName(
             statusDidUpdateNotification,
-            object: RecognizeMeSharedPaths.appBundleIdentifier,
+            object: object,
             userInfo: nil,
             deliverImmediately: true
         )
@@ -653,30 +660,37 @@ private nonisolated struct RecognizeMeSettingsDecodeEnvelope: Decodable {
 }
 
 nonisolated enum RecognizeMeSettingsStore {
-    static func loadSettings(stripLegacyFields: Bool = true) -> RecognizeMeSettings {
-        let url = RecognizeMeSharedPaths.settingsFileURL
-        guard let data = try? Data(contentsOf: url),
+    static func loadSettings(
+        from fileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
+        stripLegacyFields: Bool = true
+    ) -> RecognizeMeSettings {
+        guard let data = try? Data(contentsOf: fileURL),
               let envelope = try? JSONDecoder().decode(RecognizeMeSettingsDecodeEnvelope.self, from: data) else {
             return RecognizeMeSettings()
         }
         var decoded = envelope.settings
         decoded.sanitize()
-        if stripLegacyFields, envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, notify: false) {
+        if stripLegacyFields, envelope.hadLegacyExternalCameraApproval, !saveSettings(decoded, to: fileURL, notify: false) {
             NSLog("RecognizeMe: failed to remove legacy external camera approval from settings.json")
         }
         return decoded
     }
 
     @discardableResult
-    static func saveSettings(_ settings: RecognizeMeSettings, notify: Bool = true) -> Bool {
+    static func saveSettings(
+        _ settings: RecognizeMeSettings,
+        to fileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
+        notify: Bool = true,
+        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier
+    ) -> Bool {
         var clean = settings
         clean.sanitize()
         clean.updatedAtISO8601 = RecognizeMeDateFormatting.iso8601String()
 
         do {
-            try writePrivateJSON(clean, to: RecognizeMeSharedPaths.settingsFileURL)
+            try writePrivateJSON(clean, to: fileURL)
             if notify {
-                RecognizeMeIPC.postSettingsDidChange()
+                RecognizeMeIPC.postSettingsDidChange(object: notificationObject)
             }
             return true
         } catch {
@@ -684,8 +698,10 @@ nonisolated enum RecognizeMeSettingsStore {
         }
     }
 
-    static func loadStatusSnapshot() -> RecognizeMeAgentStatusSnapshot? {
-        guard let data = try? Data(contentsOf: RecognizeMeSharedPaths.statusFileURL),
+    static func loadStatusSnapshot(
+        from fileURL: URL = RecognizeMeSharedPaths.statusFileURL
+    ) -> RecognizeMeAgentStatusSnapshot? {
+        guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode(RecognizeMeAgentStatusSnapshot.self, from: data) else {
             return nil
         }
@@ -693,11 +709,16 @@ nonisolated enum RecognizeMeSettingsStore {
     }
 
     @discardableResult
-    static func saveStatusSnapshot(_ snapshot: RecognizeMeAgentStatusSnapshot, notify: Bool = true) -> Bool {
+    static func saveStatusSnapshot(
+        _ snapshot: RecognizeMeAgentStatusSnapshot,
+        to fileURL: URL = RecognizeMeSharedPaths.statusFileURL,
+        notify: Bool = true,
+        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier
+    ) -> Bool {
         do {
-            try writePrivateJSON(snapshot, to: RecognizeMeSharedPaths.statusFileURL)
+            try writePrivateJSON(snapshot, to: fileURL)
             if notify {
-                RecognizeMeIPC.postStatusDidUpdate()
+                RecognizeMeIPC.postStatusDidUpdate(object: notificationObject)
             }
             return true
         } catch {
@@ -715,10 +736,12 @@ nonisolated enum RecognizeMeSettingsStore {
     /// Inspects encrypted vault file presence directly on disk when the agent is stopped.
     /// Recognizes TemplateVault v2 files (`_static`, `_confirmed_dynamic`, `_inferred_dynamic`)
     /// as well as unmigrated legacy v1/v1.1 files (`_original`, `_evolved`, bare `.enc`).
-    static func probeOfflineVaultSummary() -> VaultOfflineSummary {
+    static func probeOfflineVaultSummary(
+        vaultDirectoryURL: URL = RecognizeMeSharedPaths.vaultDirectoryURL
+    ) -> VaultOfflineSummary {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
-            at: RecognizeMeSharedPaths.vaultDirectoryURL,
+            at: vaultDirectoryURL,
             includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
         ) else {
             return VaultOfflineSummary(enrolledUserCount: 0, hasDynamicFile: false)
@@ -765,15 +788,17 @@ nonisolated enum RecognizeMeSettingsStore {
         return "\(short) (\(build))"
     }
 
-    /// Resolves the best available `RecognizeMe.app` bundle URL (prefers `/Applications/RecognizeMe.app`,
-    /// then last reported `appBundlePath`, then LaunchServices lookup).
+    /// Resolves the best available `RecognizeMe.app` bundle URL (prefers canonical non-symlink
+    /// `/Applications/RecognizeMe.app`, then last reported `appBundlePath`, then LaunchServices lookup).
     static func resolveAppBundleURL(lastReportedPath: String? = nil) -> URL? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: RecognizeMeSharedPaths.installedAppURL.path) {
+        if RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: RecognizeMeSharedPaths.installedAppURL) {
             return RecognizeMeSharedPaths.installedAppURL
         }
-        if let reported = lastReportedPath, !reported.isEmpty, fm.fileExists(atPath: reported) {
-            return URL(fileURLWithPath: reported, isDirectory: true)
+        if let reported = lastReportedPath, !reported.isEmpty {
+            let reportedURL = URL(fileURLWithPath: reported, isDirectory: true)
+            if RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: reportedURL) {
+                return reportedURL
+            }
         }
         if let lsURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: RecognizeMeSharedPaths.appBundleIdentifier) {
             return lsURL
@@ -781,16 +806,27 @@ nonisolated enum RecognizeMeSettingsStore {
         return nil
     }
 
-    /// Resolves the installed `RecognizeMe.prefPane` bundle URL (`/Library/PreferencePanes` first, then user dir).
+    /// Resolves the installed `RecognizeMe.prefPane` bundle URL (canonical `/Library/PreferencePanes` first, then user dir; refuses symlinks).
     static func resolvePrefPaneBundleURL() -> URL? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: RecognizeMeSharedPaths.systemPrefPaneURL.path) {
+        if RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: RecognizeMeSharedPaths.systemPrefPaneURL) {
             return RecognizeMeSharedPaths.systemPrefPaneURL
         }
-        if fm.fileExists(atPath: RecognizeMeSharedPaths.userPrefPaneURL.path) {
+        if RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: RecognizeMeSharedPaths.userPrefPaneURL) {
             return RecognizeMeSharedPaths.userPrefPaneURL
         }
         return nil
+    }
+
+    /// Resolves the canonical root-installed `/Applications/RecognizeMe Settings.app` bundle URL
+    /// (refuses symlinks and ignores unprivileged `~/Applications` copies so they can never shadow
+    /// `/Library/PreferencePanes/RecognizeMe.prefPane`).
+    static func resolveSettingsAppBundleURL(
+        installedURL: URL = RecognizeMeSharedPaths.installedSettingsAppURL
+    ) -> URL? {
+        guard RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: installedURL) else {
+            return nil
+        }
+        return installedURL
     }
 
     /// Opens `RecognizeMe.prefPane` inside macOS System Settings (`Settings.app`).
@@ -801,6 +837,31 @@ nonisolated enum RecognizeMeSettingsStore {
             return NSWorkspace.shared.open(paneURL)
         }
         return RecognizeMeSystemSettingsURLs.open(RecognizeMeSystemSettingsURLs.prefPane)
+    }
+
+    /// Opens the standalone `RecognizeMe Settings.app` if installed.
+    @MainActor
+    @discardableResult
+    static func openSettingsApp() -> Bool {
+        guard let settingsAppURL = resolveSettingsAppBundleURL() else {
+            return false
+        }
+        return NSWorkspace.shared.open(settingsAppURL)
+    }
+
+    /// Opens whichever installed settings host is available: prefers `RecognizeMe Settings.app`
+    /// when the user opted to install it (immune to macOS's prefPane blank-view issue), otherwise
+    /// opens `/Library/PreferencePanes/RecognizeMe.prefPane` in System Settings.
+    @MainActor
+    @discardableResult
+    static func openPreferredSettingsHost() -> Bool {
+        if openSettingsApp() {
+            return true
+        }
+        if let paneURL = resolvePrefPaneBundleURL() {
+            return NSWorkspace.shared.open(paneURL)
+        }
+        return false
     }
 
     /// Checks whether any live `RecognizeMe.app` process is running right now.

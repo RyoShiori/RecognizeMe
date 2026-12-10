@@ -18621,6 +18621,251 @@
         }
       }
     },
+    "pane.banner.uninstallAppPreparing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ التحضير لإلغاء التثبيت. سيتم إنهاء إعدادات RecognizeMe وطلب تخويل المسؤول…"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "S’està preparant la desinstal·lació. RecognizeMe Settings es tancarà i sol·licitarà autorització d’administrador…"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Příprava odinstalace. RecognizeMe Settings se ukončí a vyžádá si autorizaci správce…"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forbereder afinstallering. RecognizeMe Settings sluttes og anmoder om administratorgodkendelse…"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deinstallation wird vorbereitet. RecognizeMe Settings wird beendet und es wird eine Administratorautorisierung angefordert …"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Προετοιμασία για απεγκατάσταση. Το RecognizeMe Settings θα τερματιστεί και θα ζητηθεί εξουσιοδότηση διαχειριστή…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing to uninstall. RecognizeMe Settings will quit and request administrator authorization…"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing to uninstall. RecognizeMe Settings will quit and request administrator authorisation…"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing to uninstall. RecognizeMe Settings will quit and request administrator authorisation…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparando la desinstalación. Se saldrá de RecognizeMe Settings y se solicitará autorización de administrador…"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparando la desinstalación. Se saldrá de RecognizeMe Settings y se solicitará autorización de administrador…"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valmistellaan poistoa. RecognizeMe Settings suljetaan ja ylläpitäjän valtuutusta pyydetään…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Préparation de la désinstallation. RecognizeMe Settings va quitter et demander une autorisation d’administrateur…"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Préparation de la désinstallation. RecognizeMe Settings va quitter et demander une autorisation d’administrateur…"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "מתכונן להסרת ההתקנה. RecognizeMe Settings ייסגר ותתבקש הרשאת מנהל…"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "अनइंस्टॉल की तैयारी की जा रही है। RecognizeMe Settings बंद हो जाएगा और व्यवस्थापक प्राधिकरण का अनुरोध किया जाएगा…"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Priprema za deinstalaciju. RecognizeMe Settings će se zatvoriti i zatražiti administratorsko ovlaštenje…"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eltávolítás előkészítése. A RecognizeMe Settings kilép, és rendszergazdai jogosultságot kér…"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Menyiapkan pencopotan. RecognizeMe Settings akan keluar dan meminta otorisasi administrator…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparazione alla disinstallazione. RecognizeMe Settings verrà chiuso e verrà richiesta l’autorizzazione dell’amministratore…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アンインストールを準備しています。RecognizeMe Settingsを終了し、管理者の認証を要求します…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "제거 준비 중입니다. RecognizeMe Settings가 종료되고 관리자 인증을 요청합니다…"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Menyediakan penyahpasangan. RecognizeMe Settings akan keluar dan meminta pengesahan pentadbir…"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forbereder avinstallering. RecognizeMe Settings avsluttes og ber om administratorgodkjenning…"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwijderen voorbereiden. RecognizeMe Settings wordt gestopt en vraagt om beheerdersautorisatie…"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Przygotowywanie do odinstalowania. Aplikacja RecognizeMe Settings zostanie zamknięta i poprosi o autoryzację administratora…"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparando desinstalação. O RecognizeMe Settings será encerrado e solicitará autorização de administrador…"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A preparar a desinstalação. O RecognizeMe Settings vai ser encerrado e pedir autorização de administrador…"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se pregătește dezinstalarea. RecognizeMe Settings se va închide și va solicita autorizarea administratorului…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подготовка к удалению. RecognizeMe Settings закроется и запросит авторизацию администратора…"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pripravuje sa odinštalovanie. RecognizeMe Settings sa ukončí a požiada o oprávnenie správcu…"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pripravljanje na odstranitev. RecognizeMe Settings se bo zaprl in zahteval skrbniško pooblastilo…"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Förbereder avinstallation. RecognizeMe Settings avslutas och begär administratörsauktorisering…"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "กำลังเตรียมการถอนการติดตั้ง RecognizeMe Settings จะปิดตัวลงและขอการอนุญาตจากผู้ดูแลระบบ…"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kaldırma hazırlanıyor. RecognizeMe Settings kapatılacak ve yönetici yetkisi istenecek…"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Підготовка до видалення. RecognizeMe Settings завершить роботу та запросить авторизацію адміністратора…"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đang chuẩn bị gỡ cài đặt. RecognizeMe Settings sẽ thoát và yêu cầu xác thực quản trị viên…"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在準備解除安裝，即將結束 RecognizeMe 設定並要求管理員授權…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备卸载，即将退出 RecognizeMe 设置并请求管理员授权…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在準備解除安裝，即將結束 RecognizeMe 設定並要求管理者授權…"
+          }
+        }
+      }
+    },
     "pane.banner.uninstallPreparing" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -22537,6 +22782,496 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加密的原始與漸進更新臉部模板及其鑰匙圈密鑰將永久移除。"
+          }
+        }
+      }
+    },
+    "pane.dialog.uninstall.appConfirmButton" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إنهاء وإلغاء التثبيت"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Surt i desinstal·la"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ukončit a odinstalovat"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Slut og afinstaller"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beenden & deinstallieren"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Τερματισμός και απεγκατάσταση"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quit & Uninstall"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quit & Uninstall"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quit & Uninstall"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salir y desinstalar"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salir y desinstalar"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lopeta ja poista asennus"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitter et désinstaller"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitter et désinstaller"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "סיום והסרת התקנה"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "बंद करें और अनइंस्टॉल करें"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zatvori i deinstaliraj"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kilépés és eltávolítás"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutup & Copot"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esci e disinstalla"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "終了してアンインストール"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "종료 및 제거"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keluar & Nyahpasang"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avslutt og avinstaller"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop en verwijder"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zakończ i odinstaluj"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encerrar e Desinstalar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sair e desinstalar"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Închideți și dezinstalați"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Закрыть и удалить"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ukončiť a odinštalovať"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zapri in odmesti"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avsluta och avinstallera"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ออกและถอนการติดตั้ง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Çık ve Kaldır"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Завершити та видалити"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thoát & Gỡ cài đặt"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "結束並解除安裝"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出并彻底卸载"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "結束並解除安裝"
+          }
+        }
+      }
+    },
+    "pane.dialog.uninstall.appMessage" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سيؤدي هذا إلى إيقاف RecognizeMe وإلغاء تسجيل عنصر تسجيل الدخول الخاص به وإنهاء إعدادات RecognizeMe وإعدادات النظام وإزالة RecognizeMe.app وRecognizeMe Settings.app وأي لوحة في إعدادات النظام وإزالة جميع قوالب الوجه المشفرة وبيانات اعتماد سلسلة المفاتيح ومسح سجلات المثبت. ستظهر مطالبة واحدة بكلمة سر المسؤول."
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Això aturarà RecognizeMe, anul·larà el registre del seu element d’inici de sessió, tancarà RecognizeMe Settings i Configuració del Sistema, eliminarà RecognizeMe.app, RecognizeMe Settings.app i qualsevol tauler de Configuració del Sistema, eliminarà totes les plantilles facials xifrades i les credencials del Clauer i esborrarà els rebuts de l’instal·lador. Apareixerà una sola sol·licitud de contrasenya d’administrador."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tímto se zastaví RecognizeMe, zruší registrace jeho položky přihlášení, ukončí RecognizeMe Settings i Nastavení systému, odstraní RecognizeMe.app, RecognizeMe Settings.app a případný panel Nastavení systému, smažou všechny zašifrované šablony obličeje i přihlašovací údaje v Klíčence a odstraní záznamy instalátoru. Zobrazí se jedna výzva k zadání hesla správce."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dette stopper RecognizeMe, afregistrerer dets log ind-emne, slutter RecognizeMe Settings og Systemindstillinger, fjerner RecognizeMe.app, RecognizeMe Settings.app og eventuelle paneler i Systemindstillinger, sletter alle krypterede ansigtsskabeloner og nøgleringsoplysninger og rydder installeringskvitteringer. Der vises én anmodning om administratoradgangskode."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird RecognizeMe gestoppt, sein Anmeldeobjekt entfernt, RecognizeMe Settings und die Systemeinstellungen beendet, RecognizeMe.app, RecognizeMe Settings.app sowie ein eventuell vorhandenes Systemeinstellungs-Panel gelöscht, alle verschlüsselten Gesichtsvorlagen und Schlüsselbunddaten entfernt und Installationsbelege gelöscht. Es erscheint eine einzige Aufforderung zur Eingabe des Administratorpassworts."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αυτή η ενέργεια θα διακόψει το RecognizeMe, θα καταργήσει την εγγραφή του στοιχείου εισόδου του, θα τερματίσει το RecognizeMe Settings και τις Ρυθμίσεις συστήματος, θα αφαιρέσει τα RecognizeMe.app, RecognizeMe Settings.app και τυχόν τμήμα των Ρυθμίσεων συστήματος, θα διαγράψει όλα τα κρυπτογραφημένα πρότυπα προσώπου και διαπιστευτήρια της Κλειδοθήκης και θα διαγράψει τις αποδείξεις εγκατάστασης. Θα εμφανιστεί μία μόνο προτροπή για συνθηματικό διαχειριστή."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will stop RecognizeMe, unregister its Login Item, quit RecognizeMe Settings and System Settings, remove RecognizeMe.app, RecognizeMe Settings.app, and any System Settings pane, remove all encrypted face templates and Keychain credentials, and forget installer receipts. One administrator password prompt will appear."
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will stop RecognizeMe, unregister its Login Item, quit RecognizeMe Settings and System Settings, remove RecognizeMe.app, RecognizeMe Settings.app, and any System Settings pane, remove all encrypted face templates and Keychain credentials, and forget installer receipts. One administrator password prompt will appear."
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will stop RecognizeMe, unregister its Login Item, quit RecognizeMe Settings and System Settings, remove RecognizeMe.app, RecognizeMe Settings.app, and any System Settings pane, remove all encrypted face templates and Keychain credentials, and forget installer receipts. One administrator password prompt will appear."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta acción detendrá RecognizeMe, anulará el registro de su ítem de inicio de sesión, saldrá de RecognizeMe Settings y de Ajustes del Sistema, eliminará RecognizeMe.app, RecognizeMe Settings.app y cualquier panel de Ajustes del Sistema, eliminará todas las plantillas faciales cifradas y credenciales del Llavero y borrará los recibos del instalador. Se solicitará la contraseña de administrador una sola vez."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta acción detendrá RecognizeMe, anulará el registro de su elemento de inicio de sesión, saldrá de RecognizeMe Settings y de Configuración del Sistema, eliminará RecognizeMe.app, RecognizeMe Settings.app y cualquier panel de Configuración del Sistema, eliminará todas las plantillas faciales encriptadas y credenciales del Llavero y borrará los recibos del instalador. Se solicitará la contraseña de administrador una sola vez."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tämä pysäyttää RecognizeMe:n, poistaa sen kirjautumiskohteen, lopettaa RecognizeMe Settingsin ja Järjestelmäasetukset, poistaa RecognizeMe.appin, RecognizeMe Settings.appin ja mahdollisen Järjestelmäasetukset-paneelin, poistaa kaikki salatut kasvomallit ja Avainnipun tunnistetiedot sekä tyhjentää asennuskuitit. Ylläpitäjän salasanaa kysytään kerran."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette opération arrêtera RecognizeMe, supprimera son élément d’ouverture, quittera RecognizeMe Settings et Réglages Système, supprimera RecognizeMe.app, RecognizeMe Settings.app et tout panneau Réglages Système, supprimera tous les modèles faciaux chiffrés ainsi que les identifiants du Trousseau et effacera les reçus du programme d’installation. Un seul mot de passe d’administrateur sera demandé."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette opération arrêtera RecognizeMe, supprimera son élément d’ouverture, quittera RecognizeMe Settings et Réglages système, supprimera RecognizeMe.app, RecognizeMe Settings.app et tout panneau Réglages système, supprimera tous les modèles faciaux chiffrés ainsi que les identifiants du Trousseau et effacera les reçus du programme d’installation. Un seul mot de passe d’administrateur sera demandé."
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "פעולה זו תעצור את RecognizeMe, תבטל את רישום פריט ההתחברות שלו, תסגור את RecognizeMe Settings ואת ״הגדרות המערכת״, תסיר את RecognizeMe.app, את RecognizeMe Settings.app וכל חלונית ב״הגדרות המערכת״, תמחק את כל תבניות הפנים המוצפנות ואת האישורים ב״צרור המפתחות״ ותנקה את קבלות המתקין. תוצג בקשה אחת לסיסמת מנהל."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इससे RecognizeMe बंद हो जाएगा, इसका लॉगिन आइटम अपंजीकृत हो जाएगा, RecognizeMe Settings और सिस्टम सेटिंग बंद हो जाएँगी, RecognizeMe.app, RecognizeMe Settings.app और कोई भी सिस्टम सेटिंग पेन हट जाएगा, सभी एन्क्रिप्टेड चेहरा टेम्पलेट व कीचेन क्रेडेंशियल हट जाएँगे और इंस्टॉलर रसीदें मिट जाएँगी। एक बार व्यवस्थापक पासवर्ड माँगा जाएगा।"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ovim će se zaustaviti RecognizeMe, ukloniti njegova stavka prijave, zatvoriti RecognizeMe Settings i Postavke sustava, ukloniti RecognizeMe.app, RecognizeMe Settings.app i eventualno okno u Postavkama sustava, izbrisati svi kriptirani predlošci lica i vjerodajnice u Privjesku ključeva te očistiti potvrde instalacijskog programa. Jednom će se zatražiti administratorska lozinka."
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ez leállítja a RecognizeMe alkalmazást, törli a bejelentkezési elemét, bezárja a RecognizeMe Settings alkalmazást és a Rendszerbeállításokat, eltávolítja a RecognizeMe.app és a RecognizeMe Settings.app alkalmazást valamint az esetleges Rendszerbeállítások panelt, törli az összes titkosított arcsablont és Kulcskarika-hitelesítő adatot, továbbá törli a telepítési nyugtákat. Egyetlen rendszergazdai jelszókérés jelenik meg."
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tindakan ini akan menghentikan RecognizeMe, membatalkan pendaftaran Item Masuknya, menutup RecognizeMe Settings dan Pengaturan Sistem, menghapus RecognizeMe.app, RecognizeMe Settings.app, dan panel Pengaturan Sistem jika ada, menghapus semua templat wajah terenkripsi dan kredensial Rantai Kunci, serta menghapus tanda terima penginstal. Satu permintaan kata sandi administrator akan muncul."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questa operazione interromperà RecognizeMe, annullerà la registrazione del relativo elemento di login, chiuderà RecognizeMe Settings e Impostazioni di Sistema, rimuoverà RecognizeMe.app, RecognizeMe Settings.app e l’eventuale pannello in Impostazioni di Sistema, eliminerà tutti i modelli facciali crittografati e le credenziali del Portachiavi e cancellerà le ricevute dell’installer. Verrà richiesta la password di amministratore una sola volta."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これにより、RecognizeMeを停止し、ログイン項目の登録を解除し、RecognizeMe Settingsとシステム設定を終了した上で、RecognizeMe.app、RecognizeMe Settings.app、およびシステム設定パネルを削除し、すべての暗号化された顔テンプレートとキーチェーン資格情報を消去して、インストーラ履歴を削除します。管理者パスワードの入力は1回だけ求められます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업은 RecognizeMe를 중지하고, 로그인 항목 등록을 해제하며, RecognizeMe Settings 및 시스템 설정을 종료한 뒤 RecognizeMe.app, RecognizeMe Settings.app 및 시스템 설정 패널을 제거하고, 암호화된 모든 얼굴 템플릿과 키체인 자격 증명을 삭제하며 설치 프로그램 영수증을 지웁니다. 관리자 암호 입력 창이 한 번 표시됩니다."
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tindakan ini akan menghentikan RecognizeMe, membatalkan pendaftaran Item Log Masuknya, keluar daripada RecognizeMe Settings dan Seting Sistem, memadamkan RecognizeMe.app, RecognizeMe Settings.app dan mana-mana anak tetingkap Seting Sistem, memadamkan semua templat wajah disulitkan dan kelayakan Rantai Kunci serta melupakan resit pemasang. Satu gesaan kata laluan pentadbir akan muncul."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dette stopper RecognizeMe, avregistrerer påloggingsobjektet, avslutter RecognizeMe Settings og Systeminnstillinger, fjerner RecognizeMe.app, RecognizeMe Settings.app og eventuelle paneler i Systeminnstillinger, sletter alle krypterte ansiktsmaler og nøkkelringdata og sletter installasjonskvitteringer. Du blir bedt om administratorpassord én gang."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hiermee wordt RecognizeMe gestopt, het inlogonderdeel uitgeschakeld, RecognizeMe Settings en Systeeminstellingen afgesloten, RecognizeMe.app, RecognizeMe Settings.app en een eventueel paneel in Systeeminstellingen verwijderd, alle versleutelde gezichtssjablonen en Sleutelhanger-gegevens gewist en installatiebewijzen verwijderd. Er wordt één keer om het beheerderswachtwoord gevraagd."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spowoduje to zatrzymanie RecognizeMe, wyrejestrowanie jego elementu logowania, zamknięcie RecognizeMe Settings i Ustawień systemowych, usunięcie RecognizeMe.app, RecognizeMe Settings.app oraz ewentualnego panelu Ustawień systemowych, usunięcie wszystkich zaszyfrowanych szablonów twarzy i poświadczeń z Pęku kluczy oraz wyczyszczenie potwierdzeń instalatora. Pojawi się jedno okno z prośbą o hasło administratora."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Isso encerrará o RecognizeMe, cancelará o registro do item de início de sessão, encerrará o RecognizeMe Settings e os Ajustes do Sistema, removerá RecognizeMe.app, RecognizeMe Settings.app e qualquer painel nos Ajustes do Sistema, removerá todos os modelos faciais criptografados e credenciais das Chaves e limpará os recibos do instalador. A senha de administrador será solicitada uma única vez."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta ação vai parar o RecognizeMe, anular o registo do elemento de início de sessão, sair do RecognizeMe Settings e das Definições do Sistema, remover RecognizeMe.app, RecognizeMe Settings.app e qualquer painel nas Definições do Sistema, remover todos os modelos faciais cifrados e credenciais do Porta-chaves e limpar os recibos do instalador. Será pedida a palavra-passe de administrador uma única vez."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Această acțiune va opri RecognizeMe, va anula înregistrarea elementului de lansare la login, va închide RecognizeMe Settings și Configurări sistem, va elimina RecognizeMe.app, RecognizeMe Settings.app și orice panou din Configurări sistem, va elimina toate șabloanele faciale criptate și acreditările din Portchei și va șterge confirmările de instalare. Parola de administrator va fi solicitată o singură dată."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Будет остановлено приложение RecognizeMe, отменена регистрация его объекта входа, закрыты RecognizeMe Settings и Системные настройки, удалены RecognizeMe.app, RecognizeMe Settings.app и панель Системных настроек, удалены все зашифрованные шаблоны лиц и учетные данные из Связки ключей, а также очищены записи установщика. Потребуется один раз ввести пароль администратора."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Týmto sa zastaví RecognizeMe, zruší registrácia jeho položky spúšťanej pri prihlásení, ukončia sa RecognizeMe Settings a Systémové nastavenia, odstránia sa RecognizeMe.app, RecognizeMe Settings.app a prípadný panel Systémových nastavení, odstránia sa všetky zašifrované šablóny tváre a prihlasovacie údaje v Kľúčenke a vymažú sa záznamy inštalátora. Bude sa vyžadovať jedno zadanie hesla správcu."
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "S tem boste ustavili RecognizeMe, preklicali registracijo elementa prijave, zaprli RecognizeMe Settings in Nastavitve sistema, odstranili RecognizeMe.app, RecognizeMe Settings.app in morebitno podokno v Nastavitvah sistema, odstranili vse šifrirane predloge obraza in poverilnice v Verigi ključev ter počistili potrdila o namestitvi. Zahtevan bo en vnos skrbniškega gesla."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detta stoppar RecognizeMe, avregistrerar dess startobjekt, avslutar RecognizeMe Settings och Systeminställningar, tar bort RecognizeMe.app, RecognizeMe Settings.app och eventuell panel i Systeminställningar, tar bort alla krypterade ansiktsmallar och nyckelringsuppgifter samt rensar installationskvitton. Administratörslösenordet begärs en gång."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "การดำเนินการนี้จะหยุด RecognizeMe ยกเลิกการลงทะเบียนรายการเข้าสู่ระบบ ปิด RecognizeMe Settings และการตั้งค่าระบบ เอา RecognizeMe.app, RecognizeMe Settings.app และบานหน้าต่างการตั้งค่าระบบออก เอาเทมเพลตใบหน้าที่เข้ารหัสและข้อมูลประจำตัวในพวงกุญแจทั้งหมดออก และลบใบเสร็จตัวติดตั้ง จำเป็นต้องป้อนรหัสผ่านผู้ดูแลระบบหนึ่งครั้ง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu işlem RecognizeMe’yi durdurur, Oturum Açma Öğesi kaydını siler, RecognizeMe Settings ve Sistem Ayarları’ndan çıkar, RecognizeMe.app, RecognizeMe Settings.app ve varsa Sistem Ayarları bölümünü kaldırır, tüm şifrelenmiş yüz şablonlarını ve Anahtar Zinciri kimlik bilgilerini siler ve yükleyici kayıtlarını temizler. Bir kez yönetici parolası istenir."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Програму RecognizeMe буде зупинено, реєстрацію її об’єкта автозапуску скасовано, RecognizeMe Settings і Системні параметри завершать роботу, буде видалено RecognizeMe.app, RecognizeMe Settings.app і панель Системних параметрів, усі зашифровані шаблони облич та облікові дані у В’язці ключів буде вилучено, а записи інсталятора очищено. Потрібно буде один раз ввести пароль адміністратора."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thao tác này sẽ dừng RecognizeMe, hủy đăng ký Mục đăng nhập của ứng dụng, thoát RecognizeMe Settings và Cài đặt hệ thống, xóa RecognizeMe.app, RecognizeMe Settings.app và mọi ngăn Cài đặt hệ thống, xóa tất cả mẫu khuôn mặt được mã hóa và thông tin xác thực trong Chuỗi khóa, đồng thời xóa biên nhận trình cài đặt. Cần nhập mật khẩu quản trị viên một lần."
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此動作會停止 RecognizeMe、取消註冊其登入項目、結束 RecognizeMe 設定與「系統設定」、移除 RecognizeMe.app、RecognizeMe Settings.app 及系統設定面板、移除所有加密的面部模板與鑰匙圈憑證，並清除安裝程式記錄。過程中需要輸入一次管理員密碼。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卸载将按顺序执行：1. 停用代理并注销登录项；2. 自动退出 RecognizeMe 设置与“系统设置”，移除应用版与系统设置面板；3. 移除应用本体；4. 移除全部加密人脸模板与钥匙串凭据；5. 清理安装包记录。全程仅需一次管理员授权。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此動作會停止 RecognizeMe、取消註冊其登入項目、結束 RecognizeMe 設定與「系統設定」、移除 RecognizeMe.app、RecognizeMe Settings.app 及系統設定面板、移除所有加密的臉部模板與鑰匙圈憑證，並清除安裝程式記錄。過程中需要輸入一次管理者密碼。"
           }
         }
       }
@@ -48997,6 +49732,251 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "準備使用 RecognizeMe"
+          }
+        }
+      }
+    },
+    "window.settings.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إعدادات RecognizeMe"
+          }
+        },
+        "ca" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuració de RecognizeMe"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nastavení RecognizeMe"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indstillinger til RecognizeMe"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe-Einstellungen"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ρυθμίσεις RecognizeMe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe Settings"
+          }
+        },
+        "en-AU" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe Settings"
+          }
+        },
+        "en-GB" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe Settings"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajustes de RecognizeMe"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuración de RecognizeMe"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe-asetukset"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réglages de RecognizeMe"
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réglages de RecognizeMe"
+          }
+        },
+        "he" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "הגדרות RecognizeMe"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe सेटिंग"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Postavke za RecognizeMe"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe beállításai"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pengaturan RecognizeMe"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impostazioni di RecognizeMe"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe設定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 설정"
+          }
+        },
+        "ms" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seting RecognizeMe"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe-innstillinger"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe-instellingen"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ustawienia RecognizeMe"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajustes do RecognizeMe"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Definições do RecognizeMe"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configurări RecognizeMe"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки RecognizeMe"
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nastavenia RecognizeMe"
+          }
+        },
+        "sl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nastavitve RecognizeMe"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe-inställningar"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "การตั้งค่า RecognizeMe"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe Ayarları"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Параметри RecognizeMe"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cài đặt RecognizeMe"
+          }
+        },
+        "zh-HK" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 設定"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 设置"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RecognizeMe 設定"
           }
         }
       }

@@ -144,6 +144,13 @@ jobs:
           set -euo pipefail
           bash Tools/EdgeLightVerification/run_verify_edge_light.sh
 
+      - name: Dual-Host Settings Verification (run_verify_dual_host.sh)
+        id: dual_host
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/DualHostSettingsVerification/run_verify_dual_host.sh
+
       - name: Write verification summary
         if: always()
         env:
@@ -153,6 +160,7 @@ jobs:
           OUTCOME_ANTISPOOF: ${{ steps.antispoof.outcome }}
           OUTCOME_CORE_SECURITY: ${{ steps.core_security.outcome }}
           OUTCOME_EDGE_LIGHT: ${{ steps.edge_light.outcome }}
+          OUTCOME_DUAL_HOST: ${{ steps.dual_host.outcome }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ### Verification Suites (\`${XCODE_VERSION:-unknown}\`)
@@ -164,6 +172,7 @@ jobs:
           | Anti-Spoof | \`Tools/AntiSpoofVerification/run_verify_antispoof.sh\` | \`${OUTCOME_ANTISPOOF:-skipped}\` |
           | Core Security | \`Tools/CoreSecurityVerification/run_verify_core_security.sh\` | \`${OUTCOME_CORE_SECURITY:-skipped}\` |
           | Edge Light | \`Tools/EdgeLightVerification/run_verify_edge_light.sh\` | \`${OUTCOME_EDGE_LIGHT:-skipped}\` |
+          | Dual-Host Settings | \`Tools/DualHostSettingsVerification/run_verify_dual_host.sh\` | \`${OUTCOME_DUAL_HOST:-skipped}\` |
           EOF
 
   localization:

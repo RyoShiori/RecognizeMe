@@ -1,0 +1,85 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# RecognizeMeSettingsApp.pkg preinstall script:
+#   1. If `RecognizeMe Settings.app` is running, records a marker and closes it cleanly before
+#      replacing `/Applications/RecognizeMe Settings.app`.
+#   2. Removes any duplicate user-scoped `~/Applications/RecognizeMe Settings.app` as `$CONSOLE_USER`.
+set -u
+
+log() {
+    echo "[RecognizeMeSettingsApp preinstall] $*"
+}
+
+SETTINGS_APP_PROC="RecognizeMe Settings"
+REOPEN_SETTINGS_APP_FLAG="/private/var/run/recognizeme-pkg-reopen-settings-app.flag"
+/bin/rm -f "$REOPEN_SETTINGS_APP_FLAG" >/dev/null 2>&1 || true
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [[ "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    CANDIDATE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [[ "$CANDIDATE_UID" =~ ^[0-9]+$ ]]; then
+        CONSOLE_UID="$CANDIDATE_UID"
+        CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/ { sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print }')"
+    fi
+fi
+
+has_user_process() {
+    local name="$1"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pgrep -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1
+    else
+        /usr/bin/pgrep -x "$name" >/dev/null 2>&1
+    fi
+}
+
+signal_user_process() {
+    local sig="$1"
+    local name="$2"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pkill "$sig" -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1 || true
+    else
+        /usr/bin/pkill "$sig" -x "$name" >/dev/null 2>&1 || true
+    fi
+}
+
+if has_user_process "$SETTINGS_APP_PROC"; then
+    log "Closing running RecognizeMe Settings before upgrading..."
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/install -m 600 /dev/null "$REOPEN_SETTINGS_APP_FLAG" 2>/dev/null || true
+    fi
+    signal_user_process "-TERM" "$SETTINGS_APP_PROC"
+    for _ in 1 2 3 4 5 6 7 8; do
+        if ! has_user_process "$SETTINGS_APP_PROC"; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+    if has_user_process "$SETTINGS_APP_PROC"; then
+        log "RecognizeMe Settings did not exit on SIGTERM; sending SIGKILL."
+        signal_user_process "-KILL" "$SETTINGS_APP_PROC"
+        for _ in 1 2 3 4 5 6; do
+            if ! has_user_process "$SETTINGS_APP_PROC"; then
+                break
+            fi
+            /bin/sleep 0.15
+        done
+    fi
+fi
+
+# Clean any duplicate user-scoped copy strictly as `$CONSOLE_USER` (never stat or traverse `$HOME` as `root`).
+if [ -n "$CONSOLE_UID" ] && [ -n "$CONSOLE_HOME" ] && [ "$CONSOLE_HOME" != "/" ]; then
+    USER_SETTINGS_APP="$CONSOLE_HOME/Applications/RecognizeMe Settings.app"
+    /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- /bin/bash -c '
+        target="$1"
+        if [ -L "$target" ]; then
+            /bin/rm -f "$target"
+        elif [ -e "$target" ]; then
+            /bin/rm -rf "$target"
+        fi
+    ' _ "$USER_SETTINGS_APP" >/dev/null 2>&1 || true
+fi
+
+log "Preinstall cleanup complete."
+exit 0

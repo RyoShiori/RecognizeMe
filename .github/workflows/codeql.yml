@@ -279,7 +279,7 @@ jobs:
 
           # Same project, schemes, Release configuration, destination, and unsigned build
           # flags as Packaging/build_pkg.sh (--stage build --no-xcode-signing) in release-pkg.yml.
-          for scheme in RecognizeMe RecognizeMeSettings; do
+          for scheme in RecognizeMe RecognizeMeSettings RecognizeMeSettingsApp; do
             echo "==> Building Release scheme '$scheme' for CodeQL Swift extraction..."
             xcodebuild \
               -project RecognizeMe.xcodeproj \

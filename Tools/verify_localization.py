@@ -138,12 +138,12 @@ def verify_project_localizations():
     if not re.search(r'"STRINGS_FILE_OUTPUT_ENCODING"\s*:\s*"binary"', proj_text):
         fail('project.xcproj: must set "STRINGS_FILE_OUTPUT_ENCODING": "binary" to prevent UTF-16LE XML with encoding="UTF-8" mismatch')
 
-    # Ensure both targets' sandboxed Run Script phases explicitly declare every compiled .strings file
+    # Ensure all three targets' sandboxed Run Script phases explicitly declare every compiled .strings file
     # in input-paths (Xcode's user-script Seatbelt sandbox grants literal file reads, not directory subpaths).
     for lang in REQUIRED_LANGS:
         loc_input = f'"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/{lang}.lproj/Localizable.strings"'
-        if proj_text.count(loc_input) < 2:
-            fail(f"project.xcproj: missing {loc_input} in Verify Compiled Localization Tables input-paths for both targets")
+        if proj_text.count(loc_input) < 3:
+            fail(f"project.xcproj: missing {loc_input} in Verify Compiled Localization Tables input-paths for all 3 targets")
         info_input = f'"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/{lang}.lproj/InfoPlist.strings"'
         if proj_text.count(info_input) < 1:
             fail(f"project.xcproj: missing {info_input} in RecognizeMe Verify Compiled Localization Tables input-paths")
@@ -194,7 +194,13 @@ def strip_swift_comments(text: str) -> str:
 def verify_swift_sources(catalog_keys: set[str]):
     swift_files = sorted(
         p
-        for root in (REPO_ROOT / "RecognizeMe", REPO_ROOT / "RecognizeMeSettings", REPO_ROOT / "RecognizeMeShared")
+        for root in (
+            REPO_ROOT / "RecognizeMe",
+            REPO_ROOT / "RecognizeMeSettings",
+            REPO_ROOT / "RecognizeMeSettingsUI",
+            REPO_ROOT / "RecognizeMeSettingsApp",
+            REPO_ROOT / "RecognizeMeShared",
+        )
         for p in root.rglob("*.swift")
     )
 
@@ -364,7 +370,7 @@ def verify_compiled_bundle(
         strings_only=strings_only,
     )
     info_summary = ""
-    if bundle_path.suffix == ".app":
+    if bundle_path.name == "RecognizeMe.app":
         info_units = _verify_compiled_table(
             bundle_path,
             "InfoPlist",
@@ -572,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
     bundle_paths = [Path(p) for p in args.verify_bundle]
     if bundle_paths:
         localizable_expected = load_expected_translations(LOCALIZABLE_PATH, enforce_semantic_key=True)
-        needs_infoplist = any(p.suffix == ".app" for p in bundle_paths)
+        needs_infoplist = any(p.name == "RecognizeMe.app" for p in bundle_paths)
         infoplist_expected = (
             load_expected_translations(INFOPLIST_PATH, enforce_semantic_key=False)
             if needs_infoplist

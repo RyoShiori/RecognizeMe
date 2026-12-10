@@ -3,12 +3,15 @@
 //  RecognizeMeCommandIPC.swift
 //  RecognizeMeShared
 //
-//  Authenticated local Unix Domain Socket control channel between `RecognizeMe.prefPane`
-//  (hosted in Apple's System Settings legacyLoader XPC service) and `RecognizeMe.app`:
+//  Authenticated local Unix Domain Socket control channel between RecognizeMe's settings
+//  hosts (`RecognizeMe.prefPane` inside Apple's System Settings legacyLoader XPC service,
+//  and the standalone `/Applications/RecognizeMe Settings.app`) and `RecognizeMe.app`:
 //    - Socket resides in a `0700` user directory with `0600` permissions.
 //    - Every incoming connection is authenticated via kernel `LOCAL_PEERCRED` (same UID)
 //      and `LOCAL_PEERTOKEN` (`audit_token_t` -> `SecCodeCopyGuestWithAttributes`), accepting
-//      only Apple-signed System Settings host processes or `RecognizeMe.app` itself.
+//      only Apple-signed System Settings host processes, same-team-signed `RecognizeMe Settings.app`
+//      (or verified canonical ad-hoc bundle when `RecognizeMe.app` itself is ad-hoc signed),
+//      or `RecognizeMe.app` itself.
 //    - Rejects unauthenticated local processes and sandboxed callers fail-closed.
 //
 
@@ -84,8 +87,31 @@ nonisolated enum RecognizeMeCommandSocket {
 
 // MARK: - Peer Code-Signature Verifier (Kernel Audit Token)
 
-private nonisolated enum RecognizeMeIPCPeerVerifier {
+nonisolated enum RecognizeMeIPCPeerVerifier {
+    enum SelfSigningProfile: Equatable, Sendable {
+        case appleChained(teamID: String)
+        case adhoc
+        case unknown
+    }
+
     private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "CommandIPC")
+
+    /// Validates an Apple 10-character alphanumeric Team Identifier (e.g. `963SN9ZCQ5`).
+    static func isValidTeamIdentifier(_ raw: String) -> Bool {
+        raw.count == 10 && raw.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+        }
+    }
+
+    /// Builds the Security requirement string authorizing the standalone `RecognizeMe Settings.app`
+    /// host signed by the exact same Apple Developer Team ID as `RecognizeMe.app`.
+    static func settingsAppRequirementString(forTeamID teamID: String) -> String? {
+        guard isValidTeamIdentifier(teamID) else { return nil }
+        return """
+        anchor apple generic and identifier "\(RecognizeMeSharedPaths.settingsAppBundleIdentifier)" and certificate leaf[subject.OU] = "\(teamID)"
+        """
+    }
 
     /// Apple-signed System Settings / PreferencePanes host processes that load `RecognizeMe.prefPane`.
     nonisolated(unsafe) private static let appleSettingsHostRequirement: SecRequirement? = {
@@ -99,6 +125,14 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
         """ as CFString
         var req: SecRequirement?
         guard SecRequirementCreateWithString(expr, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    nonisolated(unsafe) private static let appleGenericRequirement: SecRequirement? = {
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &req) == errSecSuccess else {
             return nil
         }
         return req
@@ -120,6 +154,211 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
         }
         return req
     }()
+
+    /// Classifies how the current `RecognizeMe.app` server binary is signed so the peer verifier
+    /// applies the exact same trust standard to `RecognizeMe Settings.app` (never downgrading an
+    /// Apple-signed agent to accept ad-hoc peers).
+    private static let selfSigningProfile: SelfSigningProfile = {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else {
+            return .unknown
+        }
+        var selfStaticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &selfStaticCode) == errSecSuccess, let selfStaticCode else {
+            return .unknown
+        }
+        var infoRef: CFDictionary?
+        let status = SecCodeCopySigningInformation(
+            selfStaticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoRef
+        )
+        guard status == errSecSuccess, let info = infoRef as? [String: Any] else {
+            return .unknown
+        }
+
+        let flags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        if (flags & SecCodeSignatureFlags.adhoc.rawValue) != 0 {
+            return .adhoc
+        }
+
+        if let appleGeneric = appleGenericRequirement,
+           SecStaticCodeCheckValidity(selfStaticCode, [], appleGeneric) == errSecSuccess,
+           let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+           isValidTeamIdentifier(teamID) {
+            return .appleChained(teamID: teamID)
+        }
+        return .unknown
+    }()
+
+    /// Same-team Apple-signed requirement for standalone `/Applications/RecognizeMe Settings.app`.
+    nonisolated(unsafe) private static let settingsAppRequirement: SecRequirement? = {
+        guard case .appleChained(let teamID) = selfSigningProfile,
+              let expr = settingsAppRequirementString(forTeamID: teamID) else {
+            return nil
+        }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(expr as CFString, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    /// Verifies `path` is a real directory (not a symlink) owned by one of `allowedUIDs`,
+    /// never world-writable, and rejecting group-writable bits unless `allowGroupWritable` is set
+    /// (needed for macOS's standard `root:admin 0775` `/Applications` parent directory).
+    static func isVerifiedRegularDirectory(
+        _ path: String,
+        allowedUIDs: Set<uid_t>,
+        allowGroupWritable: Bool = false
+    ) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+        let forbiddenMask: mode_t = allowGroupWritable ? 0o002 : 0o022
+        return isDir && allowedUIDs.contains(st.st_uid) && (st.st_mode & forbiddenMask) == 0
+    }
+
+    /// Strict ad-hoc fallback active ONLY when `RecognizeMe.app` itself is ad-hoc signed
+    /// (e.g. temporary CI `--allow-adhoc` builds). Requires an intact signature, exact bundle ID,
+    /// matching live/on-disk CDHash, matching app version/build, and either root-owned
+    /// `/Applications/RecognizeMe Settings.app` or a same-owner sibling `RecognizeMe Settings.app`
+    /// next to the running `RecognizeMe.app` bundle.
+    private static func isAuthorizedAdhocSettingsApp(peerCode: SecCode) -> Bool {
+        guard selfSigningProfile == .adhoc else { return false }
+        guard SecCodeCheckValidity(peerCode, [], nil) == errSecSuccess else { return false }
+
+        var peerStaticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(peerCode, [], &peerStaticCode) == errSecSuccess,
+              let peerStaticCode else {
+            return false
+        }
+
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            peerStaticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoRef
+        ) == errSecSuccess,
+              let info = infoRef as? [String: Any],
+              (info[kSecCodeInfoIdentifier as String] as? String) == RecognizeMeSharedPaths.settingsAppBundleIdentifier,
+              let peerCDHash = info[kSecCodeInfoUnique as String] as? Data,
+              !peerCDHash.isEmpty else {
+            return false
+        }
+
+        var pathRef: CFURL?
+        guard SecCodeCopyPath(peerStaticCode, [], &pathRef) == errSecSuccess,
+              let rawPeerURL = pathRef as URL? else {
+            return false
+        }
+        let peerBundleURL: URL = {
+            if rawPeerURL.pathExtension == "app" {
+                return rawPeerURL
+            }
+            let macOSDir = rawPeerURL.deletingLastPathComponent()
+            let contentsDir = macOSDir.deletingLastPathComponent()
+            let appDir = contentsDir.deletingLastPathComponent()
+            if macOSDir.lastPathComponent == "MacOS",
+               contentsDir.lastPathComponent == "Contents",
+               appDir.pathExtension == "app" {
+                return appDir
+            }
+            return rawPeerURL
+        }()
+
+        guard peerBundleURL.pathExtension == "app" else { return false }
+        let canonicalInstalledPath = RecognizeMeSharedPaths.installedSettingsAppURL.path
+        let peerPath = peerBundleURL.path
+        guard peerBundleURL.resolvingSymlinksInPath().standardizedFileURL.path == peerPath else {
+            return false
+        }
+
+        let isCanonicalInstalled: Bool = {
+            guard peerPath == canonicalInstalledPath else { return false }
+            // Standard macOS `/Applications` is `root:admin 0775`; the installed app bundle itself
+            // must be root-owned and neither group- nor world-writable (`root:wheel 0755`).
+            guard isVerifiedRegularDirectory("/Applications", allowedUIDs: [0], allowGroupWritable: true) else {
+                return false
+            }
+            return isVerifiedRegularDirectory(canonicalInstalledPath, allowedUIDs: [0], allowGroupWritable: false)
+        }()
+
+        let isTrustedSibling: Bool = {
+            let selfBundleURL = Bundle.main.bundleURL
+            guard selfBundleURL.pathExtension == "app",
+                  selfBundleURL.resolvingSymlinksInPath().standardizedFileURL.path == selfBundleURL.path else {
+                return false
+            }
+            var selfSt = stat()
+            guard lstat(selfBundleURL.path, &selfSt) == 0,
+                  (selfSt.st_mode & S_IFMT) == S_IFDIR else {
+                return false
+            }
+            // If `RecognizeMe.app` is root-owned (installed), never accept a user-owned sibling bundle.
+            let siblingAllowedUIDs: Set<uid_t>
+            if selfSt.st_uid == 0 {
+                siblingAllowedUIDs = [0]
+            } else if selfSt.st_uid == geteuid() {
+                siblingAllowedUIDs = [0, geteuid()]
+            } else {
+                return false
+            }
+
+            let parentURL = selfBundleURL.deletingLastPathComponent()
+            let expectedSibling = parentURL
+                .appendingPathComponent(RecognizeMeSharedPaths.installedSettingsAppURL.lastPathComponent, isDirectory: true)
+            guard peerPath == expectedSibling.path else { return false }
+            let parentPath = parentURL.path
+            guard isVerifiedRegularDirectory(
+                parentPath,
+                allowedUIDs: [0, selfSt.st_uid],
+                allowGroupWritable: parentPath == "/Applications"
+            ) else {
+                return false
+            }
+            return isVerifiedRegularDirectory(peerPath, allowedUIDs: siblingAllowedUIDs, allowGroupWritable: false)
+        }()
+
+        guard isCanonicalInstalled || isTrustedSibling else {
+            return false
+        }
+
+        var diskStaticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(peerBundleURL as CFURL, [], &diskStaticCode) == errSecSuccess,
+              let diskStaticCode,
+              SecStaticCodeCheckValidity(diskStaticCode, [], nil) == errSecSuccess else {
+            return false
+        }
+
+        var diskInfoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            diskStaticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &diskInfoRef
+        ) == errSecSuccess,
+              let diskInfo = diskInfoRef as? [String: Any],
+              let diskCDHash = diskInfo[kSecCodeInfoUnique as String] as? Data,
+              diskCDHash == peerCDHash else {
+            return false
+        }
+
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            guard let peerPlist = diskInfo[kSecCodeInfoPList as String] as? [String: Any] else {
+                return false
+            }
+            if let selfShort = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+               (peerPlist["CFBundleShortVersionString"] as? String) != selfShort {
+                return false
+            }
+            if let selfBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+               (peerPlist["CFBundleVersion"] as? String) != selfBuild {
+                return false
+            }
+        }
+
+        return true
+    }
 
     static func isAuthorizedPeer(clientFD: Int32) -> Bool {
         // 1. Verify kernel-reported effective UID matches current user.
@@ -149,17 +388,24 @@ private nonisolated enum RecognizeMeIPCPeerVerifier {
             return false
         }
 
-        // 3. Accept Apple-signed System Settings hosts or RecognizeMe itself.
+        // 3. Accept Apple-signed System Settings hosts, same-team RecognizeMe Settings.app, or RecognizeMe itself.
         if let appleReq = appleSettingsHostRequirement,
            SecCodeCheckValidity(peerCode, [], appleReq) == errSecSuccess {
+            return true
+        }
+        if let settingsAppReq = settingsAppRequirement,
+           SecCodeCheckValidity(peerCode, [], settingsAppReq) == errSecSuccess {
             return true
         }
         if let selfReq = selfDesignatedRequirement,
            SecCodeCheckValidity(peerCode, [], selfReq) == errSecSuccess {
             return true
         }
+        if isAuthorizedAdhocSettingsApp(peerCode: peerCode) {
+            return true
+        }
 
-        logger.warning("Rejected unauthorized IPC peer (code signature did not match System Settings host or RecognizeMe).")
+        logger.warning("Rejected unauthorized IPC peer (code signature did not match System Settings host, RecognizeMe Settings.app, or RecognizeMe).")
         return false
     }
 }
@@ -420,7 +666,7 @@ nonisolated final class RecognizeMeCommandServer: Sendable {
     }
 }
 
-// MARK: - Authenticated Command Client (Used by `RecognizeMe.prefPane`)
+// MARK: - Authenticated Command Client (Used by Settings Hosts)
 
 nonisolated enum RecognizeMeIPCResult: Equatable, Sendable {
     case ok

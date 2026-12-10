@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-//  RecognizeMePrefPaneView.swift
-//  RecognizeMeSettings (RecognizeMe.prefPane)
+//  RecognizeMeSettingsView.swift
+//  RecognizeMeSettingsUI
 //
-//  Native macOS System Settings preference pane using SwiftUI's grouped `Form`:
+//  Single-source-of-truth native macOS Settings view shared by BOTH settings hosts:
+//    - Host A: `RecognizeMe.prefPane` inside macOS System Settings
+//    - Host B: `/Applications/RecognizeMe Settings.app` standalone window
+//
+//  Grouped `Form` sections (identical across both hosts):
 //    1. `Password` section: login password status and Change… / Remove actions.
 //    2. `Face Recognition` section: enrolled circular Face slots, Add Face button,
 //       toggles, and template evolution controls.
 //    3. `Security & Permissions` section: failure limit, idle timeout, and permissions.
-//    4. `About` section: View Project, Anti-Spoofing Model (Hugging Face), and About Author links.
+//    4. `About` section: View Project, Anti-Spoofing Model (Hugging Face), About Author, Diagnostics.
 //    5. Footer bar: app & anti-spoofing model versions, Check for Updates…, and Uninstall….
-//
-//  Inner scrolling stays disabled whenever the Form fits inside the ViewBridge pane bounds
-//  so System Settings' outer `ScrollView` owns scrolling; it automatically enables only as a
-//  safety fallback if dynamic content grows taller than the host-allocated ViewBridge frame.
 //
 
 import AppKit
@@ -22,14 +22,18 @@ import SwiftUI
 
 @MainActor
 @Observable
-final class PrefPaneLayoutState {
-    var isInnerScrollDisabled: Bool = true
+final class SettingsLayoutState {
+    var isInnerScrollDisabled: Bool
     @ObservationIgnored var onMeasuredHeightChange: ((CGFloat) -> Void)?
+
+    init(isInnerScrollDisabled: Bool = true) {
+        self.isInnerScrollDisabled = isInnerScrollDisabled
+    }
 }
 
-struct RecognizeMePrefPaneView: View {
-    @Bindable var model: PrefPaneViewModel
-    @Bindable var layoutState: PrefPaneLayoutState
+struct RecognizeMeSettingsView: View {
+    @Bindable var model: SettingsViewModel
+    let layoutState: SettingsLayoutState
 
     private var pendingDeleteFace: EnrolledFaceSlotSnapshot? {
         if case .deleteFace(let face) = model.pendingConfirmation {
@@ -60,14 +64,14 @@ struct RecognizeMePrefPaneView: View {
             isPresented: $model.isUninstallConfirmPresented
         ) {
             Button(
-                L10n.string("pane.dialog.uninstall.confirmButton"),
+                model.uninstallConfirmButtonTitle,
                 role: .destructive
             ) {
                 model.executeOrderedUninstall()
             }
             Button(L10n.string("pane.dialog.cancelButton"), role: .cancel) {}
         } message: {
-            Text(L10n.string("pane.dialog.uninstall.message"))
+            Text(model.uninstallConfirmMessage)
         }
         .alert(
             deleteFaceDialogTitle,
@@ -137,7 +141,7 @@ struct RecognizeMePrefPaneView: View {
 // MARK: - Section 1: Password
 
 private struct PasswordSectionView: View {
-    @Bindable var model: PrefPaneViewModel
+    let model: SettingsViewModel
 
     private var passwordRowDescription: String {
         if model.hasEscrowedSecret {
@@ -189,7 +193,7 @@ private struct PasswordSectionView: View {
 // MARK: - Section 2: Face Recognition
 
 private struct FaceRecognitionSectionView: View {
-    @Bindable var model: PrefPaneViewModel
+    @Bindable var model: SettingsViewModel
 
     private var faceSectionSubtitle: String {
         if model.enrolledCount > RecognizeMeSharedPaths.maxEnrolledFaces {
@@ -369,7 +373,7 @@ private struct FaceRecognitionSectionView: View {
                 HStack(alignment: .top, spacing: 32) {
                     Spacer(minLength: 0)
 
-                    ForEach(Array(model.enrolledFaces.prefix(RecognizeMeSharedPaths.maxEnrolledFaces))) { face in
+                    ForEach(model.enrolledFaces.prefix(RecognizeMeSharedPaths.maxEnrolledFaces)) { face in
                         let isAlternate = (face.role == .alternate)
                         EnrolledFaceSlotView(
                             title: faceSlotTitle(for: face.role),
@@ -431,7 +435,7 @@ private struct FaceRecognitionSectionView: View {
 // MARK: - Section 3: Security & Permissions
 
 private struct SecurityPermissionsSectionView: View {
-    @Bindable var model: PrefPaneViewModel
+    @Bindable var model: SettingsViewModel
 
     var body: some View {
         Section {
@@ -532,17 +536,17 @@ private struct SecurityPermissionsSectionView: View {
 // MARK: - Section 4: About & Footer
 
 private struct AboutSectionView: View {
-    @Bindable var model: PrefPaneViewModel
+    let model: SettingsViewModel
 
     var body: some View {
         Section {
             SettingsExternalLinkRow(
                 title: L10n.string("pane.about.viewProject"),
-                displayLabel: PrefPaneViewModel.projectRepositoryDisplayLabel,
-                destinationURL: PrefPaneViewModel.projectRepositoryURL,
+                displayLabel: SettingsViewModel.projectRepositoryDisplayLabel,
+                destinationURL: SettingsViewModel.projectRepositoryURL,
                 copyLinkTitle: L10n.string("pane.about.copyLink"),
                 onOpen: { model.openProjectRepository() },
-                onCopyLink: { model.copyLinkToPasteboard(PrefPaneViewModel.projectRepositoryURL) }
+                onCopyLink: { model.copyLinkToPasteboard(SettingsViewModel.projectRepositoryURL) }
             )
 
             SettingsExternalLinkRow(
@@ -556,11 +560,11 @@ private struct AboutSectionView: View {
 
             SettingsExternalLinkRow(
                 title: L10n.string("pane.about.aboutAuthor"),
-                displayLabel: PrefPaneViewModel.authorProfileDisplayLabel,
-                destinationURL: PrefPaneViewModel.authorProfileURL,
+                displayLabel: SettingsViewModel.authorProfileDisplayLabel,
+                destinationURL: SettingsViewModel.authorProfileURL,
                 copyLinkTitle: L10n.string("pane.about.copyLink"),
                 onOpen: { model.openAuthorProfile() },
-                onCopyLink: { model.copyLinkToPasteboard(PrefPaneViewModel.authorProfileURL) }
+                onCopyLink: { model.copyLinkToPasteboard(SettingsViewModel.authorProfileURL) }
             )
 
             LabeledContent {
@@ -581,13 +585,13 @@ private struct AboutSectionView: View {
         } header: {
             Text(L10n.string("pane.about.sectionTitle"))
         } footer: {
-            PrefPaneFooterView(model: model)
+            SettingsFooterView(model: model)
         }
     }
 }
 
-private struct PrefPaneFooterView: View {
-    @Bindable var model: PrefPaneViewModel
+private struct SettingsFooterView: View {
+    let model: SettingsViewModel
 
     private var actionButtons: some View {
         HStack(spacing: 8) {
@@ -605,40 +609,34 @@ private struct PrefPaneFooterView: View {
         }
     }
 
-    private var stackedVersionMetadata: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(L10n.format("pane.footer.version", model.appVersionDisplay))
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
+    @ViewBuilder
+    private func versionMetadata(wraps: Bool) -> some View {
+        let appVersion = Text(L10n.format("pane.footer.version", model.appVersionDisplay))
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+        let modelVersion = Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
+            .font(.caption)
+            .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
 
-            Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
-                .font(.caption)
-                .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
-                .lineLimit(1)
-        }
-        .fixedSize()
-    }
-
-    private var wrappingVersionMetadata: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(L10n.format("pane.footer.version", model.appVersionDisplay))
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text(L10n.format("pane.footer.antiSpoofModelVersion", model.antiSpoofModelVersionDisplay))
-                .font(.caption)
-                .foregroundStyle(model.isAntiSpoofModelManifestLoaded ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.orange))
-                .fixedSize(horizontal: false, vertical: true)
+        if wraps {
+            VStack(alignment: .leading, spacing: 2) {
+                appVersion.fixedSize(horizontal: false, vertical: true)
+                modelVersion.fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                appVersion.lineLimit(1)
+                modelVersion.lineLimit(1)
+            }
+            .fixedSize()
         }
     }
 
     var body: some View {
-        // Clean boxless footer bar directly on the System Settings canvas.
+        // Clean boxless footer bar directly on the settings canvas.
         // Uses `ViewThatFits` so compact locales keep metadata and buttons side-by-side while
         // verbose locales (e.g. Russian, German, French) place action buttons on their own full-width
-        // row so neither buttons nor version strings truncate at System Settings' 500 pt detail width.
+        // row so neither buttons nor version strings truncate at 500 pt width.
         VStack(alignment: .leading, spacing: 8) {
             if let banner = model.statusBannerMessage {
                 Text(banner)
@@ -649,7 +647,7 @@ private struct PrefPaneFooterView: View {
 
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 0) {
-                    stackedVersionMetadata
+                    versionMetadata(wraps: false)
                     Spacer(minLength: 12)
                     actionButtons
                 }
@@ -660,7 +658,7 @@ private struct PrefPaneFooterView: View {
                         actionButtons
                     }
 
-                    wrappingVersionMetadata
+                    versionMetadata(wraps: true)
                 }
             }
             .padding(.top, 8)

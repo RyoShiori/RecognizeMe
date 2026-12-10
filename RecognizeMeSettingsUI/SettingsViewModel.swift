@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-//  PrefPaneViewModel.swift
-//  RecognizeMeSettings (RecognizeMe.prefPane)
+//  SettingsViewModel.swift
+//  RecognizeMeSettingsUI
 //
-//  View model for the macOS System Settings preference pane.
+//  Shared view model for RecognizeMe's dual settings hosts:
+//    - Host A: `RecognizeMe.prefPane` (macOS System Settings)
+//    - Host B: `/Applications/RecognizeMe Settings.app` (standalone settings app)
+//
 //  Reads/writes `~/Library/Application Support/RecognizeMe/settings.json`,
-//  observes `agent-status.json` + live agent process state, delegates heavy actions
-//  (onboarding/enrollment, SMAppService login item, Keychain escrow writes) to
-//  `RecognizeMe.app`, and orchestrates the strict 5-step ordered uninstall with a
-//  single administrator authorization prompt.
+//  observes both `agent-status.json` (`statusDidUpdateNotification`) and
+//  `settings.json` (`settingsDidChangeNotification`) for instant cross-host sync,
+//  delegates heavy actions (onboarding/enrollment, SMAppService login item,
+//  Keychain escrow writes, Sparkle updates, diagnostic export) to `RecognizeMe.app`,
+//  and orchestrates clean ordered uninstallation removing both hosts, any user
+//  prefPane copy, the agent, encrypted templates, Keychain credentials, and PKG receipts.
 //
 
 import AppKit
 import Foundation
 import Observation
 
-enum PrefPaneConfirmation: Equatable {
+enum SettingsHostKind: String, Equatable, Sendable {
+    case prefPane
+    case settingsApp
+}
+
+enum SettingsConfirmation: Equatable {
     case deleteFace(EnrolledFaceSlotSnapshot)
     case removePassword
     case uninstall
@@ -23,34 +33,40 @@ enum PrefPaneConfirmation: Equatable {
 
 @MainActor
 @Observable
-final class PrefPaneViewModel {
+final class SettingsViewModel {
     private static let settingsSaveQueue = DispatchQueue(
-        label: "ryo.RecognizeMe.prefPaneSettingsSave",
+        label: "ryo.RecognizeMe.settingsSave",
         qos: .userInitiated
     )
 
-    // MARK: - Persisted Settings (Panel Writes -> Agent Reads)
+    @ObservationIgnored let hostKind: SettingsHostKind
+    @ObservationIgnored let hostBundle: Bundle
+    @ObservationIgnored private let settingsFileURL: URL
+    @ObservationIgnored private let statusFileURL: URL
+    @ObservationIgnored private let vaultDirectoryURL: URL
+    @ObservationIgnored private let notificationObject: String
 
-    var settings: RecognizeMeSettings = RecognizeMeSettingsStore.loadSettings()
+    // MARK: - Persisted Settings (Shared Hosts Write -> Agent & Peer Host Read)
+
+    var settings: RecognizeMeSettings
 
     // MARK: - Live Agent & Vault Status
 
-    private(set) var status: RecognizeMeAgentStatusSnapshot? = RecognizeMeSettingsStore.loadStatusSnapshot()
-    private(set) var offlineVault: VaultOfflineSummary = RecognizeMeSettingsStore.probeOfflineVaultSummary()
+    private(set) var status: RecognizeMeAgentStatusSnapshot?
+    private(set) var offlineVault: VaultOfflineSummary
     private(set) var isAgentProcessAlive: Bool = RecognizeMeSettingsStore.isMainAppRunning()
     private(set) var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var dynamicFaces: [EnrolledFaceSlotSnapshot] = []
-    private(set) var antiSpoofModelManifest: AntiSpoofModelManifest? = AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
-        primaryBundle: Bundle(for: RecognizeMePrefPane.self)
-    )
+    private(set) var antiSpoofModelManifest: AntiSpoofModelManifest?
     var statusBannerMessage: String? = nil
     private(set) var isPerformingUninstall: Bool = false
     private(set) var isRevokingExternalCameraApproval: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
     private(set) var isCheckingForUpdates: Bool = false
-    var pendingConfirmation: PrefPaneConfirmation? = nil
+    var pendingConfirmation: SettingsConfirmation? = nil
 
     @ObservationIgnored nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var settingsObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var pollTimer: Timer?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var cameraPermissionTask: Task<Void, Never>?
@@ -58,17 +74,48 @@ final class PrefPaneViewModel {
     @ObservationIgnored private var isActive: Bool = false
     @ObservationIgnored private var isRefreshing: Bool = false
     @ObservationIgnored private var needsFollowUpRefresh: Bool = false
+    @ObservationIgnored private var pendingSettingsWriteGeneration: UInt64 = 0
+    @ObservationIgnored private var completedSettingsWriteGeneration: UInt64 = 0
+    @ObservationIgnored private var deferredRefreshAfterLocalWrite: Bool = false
     @ObservationIgnored private var lastManifestAppPath: String? = nil
     @ObservationIgnored private var updateCheckGeneration: UInt64 = 0
 
-    init() {
-        self.lastManifestAppPath = status?.appBundlePath
+    init(
+        hostKind: SettingsHostKind,
+        hostBundle: Bundle? = nil,
+        settingsFileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
+        statusFileURL: URL = RecognizeMeSharedPaths.statusFileURL,
+        vaultDirectoryURL: URL = RecognizeMeSharedPaths.vaultDirectoryURL,
+        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier
+    ) {
+        let resolvedBundle = hostBundle ?? Bundle(for: SettingsViewModel.self)
+        let initialSettings = RecognizeMeSettingsStore.loadSettings(from: settingsFileURL)
+        let initialStatus = RecognizeMeSettingsStore.loadStatusSnapshot(from: statusFileURL)
+        let initialVault = RecognizeMeSettingsStore.probeOfflineVaultSummary(vaultDirectoryURL: vaultDirectoryURL)
+        self.hostKind = hostKind
+        self.hostBundle = resolvedBundle
+        self.settingsFileURL = settingsFileURL
+        self.statusFileURL = statusFileURL
+        self.vaultDirectoryURL = vaultDirectoryURL
+        self.notificationObject = notificationObject
+        self.settings = initialSettings
+        self.status = initialStatus
+        self.offlineVault = initialVault
+        self.lastManifestAppPath = initialStatus?.appBundlePath
+        self.antiSpoofModelManifest = AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
+            primaryBundle: resolvedBundle,
+            lastReportedAppPath: initialStatus?.appBundlePath
+        )
         recomputeDerivedFaces()
     }
 
     deinit {
+        let dnc = DistributedNotificationCenter.default()
         if let obs = statusObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
+            dnc.removeObserver(obs)
+        }
+        if let obs = settingsObserver {
+            dnc.removeObserver(obs)
         }
         pollTimer?.invalidate()
     }
@@ -157,6 +204,35 @@ final class PrefPaneViewModel {
             if !newValue && pendingConfirmation == .removePassword {
                 pendingConfirmation = nil
             }
+        }
+    }
+
+    // MARK: - Host-Accurate Uninstall Dialog Copy
+
+    var uninstallConfirmButtonTitle: String {
+        switch hostKind {
+        case .prefPane:
+            return L10n.string("pane.dialog.uninstall.confirmButton")
+        case .settingsApp:
+            return L10n.string("pane.dialog.uninstall.appConfirmButton")
+        }
+    }
+
+    var uninstallConfirmMessage: String {
+        switch hostKind {
+        case .prefPane:
+            return L10n.string("pane.dialog.uninstall.message")
+        case .settingsApp:
+            return L10n.string("pane.dialog.uninstall.appMessage")
+        }
+    }
+
+    private var uninstallPreparingBannerText: String {
+        switch hostKind {
+        case .prefPane:
+            return L10n.string("pane.banner.uninstallPreparing")
+        case .settingsApp:
+            return L10n.string("pane.banner.uninstallAppPreparing")
         }
     }
 
@@ -306,7 +382,7 @@ final class PrefPaneViewModel {
         if isAgentProcessAlive, let v = status?.appVersion, !v.isEmpty {
             return v
         }
-        return RecognizeMeSettingsStore.currentBundleVersionString(bundle: Bundle(for: RecognizeMePrefPane.self))
+        return RecognizeMeSettingsStore.currentBundleVersionString(bundle: hostBundle)
     }
 
     var isAntiSpoofModelManifestLoaded: Bool {
@@ -339,34 +415,64 @@ final class PrefPaneViewModel {
     }
 
     func startObserving() {
-        guard statusObserver == nil else { return }
-        statusObserver = DistributedNotificationCenter.default().addObserver(
-            forName: RecognizeMeIPC.statusDidUpdateNotification,
-            object: RecognizeMeSharedPaths.appBundleIdentifier,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isActive else { return }
-                self.refreshNow()
+        let dnc = DistributedNotificationCenter.default()
+        if statusObserver == nil {
+            statusObserver = dnc.addObserver(
+                forName: RecognizeMeIPC.statusDidUpdateNotification,
+                object: notificationObject,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.refreshNow()
+                }
             }
         }
 
-        // Live state changes arrive immediately via `statusDidUpdateNotification`; this low-frequency
-        // timer only catches process termination / external vault changes without burning CPU.
-        let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isActive else { return }
-                self.refreshNow()
+        // Observe `settingsDidChangeNotification` directly so edits made in one host
+        // (System Settings prefPane or standalone Settings app) reflect immediately in the other,
+        // even when the background agent is stopped or the change does not mutate `agent-status.json`.
+        if settingsObserver == nil {
+            settingsObserver = dnc.addObserver(
+                forName: RecognizeMeIPC.settingsDidChangeNotification,
+                object: notificationObject,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    if self.completedSettingsWriteGeneration < self.pendingSettingsWriteGeneration {
+                        self.deferredRefreshAfterLocalWrite = true
+                        return
+                    }
+                    self.refreshNow()
+                }
             }
         }
-        timer.tolerance = 1.0
-        pollTimer = timer
+
+        // Live state changes arrive immediately via `statusDidUpdateNotification` and
+        // `settingsDidChangeNotification`; this low-frequency timer only catches process
+        // termination / external vault changes without burning CPU.
+        if pollTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.refreshNow()
+                }
+            }
+            timer.tolerance = 1.0
+            pollTimer = timer
+        }
     }
 
     func stopObserving() {
+        let dnc = DistributedNotificationCenter.default()
         if let obs = statusObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
+            dnc.removeObserver(obs)
             statusObserver = nil
+        }
+        if let obs = settingsObserver {
+            dnc.removeObserver(obs)
+            settingsObserver = nil
         }
         pollTimer?.invalidate()
         pollTimer = nil
@@ -377,6 +483,7 @@ final class PrefPaneViewModel {
         cameraPermissionTask = nil
         isRefreshing = false
         needsFollowUpRefresh = false
+        deferredRefreshAfterLocalWrite = false
 
         for task in followUpTasks {
             task.cancel()
@@ -387,7 +494,7 @@ final class PrefPaneViewModel {
         isCheckingForUpdates = false
     }
 
-    /// Coalesced off-main disk refresh that updates `@Observable` properties only while the pane
+    /// Coalesced off-main disk refresh that updates `@Observable` properties only while the host
     /// is active and values actually changed (preventing SwiftUI layout passes during ViewBridge teardown).
     func refreshNow() {
         guard isActive else { return }
@@ -398,26 +505,31 @@ final class PrefPaneViewModel {
         isRefreshing = true
         needsFollowUpRefresh = false
 
+        let writeGenAtStart = pendingSettingsWriteGeneration
+        let primaryBundle = hostBundle
+        let settingsURL = settingsFileURL
+        let statusURL = statusFileURL
+        let vaultURL = vaultDirectoryURL
+
         refreshTask?.cancel()
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let prefPaneBundle = Bundle(for: RecognizeMePrefPane.self)
             let existingManifest = self.antiSpoofModelManifest
             let existingManifestAppPath = self.lastManifestAppPath
             let alive = RecognizeMeSettingsStore.isMainAppRunning()
             let loaded = await Task.detached(priority: .utility) {
-                let loadedStatus = RecognizeMeSettingsStore.loadStatusSnapshot()
-                let loadedSettings = RecognizeMeSettingsStore.loadSettings()
+                let loadedStatus = RecognizeMeSettingsStore.loadStatusSnapshot(from: statusURL)
+                let loadedSettings = RecognizeMeSettingsStore.loadSettings(from: settingsURL)
                 let hasAuthoritativeLiveFaces = alive
                     && loadedStatus != nil
                     && (!(loadedStatus?.enrolledFaces.isEmpty ?? true) || loadedStatus?.enrolledUserCount == 0)
                 let loadedOfflineVault: VaultOfflineSummary? = hasAuthoritativeLiveFaces
                     ? nil
-                    : RecognizeMeSettingsStore.probeOfflineVaultSummary()
+                    : RecognizeMeSettingsStore.probeOfflineVaultSummary(vaultDirectoryURL: vaultURL)
                 let needsManifestLoad = (existingManifest == nil) || (loadedStatus?.appBundlePath != existingManifestAppPath)
                 let loadedManifest: AntiSpoofModelManifest? = needsManifestLoad
                     ? AntiSpoofModelManifest.loadFromBundleOrInstalledApp(
-                        primaryBundle: prefPaneBundle,
+                        primaryBundle: primaryBundle,
                         lastReportedAppPath: loadedStatus?.appBundlePath
                     )
                     : existingManifest
@@ -436,9 +548,15 @@ final class PrefPaneViewModel {
                 return
             }
 
-            if !self.settings.isContentEquivalent(to: loaded.settings) {
-                self.settings = loaded.settings
+            if self.pendingSettingsWriteGeneration == writeGenAtStart
+                && self.completedSettingsWriteGeneration == self.pendingSettingsWriteGeneration {
+                if !self.settings.isContentEquivalent(to: loaded.settings) {
+                    self.settings = loaded.settings
+                }
+            } else {
+                self.deferredRefreshAfterLocalWrite = true
             }
+
             var facesInputChanged = false
             let statusChanged: Bool
             switch (self.status, loaded.status) {
@@ -490,8 +608,32 @@ final class PrefPaneViewModel {
     // MARK: - Settings Mutations (Serialized Off-Main Atomic Writes to `settings.json`)
 
     private func persistSettings(_ updated: RecognizeMeSettings) {
-        Self.settingsSaveQueue.async {
-            RecognizeMeSettingsStore.saveSettings(updated, notify: true)
+        pendingSettingsWriteGeneration &+= 1
+        let writeGeneration = pendingSettingsWriteGeneration
+        let settingsURL = settingsFileURL
+        let notifObject = notificationObject
+        Self.settingsSaveQueue.async { [weak self] in
+            let saved = RecognizeMeSettingsStore.saveSettings(
+                updated,
+                to: settingsURL,
+                notify: true,
+                notificationObject: notifObject
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if writeGeneration > self.completedSettingsWriteGeneration {
+                    self.completedSettingsWriteGeneration = writeGeneration
+                }
+                if !saved {
+                    self.deferredRefreshAfterLocalWrite = true
+                }
+                if self.completedSettingsWriteGeneration == self.pendingSettingsWriteGeneration
+                    && self.deferredRefreshAfterLocalWrite
+                    && self.isActive {
+                    self.deferredRefreshAfterLocalWrite = false
+                    self.refreshNow()
+                }
+            }
         }
     }
 
@@ -576,6 +718,8 @@ final class PrefPaneViewModel {
         openAppWindowOrCommand(.openSetup, launchArguments: ["--open-setup"])
     }
 
+    /// Always delegates Sparkle update checks to the resident `RecognizeMe.app` process
+    /// (neither `RecognizeMe.prefPane` nor `RecognizeMe Settings.app` hosts an updater).
     func checkForUpdates() {
         guard !isPerformingUninstall, !isCheckingForUpdates else { return }
         statusBannerMessage = nil
@@ -949,13 +1093,14 @@ final class PrefPaneViewModel {
         statusBannerMessage = nil
         cameraPermissionTask?.cancel()
         cameraPermissionTask = nil
+        let sourceValue = hostKind.rawValue
         if RecognizeMeSettingsStore.isMainAppRunning() {
             cameraPermissionTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let delivered = await RecognizeMeIPC.sendCommandAndWait(
                     .requestCameraAccess,
                     extra: [
-                        "source": "prefPane",
+                        "source": sourceValue,
                         "openSettingsIfDenied": "1",
                     ],
                     timeoutSeconds: 2.0
@@ -1007,14 +1152,14 @@ final class PrefPaneViewModel {
 
     var antiSpoofModelRepositoryURL: String {
         if let repo = antiSpoofModelManifest?.repository?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !repo.isEmpty {
-            return repo
+           let validated = Self.validatedHTTPSURL(from: repo) {
+            return validated.absoluteString
         }
         return Self.defaultAntiSpoofModelRepositoryURL
     }
 
     var antiSpoofModelRepositoryDisplayLabel: String {
-        if let url = URL(string: antiSpoofModelRepositoryURL),
+        if let url = Self.validatedHTTPSURL(from: antiSpoofModelRepositoryURL),
            !url.lastPathComponent.isEmpty,
            url.lastPathComponent != "/" {
             return url.lastPathComponent
@@ -1023,15 +1168,15 @@ final class PrefPaneViewModel {
     }
 
     func openProjectRepository() {
-        openURL(Self.projectRepositoryURL)
+        openHTTPSURL(Self.projectRepositoryURL)
     }
 
     func openAntiSpoofModelRepository() {
-        openURL(antiSpoofModelRepositoryURL)
+        openHTTPSURL(antiSpoofModelRepositoryURL)
     }
 
     func openAuthorProfile() {
-        openURL(Self.authorProfileURL)
+        openHTTPSURL(Self.authorProfileURL)
     }
 
     func copyLinkToPasteboard(_ rawURL: String) {
@@ -1040,26 +1185,37 @@ final class PrefPaneViewModel {
         pasteboard.setString(rawURL, forType: .string)
     }
 
-    private func openURL(_ raw: String) {
-        if let url = URL(string: raw) {
+    nonisolated static func validatedHTTPSURL(from raw: String) -> URL? {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    private func openHTTPSURL(_ raw: String) {
+        if let url = Self.validatedHTTPSURL(from: raw) {
             NSWorkspace.shared.open(url)
         }
     }
 
-    // MARK: - Strict 5-Step Ordered Uninstall (Single Admin Authorization)
+    // MARK: - Strict 5-Step Ordered Uninstall (Single Admin Authorization, Dual-Host Cleanup)
 
-    /// Executes the 5-step uninstall sequence:
+    /// Executes the ordered uninstall sequence cleanly from either settings host:
     ///   1. Stop agent & unregister Login Item (`SMAppService.mainApp`)
-    ///   2. Quit System Settings & delete `RecognizeMe.prefPane`
+    ///   2. Quit both `RecognizeMe Settings.app` and `System Settings` (if open) before deleting
+    ///      `/Library/PreferencePanes/RecognizeMe.prefPane` and `/Applications/RecognizeMe Settings.app`
     ///   3. Delete `/Applications/RecognizeMe.app`
-    ///   4. Delete all encrypted face templates & Keychain credentials
-    ///   5. `pkgutil --forget` all RecognizeMe receipts
+    ///   4. Delete all user-scoped copies, encrypted face templates, preferences/caches, and Keychain credentials
+    ///   5. `pkgutil --forget` all RecognizeMe receipts (core app, prefPane, settingsApp, legacy)
     /// Requires a single administrator password prompt.
     func executeOrderedUninstall() {
         guard !isPerformingUninstall else { return }
         pendingConfirmation = nil
         isPerformingUninstall = true
-        statusBannerMessage = L10n.string("pane.banner.uninstallPreparing")
+        statusBannerMessage = uninstallPreparingBannerText
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1073,8 +1229,9 @@ final class PrefPaneViewModel {
                 await Self.runHeadlessAppPrepareUninstall(timeoutSeconds: 4.0)
             }
 
-            // Launch a detached self-cleaning bash runner so quitting System Settings in Step 2
-            // never aborts Steps 2-5, and Steps 2-5 complete under ONE single admin authorization.
+            // Launch a detached self-cleaning bash runner so quitting System Settings or
+            // `RecognizeMe Settings.app` in Step 2 never aborts Steps 2-5, and Steps 2-5
+            // complete under ONE single admin authorization.
             do {
                 let scriptURL = try Self.writeDetachedUninstallScript()
                 let proc = Process()
@@ -1099,9 +1256,13 @@ final class PrefPaneViewModel {
     }
 
     private static func runHeadlessAppPrepareUninstall(timeoutSeconds: TimeInterval) async {
-        let executableURL = RecognizeMeSharedPaths.installedAppURL
-            .appendingPathComponent("Contents/MacOS/RecognizeMe")
-        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else { return }
+        let appURL = RecognizeMeSharedPaths.installedAppURL
+        let executableURL = appURL.appendingPathComponent("Contents/MacOS/RecognizeMe")
+        guard RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: appURL),
+              RecognizeMeSecureFileIO.isNonSymlinkRegularFile(at: executableURL),
+              FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+            return
+        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -1130,18 +1291,28 @@ final class PrefPaneViewModel {
         }
     }
 
-    private static func writeDetachedUninstallScript() throws -> URL {
-        let userName = NSUserName()
-        let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-        let appSupportDir = RecognizeMeSharedPaths.applicationSupportDirectory.path
-        let userPrefPane = RecognizeMeSharedPaths.userPrefPaneURL.path
-
+    nonisolated static func buildDetachedUninstallScriptContent(
+        userName: String = NSUserName(),
+        homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        appSupportDir: String = RecognizeMeSharedPaths.applicationSupportDirectory.path,
+        userPrefPane: String = RecognizeMeSharedPaths.userPrefPaneURL.path,
+        userSettingsApp: String = RecognizeMeSharedPaths.userSettingsAppURL.path,
+        adminPrompt: String = L10n.string("pane.uninstall.adminPrompt"),
+        notificationTitle: String = L10n.string("pane.uninstall.notificationTitle"),
+        notificationBody: String = L10n.string("pane.uninstall.notificationBody")
+    ) throws -> String {
         guard !userName.isEmpty,
+              !userName.contains("\n"),
+              !userName.contains("\r"),
+              !homeDir.contains("\n"),
+              !homeDir.contains("\r"),
               homeDir.hasPrefix("/"), homeDir != "/",
               appSupportDir.hasPrefix(homeDir + "/"),
               appSupportDir.hasSuffix("/Library/Application Support/RecognizeMe"),
               userPrefPane.hasPrefix(homeDir + "/"),
-              userPrefPane.hasSuffix("/Library/PreferencePanes/RecognizeMe.prefPane") else {
+              userPrefPane.hasSuffix("/Library/PreferencePanes/RecognizeMe.prefPane"),
+              userSettingsApp.hasPrefix(homeDir + "/"),
+              userSettingsApp.hasSuffix("/Applications/RecognizeMe Settings.app") else {
             throw NSError(
                 domain: "ryo.RecognizeMe.uninstall",
                 code: 1,
@@ -1149,18 +1320,19 @@ final class PrefPaneViewModel {
             )
         }
 
-        let tmpDir = FileManager.default.temporaryDirectory
-        let scriptURL = tmpDir.appendingPathComponent("recognizeme-uninstall-\(UUID().uuidString).sh")
         let heredocMarker = "EOF_ADMIN_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-
-        let adminPrompt = L10n.string("pane.uninstall.adminPrompt")
-        let notificationTitle = L10n.string("pane.uninstall.notificationTitle")
-        let notificationBody = L10n.string("pane.uninstall.notificationBody")
 
         let qUser = shellSingleQuoteEscape(userName)
         let qHome = shellSingleQuoteEscape(homeDir)
         let qAppSupport = shellSingleQuoteEscape(appSupportDir)
         let qUserPrefPane = shellSingleQuoteEscape(userPrefPane)
+        let qUserSettingsApp = shellSingleQuoteEscape(userSettingsApp)
+        let qSettingsAppProcess = shellSingleQuoteEscape(RecognizeMeSharedPaths.settingsAppProcessName)
+        let qInstalledApp = shellSingleQuoteEscape(RecognizeMeSharedPaths.installedAppURL.path)
+        let qInstalledSettingsApp = shellSingleQuoteEscape(RecognizeMeSharedPaths.installedSettingsAppURL.path)
+        let qSystemPrefPane = shellSingleQuoteEscape(RecognizeMeSharedPaths.systemPrefPaneURL.path)
+        let qAppBundleID = shellSingleQuoteEscape(RecognizeMeSharedPaths.appBundleIdentifier)
+        let qSettingsAppBundleID = shellSingleQuoteEscape(RecognizeMeSharedPaths.settingsAppBundleIdentifier)
         let qPrompt = shellSingleQuoteEscape(adminPrompt)
         let qNotifTitle = shellSingleQuoteEscape(notificationTitle)
         let qNotifBody = shellSingleQuoteEscape(notificationBody)
@@ -1173,7 +1345,7 @@ final class PrefPaneViewModel {
 
         // Single shell payload executed once with administrator privileges (Steps 1-5 strictly in order).
         // All user-derived paths are embedded strictly inside single-quoted literals with zero shell interpolation.
-        let finalScript = """
+        return """
         #!/bin/bash
         set -u
         SCRIPT_SELF="$0"
@@ -1187,58 +1359,87 @@ final class PrefPaneViewModel {
         trap cleanup_self EXIT
 
         TARGET_USER='\(qUser)'
+        SETTINGS_APP_PROC='\(qSettingsAppProcess)'
+
+        has_user_proc() {
+            local proc_name="$1"
+            if [ -n "$TARGET_USER" ]; then
+                /usr/bin/pgrep -u "$TARGET_USER" -x "$proc_name" >/dev/null 2>&1
+            else
+                /usr/bin/pgrep -x "$proc_name" >/dev/null 2>&1
+            fi
+        }
+
+        signal_user_proc() {
+            local sig="$1"
+            local proc_name="$2"
+            if [ -n "$TARGET_USER" ]; then
+                /usr/bin/pkill "$sig" -u "$TARGET_USER" -x "$proc_name" >/dev/null 2>&1 || true
+            else
+                /usr/bin/pkill "$sig" -x "$proc_name" >/dev/null 2>&1 || true
+            fi
+        }
 
         # Step 1 (belt-and-suspenders): ensure current user's RecognizeMe agent is completely stopped.
-        if [ -n "$TARGET_USER" ]; then
-            /usr/bin/pkill -u "$TARGET_USER" -x RecognizeMe >/dev/null 2>&1 || true
-        else
-            /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
+        if has_user_proc "RecognizeMe"; then
+            signal_user_proc "-TERM" "RecognizeMe"
+            for _ in 1 2 3 4 5 6 7 8; do
+                has_user_proc "RecognizeMe" || break
+                /bin/sleep 0.2
+            done
+            signal_user_proc "-KILL" "RecognizeMe"
         fi
 
-        # Step 2a: Quit System Settings BEFORE removing RecognizeMe.prefPane so the active pane is never pulled out mid-render.
-        /usr/bin/osascript -e 'tell application "System Settings" to quit' >/dev/null 2>&1 || true
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if [ -n "$TARGET_USER" ]; then
-                if ! /usr/bin/pgrep -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1; then
-                    break
-                fi
-            elif ! /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
-                break
-            fi
-            /bin/sleep 0.25
-        done
-        if [ -n "$TARGET_USER" ]; then
-            if /usr/bin/pgrep -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1; then
-                /usr/bin/pkill -KILL -u "$TARGET_USER" -x "System Settings" >/dev/null 2>&1 || true
-            fi
-            for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
-                /usr/bin/pkill -KILL -u "$TARGET_USER" -x "$LOADER" >/dev/null 2>&1 || true
+        # Step 2a: Quit RecognizeMe Settings.app BEFORE removing bundles so the active host exits cleanly.
+        if has_user_proc "$SETTINGS_APP_PROC"; then
+            signal_user_proc "-TERM" "$SETTINGS_APP_PROC"
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                has_user_proc "$SETTINGS_APP_PROC" || break
+                /bin/sleep 0.25
             done
-        else
-            if /usr/bin/pgrep -x "System Settings" >/dev/null 2>&1; then
-                /usr/bin/pkill -KILL -x "System Settings" >/dev/null 2>&1 || true
+            if has_user_proc "$SETTINGS_APP_PROC"; then
+                signal_user_proc "-KILL" "$SETTINGS_APP_PROC"
             fi
-            for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
-                /usr/bin/pkill -KILL -x "$LOADER" >/dev/null 2>&1 || true
-            done
         fi
+
+        # Step 2b: Quit System Settings (only if currently open) and flush legacy prefPane loaders
+        # BEFORE removing RecognizeMe.prefPane so the active pane is never pulled out mid-render.
+        if has_user_proc "System Settings"; then
+            /usr/bin/osascript -e 'tell application "System Settings" to quit' >/dev/null 2>&1 || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                has_user_proc "System Settings" || break
+                /bin/sleep 0.25
+            done
+            if has_user_proc "System Settings"; then
+                signal_user_proc "-KILL" "System Settings"
+            fi
+        fi
+        for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+            if has_user_proc "$LOADER"; then
+                signal_user_proc "-KILL" "$LOADER"
+            fi
+        done
 
         # Single administrator authorization block strictly restricted to root-owned system paths
         # (NEVER traverses or deletes paths inside unprivileged `$HOME`, eliminating symlink TOCTOU / CWE-59).
         read -r -d '' ADMIN_CMD <<'\(heredocMarker)' || true
         set -u
         TARGET_USER='\(qUser)'
+        SETTINGS_APP_PROC='\(qSettingsAppProcess)'
 
-        # 1. Final check: no RecognizeMe process alive
+        # 1. Final check: no RecognizeMe agent or standalone settings host alive
         if [ -n "$TARGET_USER" ]; then
-            /usr/bin/pkill -u "$TARGET_USER" -x RecognizeMe >/dev/null 2>&1 || true
+            /usr/bin/pkill -KILL -u "$TARGET_USER" -x RecognizeMe >/dev/null 2>&1 || true
+            /usr/bin/pkill -KILL -u "$TARGET_USER" -x "$SETTINGS_APP_PROC" >/dev/null 2>&1 || true
         else
-            /usr/bin/pkill -x RecognizeMe >/dev/null 2>&1 || true
+            /usr/bin/pkill -KILL -x RecognizeMe >/dev/null 2>&1 || true
+            /usr/bin/pkill -KILL -x "$SETTINGS_APP_PROC" >/dev/null 2>&1 || true
         fi
 
-        # 2. Remove system-wide prefPane & RecognizeMe.app
-        /bin/rm -rf "/Library/PreferencePanes/RecognizeMe.prefPane"
-        /bin/rm -rf "/Applications/RecognizeMe.app"
+        # 2. Remove system-wide prefPane, standalone Settings app, and core RecognizeMe.app
+        /bin/rm -rf '\(qSystemPrefPane)'
+        /bin/rm -rf '\(qInstalledSettingsApp)'
+        /bin/rm -rf '\(qInstalledApp)'
 
         # 3. Forget all installer package receipts
         for PKG_ID in \(pkgReceiptArgs); do
@@ -1252,14 +1453,17 @@ final class PrefPaneViewModel {
             TARGET_HOME='\(qHome)'
             APP_SUPPORT_DIR='\(qAppSupport)'
             USER_PREFPANE='\(qUserPrefPane)'
+            USER_SETTINGS_APP='\(qUserSettingsApp)'
 
-            if [ -n "$USER_PREFPANE" ] && [ "$USER_PREFPANE" != "/" ]; then
-                if [ -L "$USER_PREFPANE" ]; then
-                    /bin/rm -f "$USER_PREFPANE"
-                else
-                    /bin/rm -rf "$USER_PREFPANE"
+            for USER_BUNDLE in "$USER_PREFPANE" "$USER_SETTINGS_APP"; do
+                if [ -n "$USER_BUNDLE" ] && [ "$USER_BUNDLE" != "/" ]; then
+                    if [ -L "$USER_BUNDLE" ]; then
+                        /bin/rm -f "$USER_BUNDLE"
+                    elif [ -e "$USER_BUNDLE" ]; then
+                        /bin/rm -rf "$USER_BUNDLE"
+                    fi
                 fi
-            fi
+            done
 
             if [ -n "$APP_SUPPORT_DIR" ] && [ "$APP_SUPPORT_DIR" != "/" ]; then
                 if [ -L "$APP_SUPPORT_DIR" ]; then
@@ -1273,11 +1477,18 @@ final class PrefPaneViewModel {
             fi
 
             if [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != "/" ] && [ ! -L "$TARGET_HOME/Library/Preferences" ]; then
-                /bin/rm -fP "$TARGET_HOME/Library/Preferences/ryo.RecognizeMe.plist" >/dev/null 2>&1 || true
+                /bin/rm -fP "$TARGET_HOME/Library/Preferences/\(qAppBundleID).plist" >/dev/null 2>&1 || true
+                /bin/rm -fP "$TARGET_HOME/Library/Preferences/\(qSettingsAppBundleID).plist" >/dev/null 2>&1 || true
             fi
 
             if [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != "/" ]; then
-                for CACHE_REL in "Library/Caches/ryo.RecognizeMe" "Library/HTTPStorages/ryo.RecognizeMe"; do
+                for CACHE_REL in \
+                    "Library/Caches/\(qAppBundleID)" \
+                    "Library/HTTPStorages/\(qAppBundleID)" \
+                    "Library/Saved Application State/\(qAppBundleID).savedState" \
+                    "Library/Caches/\(qSettingsAppBundleID)" \
+                    "Library/HTTPStorages/\(qSettingsAppBundleID)" \
+                    "Library/Saved Application State/\(qSettingsAppBundleID).savedState"; do
                     CACHE_PATH="$TARGET_HOME/$CACHE_REL"
                     if [ -L "$CACHE_PATH" ]; then
                         /bin/rm -f "$CACHE_PATH" >/dev/null 2>&1 || true
@@ -1296,13 +1507,19 @@ final class PrefPaneViewModel {
             /usr/bin/osascript -e 'display notification (system attribute "RM_UNINSTALL_NOTIF_BODY") with title (system attribute "RM_UNINSTALL_NOTIF_TITLE")' >/dev/null 2>&1 || true
         fi
         """
+    }
 
-        try finalScript.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+    nonisolated static func writeDetachedUninstallScript(
+        in directoryURL: URL = FileManager.default.temporaryDirectory,
+        scriptContent: String? = nil
+    ) throws -> URL {
+        let finalScript = try scriptContent ?? buildDetachedUninstallScriptContent()
+        let scriptURL = directoryURL.appendingPathComponent("recognizeme-uninstall-\(UUID().uuidString).sh")
+        try RecognizeMeSecureFileIO.writePrivateExecutableScript(finalScript, to: scriptURL)
         return scriptURL
     }
 
-    private static func shellSingleQuoteEscape(_ raw: String) -> String {
+    private nonisolated static func shellSingleQuoteEscape(_ raw: String) -> String {
         raw.replacingOccurrences(of: "'", with: "'\\''")
     }
 }

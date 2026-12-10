@@ -1,4 +1,8 @@
-"CHOICE_TITLE" = "RecognizeMe";
-"CHOICE_DESC" = "Installs the RecognizeMe lock-screen face recognition app (/Applications) and System Settings pane (/Library/PreferencePanes) with synchronized versions.";
+"CHOICE_APP_TITLE" = "RecognizeMe (Core Agent)";
+"CHOICE_APP_DESC" = "Installs the required RecognizeMe background lock-screen face recognition agent and guided setup/enrollment window in /Applications.";
+"CHOICE_PREFPANE_TITLE" = "System Settings Pane";
+"CHOICE_PREFPANE_DESC" = "Installs the RecognizeMe pane inside System Settings (/Library/PreferencePanes). Selected by default. At least one settings interface must stay selected (check Standalone Settings App first to deselect this option).";
+"CHOICE_SETTINGS_APP_TITLE" = "Standalone Settings App";
+"CHOICE_SETTINGS_APP_DESC" = "Installs RecognizeMe Settings.app in /Applications with the exact same settings interface as the System Settings pane. Optional; at least one settings interface must stay selected.";
 "ERR_OS_TITLE" = "RecognizeMe Cannot Be Installed on This macOS Version";
 "ERR_OS_MESSAGE" = "RecognizeMe requires macOS %@ or later (this Mac is running macOS %@). Please update macOS and try again.";

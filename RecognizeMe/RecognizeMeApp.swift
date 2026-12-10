@@ -7,7 +7,8 @@
 //    - Window discipline: only one window opens inside `RecognizeMe.app` — the Setup & Enrollment
 //      window (`FirstLaunchSetupWindowView`: first-launch onboarding -> `ContentView` enrollment flow).
 //    - All settings (agent enable/disable, enrollment & template evolution controls, failure limits,
-//      uninstall) live in `RecognizeMe.prefPane` inside macOS System Settings.
+//      uninstall) live in the shared settings UI hosted by `RecognizeMe.prefPane` (System Settings)
+//      and/or the optional standalone `/Applications/RecognizeMe Settings.app`.
 //    - Upgrade finalization: detects version changes via `settings.lastSeenAppVersion`, re-registers
 //      `SMAppService.mainApp` once, and cleanly syncs the running agent.
 //
@@ -22,6 +23,7 @@ import UniformTypeIdentifiers
 
 private nonisolated enum CameraPermissionRequestSource: String, Sendable {
     case prefPane
+    case settingsApp
     case cli
     case launchArg = "launch_arg"
     case onboarding
@@ -347,8 +349,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             if !hasExplicitLaunchAction && !self.options.backgroundOnly && !launchedAsLoginItem {
                 if self.isInitialSetupComplete(agent: agent) {
                     // Already configured -> keep Sparkle upgrade relaunches quiet (postinstall already
-                    // reopens System Settings if it was open before the update); otherwise open prefPane.
-                    if !launchedFromSparkleRelaunch, !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
+                    // reopens whichever settings host was open before the update); otherwise open the installed settings host.
+                    if !launchedFromSparkleRelaunch, !RecognizeMeSettingsStore.openPreferredSettingsHost() {
                         self.openSetupWindow(stage: .enrollment)
                     }
                 } else {
@@ -374,7 +376,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             guard let self else { return }
             await agent.refreshReadinessState()
             if self.isInitialSetupComplete(agent: agent) {
-                if !RecognizeMeSettingsStore.openPrefPaneInSystemSettings() {
+                if !RecognizeMeSettingsStore.openPreferredSettingsHost() {
                     self.openSetupWindow(stage: .enrollment)
                 }
             } else {

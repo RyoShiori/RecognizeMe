@@ -1,0 +1,60 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# RecognizeMeApp.pkg preinstall script:
+#   Gracefully stops any running RecognizeMe resident agent via SIGTERM (with SIGKILL fallback),
+#   avoiding any osascript / TCC Automation prompts.
+set -u
+
+log() {
+    echo "[RecognizeMeApp preinstall] $*"
+}
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [[ "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    CANDIDATE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [[ "$CANDIDATE_UID" =~ ^[0-9]+$ ]]; then
+        CONSOLE_UID="$CANDIDATE_UID"
+    fi
+fi
+
+has_user_process() {
+    local name="$1"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pgrep -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1
+    else
+        /usr/bin/pgrep -x "$name" >/dev/null 2>&1
+    fi
+}
+
+signal_user_process() {
+    local sig="$1"
+    local name="$2"
+    if [ -n "$CONSOLE_UID" ]; then
+        /usr/bin/pkill "$sig" -u "$CONSOLE_UID" -x "$name" >/dev/null 2>&1 || true
+    else
+        /usr/bin/pkill "$sig" -x "$name" >/dev/null 2>&1 || true
+    fi
+}
+
+# Gracefully stop any running RecognizeMe agent via SIGTERM (avoids TCC Automation popups).
+# Note: On macOS BSD pkill, the signal flag (`-TERM` / `-KILL`) MUST precede `-u <uid>`.
+if has_user_process "RecognizeMe"; then
+    log "Stopping running RecognizeMe agent..."
+    signal_user_process "-TERM" "RecognizeMe"
+
+    for _ in 1 2 3 4 5 6 7 8; do
+        if ! has_user_process "RecognizeMe"; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+
+    if has_user_process "RecognizeMe"; then
+        log "RecognizeMe did not exit cleanly; sending SIGKILL."
+        signal_user_process "-KILL" "RecognizeMe"
+    fi
+fi
+
+log "Preinstall cleanup complete."
+exit 0

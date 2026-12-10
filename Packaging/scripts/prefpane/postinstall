@@ -1,0 +1,90 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# RecognizeMePrefPane.pkg postinstall script:
+#   1. Fixes ownership, permissions, and strips quarantine attributes on
+#      `/Library/PreferencePanes/RecognizeMe.prefPane`.
+#   2. Flushes cached legacy prefPane loader processes and reopens System Settings
+#      onto `RecognizeMe.prefPane` if it was open prior to install.
+set -u
+
+log() {
+    echo "[RecognizeMePrefPane postinstall] $*"
+}
+
+PREFPANE_PATH="/Library/PreferencePanes/RecognizeMe.prefPane"
+REOPEN_SETTINGS_FLAG="/private/var/run/recognizeme-pkg-reopen-settings.flag"
+
+# 1. Ownership, permissions, and quarantine cleanup (refuse symlink targets)
+if [ -d "$PREFPANE_PATH" ] && [ ! -L "$PREFPANE_PATH" ]; then
+    /usr/sbin/chown -R root:wheel "$PREFPANE_PATH" || true
+    /bin/chmod -R a+rX "$PREFPANE_PATH" || true
+    /usr/bin/xattr -dr com.apple.quarantine "$PREFPANE_PATH" >/dev/null 2>&1 || true
+fi
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ] || [[ ! "$CONSOLE_USER" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+    log "No active GUI console user; skipping System Settings reload."
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+if [ -z "$CONSOLE_UID" ] || [[ ! "$CONSOLE_UID" =~ ^[0-9]+$ ]]; then
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+    log "Unable to resolve console UID; skipping System Settings reload."
+    exit 0
+fi
+
+run_as_console_user() {
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -n -H -u "$CONSOLE_USER" -- "$@"
+}
+
+# Ensure no stale prefPane host process lingers before System Settings reloads.
+for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+    /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "$LOADER" >/dev/null 2>&1 || true
+done
+
+# 2. Reopen System Settings onto RecognizeMe.prefPane if it was open before preinstall closed it.
+SHOULD_REOPEN_SETTINGS=0
+if [ ! -L "$REOPEN_SETTINGS_FLAG" ] && [ -f "$REOPEN_SETTINGS_FLAG" ] \
+   && [ "$(/usr/bin/stat -f '%u' "$REOPEN_SETTINGS_FLAG" 2>/dev/null || echo 1)" = "0" ]; then
+    SHOULD_REOPEN_SETTINGS=1
+    /bin/rm -f "$REOPEN_SETTINGS_FLAG" >/dev/null 2>&1 || true
+fi
+
+if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+    log "Restarting running System Settings so updated RecognizeMe.prefPane loads cleanly."
+    /usr/bin/pkill -TERM -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+        if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
+    if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+        /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+            if ! /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+                break
+            fi
+            /bin/sleep 0.15
+        done
+    fi
+    for LOADER in "legacyLoader-arm64" "legacyLoader-x86_64" "LegacySettingsExtension"; do
+        /usr/bin/pkill -KILL -u "$CONSOLE_UID" -x "$LOADER" >/dev/null 2>&1 || true
+    done
+    SHOULD_REOPEN_SETTINGS=1
+fi
+
+if [ "$SHOULD_REOPEN_SETTINGS" -eq 1 ] && [ -d "$PREFPANE_PATH" ] && [ ! -L "$PREFPANE_PATH" ]; then
+    if /usr/bin/pgrep -u "$CONSOLE_UID" -x "System Settings" >/dev/null 2>&1; then
+        log "System Settings is still running; skipping auto-open to avoid stale pane reuse."
+    else
+        /bin/sleep 0.25
+        log "Reopening System Settings onto $PREFPANE_PATH for user $CONSOLE_USER."
+        run_as_console_user /usr/bin/open "$PREFPANE_PATH" >/dev/null 2>&1 || true
+    fi
+fi
+
+log "Postinstall complete."
+exit 0

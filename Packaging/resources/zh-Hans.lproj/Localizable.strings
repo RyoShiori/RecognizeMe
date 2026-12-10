@@ -1,4 +1,8 @@
-"CHOICE_TITLE" = "RecognizeMe";
-"CHOICE_DESC" = "安装 RecognizeMe 锁屏面容识别应用（/Applications）与系统设置面板（/Library/PreferencePanes），保持版本严格同步。";
+"CHOICE_APP_TITLE" = "RecognizeMe（核心服务）";
+"CHOICE_APP_DESC" = "在 /Applications 安装必需的 RecognizeMe 后台锁屏面容识别服务与配置／录入引导窗口。";
+"CHOICE_PREFPANE_TITLE" = "系统设置面板";
+"CHOICE_PREFPANE_DESC" = "在“系统设置”中安装 RecognizeMe 面板（/Library/PreferencePanes）。默认选中；至少需保留一项设置入口（如需只装独立设置应用，请先勾选“独立设置应用”再取消此项）。";
+"CHOICE_SETTINGS_APP_TITLE" = "独立设置应用";
+"CHOICE_SETTINGS_APP_DESC" = "在 /Applications 安装与系统设置面板完全一致的独立应用 RecognizeMe Settings.app。可选；至少需保留一项设置入口。";
 "ERR_OS_TITLE" = "无法在此 macOS 版本上安装 RecognizeMe";
 "ERR_OS_MESSAGE" = "RecognizeMe 需要 macOS %@ 或更高版本（当前系统版本为 %@）。请先更新 macOS 后再试。";

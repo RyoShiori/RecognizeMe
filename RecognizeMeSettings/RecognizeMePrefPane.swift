@@ -40,7 +40,7 @@ import SwiftUI
 
 @objc(RecognizeMePrefPane)
 nonisolated final class RecognizeMePrefPane: NSPreferencePane, @unchecked Sendable {
-    @MainActor private var viewModel: PrefPaneViewModel?
+    @MainActor private var viewModel: SettingsViewModel?
     @MainActor private var containerView: PrefPaneContainerView?
     /// Tracks whether this pane is actively selected so a delayed/out-of-order `didUnselect()`
     /// arriving from a previous XPC connection during fast tab switching cannot deactivate a newly
@@ -48,11 +48,14 @@ nonisolated final class RecognizeMePrefPane: NSPreferencePane, @unchecked Sendab
     @MainActor private var isPaneSelected: Bool = false
 
     @MainActor
-    private func ensureViewModel() -> PrefPaneViewModel {
+    private func ensureViewModel() -> SettingsViewModel {
         if let existing = viewModel {
             return existing
         }
-        let created = PrefPaneViewModel()
+        let created = SettingsViewModel(
+            hostKind: .prefPane,
+            hostBundle: Bundle(for: RecognizeMePrefPane.self)
+        )
         viewModel = created
         return created
     }
@@ -125,8 +128,8 @@ nonisolated final class RecognizeMePrefPane: NSPreferencePane, @unchecked Sendab
 
 @MainActor
 private final class PrefPaneContainerView: NSView {
-    private let hostingView: NSHostingView<RecognizeMePrefPaneView>
-    private let layoutState = PrefPaneLayoutState()
+    private let hostingView: NSHostingView<RecognizeMeSettingsView>
+    private let layoutState = SettingsLayoutState(isInnerScrollDisabled: true)
     private let initialContentHeight: CGFloat
     private var measuredContentHeight: CGFloat
     private var pendingScrollModeSync: Bool = false
@@ -143,7 +146,7 @@ private final class PrefPaneContainerView: NSView {
     private static let fallbackHeight: CGFloat = 860
     private static let measurementProbeHeight: CGFloat = 2400
 
-    init(model: PrefPaneViewModel) {
+    init(model: SettingsViewModel) {
         let initialHeight = Self.measureInitialContentHeight(
             model: model,
             width: Self.preferredWidth
@@ -151,7 +154,7 @@ private final class PrefPaneContainerView: NSView {
         self.initialContentHeight = initialHeight
         self.measuredContentHeight = initialHeight
 
-        let rootView = RecognizeMePrefPaneView(model: model, layoutState: layoutState)
+        let rootView = RecognizeMeSettingsView(model: model, layoutState: layoutState)
         let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
@@ -217,10 +220,10 @@ private final class PrefPaneContainerView: NSView {
     /// Synchronously measures the grouped `Form` document height inside a temporary offscreen
     /// `NSWindow` (never ordered on screen) because SwiftUI's `HostingScrollView` only populates
     /// its `DocumentView` frame once attached to a window.
-    private static func measureInitialContentHeight(model: PrefPaneViewModel, width: CGFloat) -> CGFloat {
-        let probeLayoutState = PrefPaneLayoutState()
+    private static func measureInitialContentHeight(model: SettingsViewModel, width: CGFloat) -> CGFloat {
+        let probeLayoutState = SettingsLayoutState(isInnerScrollDisabled: true)
         let probeView = NSHostingView(
-            rootView: RecognizeMePrefPaneView(
+            rootView: RecognizeMeSettingsView(
                 model: model,
                 layoutState: probeLayoutState
             )

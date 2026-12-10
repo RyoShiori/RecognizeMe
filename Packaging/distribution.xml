@@ -2,7 +2,7 @@
 <installer-gui-script minSpecVersion="2">
     <title>RecognizeMe</title>
     <organization>ryo.RecognizeMe</organization>
-    <options customize="never" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+    <options customize="allow" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
 
     <background file="background-light.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>
@@ -31,15 +31,82 @@
         }
         return true;
     }
+
+    function pm_target_prefix() {
+        if (typeof my !== "undefined" && my.target && my.target.mountpoint && my.target.mountpoint !== "/") {
+            return my.target.mountpoint;
+        }
+        return "";
+    }
+
+    function pm_has_installed_prefpane() {
+        return system.files.fileExistsAtPath(pm_target_prefix() + "/Library/PreferencePanes/RecognizeMe.prefPane");
+    }
+
+    function pm_has_installed_settings_app() {
+        return system.files.fileExistsAtPath(pm_target_prefix() + "/Applications/RecognizeMe Settings.app");
+    }
+
+    // Default choice policy (when installing without entering Customize):
+    //   - Fresh install: System Settings pane ONLY (no standalone Settings app).
+    //   - Existing prefPane-only upgrade: System Settings pane ONLY (never adds Settings app unasked).
+    //   - Existing Settings-App-only upgrade: preserves Settings-App-only selection & keeps it updated.
+    //   - Existing dual-host upgrade: preserves both hosts & keeps them version-synchronized.
+    function pm_default_select_prefpane() {
+        if (pm_has_installed_settings_app() && !pm_has_installed_prefpane()) {
+            return false;
+        }
+        return true;
+    }
+
+    function pm_default_select_settings_app() {
+        return pm_has_installed_settings_app();
+    }
+
+    // Enforce "at least one of System Settings Pane or Standalone Settings App must remain selected":
+    // whichever option is the sole remaining checked settings host is automatically locked
+    // (enabled=false) until the other option is also checked (zero self-reference).
+    function pm_prefpane_enabled() {
+        return choices.choice_settings_app.selected;
+    }
+
+    function pm_settings_app_enabled() {
+        return choices.choice_prefpane.selected;
+    }
     ]]></script>
 
     <choices-outline>
-        <line choice="choice_recognizeme"/>
+        <line choice="choice_app"/>
+        <line choice="choice_prefpane"/>
+        <line choice="choice_settings_app"/>
     </choices-outline>
-    <choice id="choice_recognizeme" title="CHOICE_TITLE" description="CHOICE_DESC">
+
+    <choice id="choice_app"
+            title="CHOICE_APP_TITLE"
+            description="CHOICE_APP_DESC"
+            start_selected="true"
+            selected="true"
+            enabled="false">
         <pkg-ref id="ryo.RecognizeMe.pkg.app"/>
+    </choice>
+
+    <choice id="choice_prefpane"
+            title="CHOICE_PREFPANE_TITLE"
+            description="CHOICE_PREFPANE_DESC"
+            start_selected="pm_default_select_prefpane()"
+            enabled="pm_prefpane_enabled()">
         <pkg-ref id="ryo.RecognizeMe.pkg.prefpane"/>
     </choice>
+
+    <choice id="choice_settings_app"
+            title="CHOICE_SETTINGS_APP_TITLE"
+            description="CHOICE_SETTINGS_APP_DESC"
+            start_selected="pm_default_select_settings_app()"
+            enabled="pm_settings_app_enabled()">
+        <pkg-ref id="ryo.RecognizeMe.pkg.settingsapp"/>
+    </choice>
+
     <pkg-ref id="ryo.RecognizeMe.pkg.app" version="__VERSION__" onConclusion="none">RecognizeMeApp.pkg</pkg-ref>
     <pkg-ref id="ryo.RecognizeMe.pkg.prefpane" version="__VERSION__" onConclusion="none">RecognizeMePrefPane.pkg</pkg-ref>
+    <pkg-ref id="ryo.RecognizeMe.pkg.settingsapp" version="__VERSION__" onConclusion="none">RecognizeMeSettingsApp.pkg</pkg-ref>
 </installer-gui-script>
