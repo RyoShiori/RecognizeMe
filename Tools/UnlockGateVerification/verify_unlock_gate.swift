@@ -21,6 +21,7 @@
 //
 
 import AppKit
+import AVFoundation
 import CoreGraphics
 import CoreML
 import CryptoKit
@@ -3835,6 +3836,318 @@ private struct UnlockGateVerificationRunner {
                         && fpWalk.callCount == 3
                         && countersAfterWalk.totalNoMatch == 0,
                     "staleUnlock=\(staleUnlocked)(resets=\(staleSnap.quorumResets),fail=\(staleSnap.failures)) regressUnlock=\(regressUnlocked)(resets=\(regressSnap.quorumResets)) seated3=\(seatedUnlockedIn3)(calls=\(fpSeated.callCount)) settleSkip=\(settleFrameRes == nil && fpAfterSettleSkip == 0) walkUnlock=\(walkUnlockedAfterSettle)(calls=\(fpWalk.callCount)) totalNoMatch=\(countersAfterWalk.totalNoMatch)"
+                )
+            }
+
+            // =========================================================================
+            // T31: Enrollment Preview Center Stage Follow (Display-Only, Deadzone,
+            //      Smooth Recenter, Zero Overshoot, Zero Black Edges & Reduce Motion)
+            // =========================================================================
+            do {
+                let cardBounds = CGRect(x: 0, y: 0, width: 276, height: 276)
+
+                func coversCard(_ transform: EnrollmentPreviewFollowTransform, flipped: Bool) -> Bool {
+                    let affine = transform.layerAffineTransform(in: cardBounds, isGeometryFlipped: flipped)
+                    let halfW = cardBounds.width * 0.5
+                    let halfH = cardBounds.height * 0.5
+                    let minX = cardBounds.midX - affine.a * halfW + affine.tx
+                    let maxX = cardBounds.midX + affine.a * halfW + affine.tx
+                    let minY = cardBounds.midY - affine.d * halfH + affine.ty
+                    let maxY = cardBounds.midY + affine.d * halfH + affine.ty
+                    return minX <= cardBounds.minX + 1e-6
+                        && maxX >= cardBounds.maxX - 1e-6
+                        && minY <= cardBounds.minY + 1e-6
+                        && maxY >= cardBounds.maxY - 1e-6
+                }
+
+                // T31a: Center deadzone keeps preview motionless on small jitter.
+                var ctrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                ctrl.reset(at: 0.0)
+                var deadzoneRemainedIdentity = true
+                for i in 1...40 {
+                    let t = Double(i) * 0.08
+                    let jx: CGFloat = (i % 2 == 0) ? 0.522 : 0.478
+                    let jy: CGFloat = (i % 3 == 0) ? 0.518 : 0.482
+                    _ = ctrl.updateFaceCenter(CGPoint(x: jx, y: jy), at: t)
+                    let xf = ctrl.advance(to: t + 0.016)
+                    if xf != .identity || !ctrl.isSettled {
+                        deadzoneRemainedIdentity = false
+                    }
+                }
+
+                // T31b: Cardinal directions + monotonic approach (zero overshoot) + 5.5% ceiling + no black edges.
+                var directionSignsOK = true
+                let cardinalTests: [(CGPoint, (EnrollmentPreviewFollowTransform, CGAffineTransform) -> Bool)] = [
+                    // Face right -> shift video left (offset.width < 0, tx < 0)
+                    (CGPoint(x: 0.78, y: 0.50), { xf, af in xf.offset.width < -0.02 && abs(xf.offset.height) < 1e-6 && af.tx < 0 }),
+                    // Face left -> shift video right (offset.width > 0, tx > 0)
+                    (CGPoint(x: 0.22, y: 0.50), { xf, af in xf.offset.width > 0.02 && abs(xf.offset.height) < 1e-6 && af.tx > 0 }),
+                    // Face top (Vision y=0.78) -> shift video down (offset.height > 0; unflipped AppKit ty < 0)
+                    (CGPoint(x: 0.50, y: 0.78), { xf, af in xf.offset.height > 0.02 && abs(xf.offset.width) < 1e-6 && af.ty < 0 }),
+                    // Face bottom (Vision y=0.22) -> shift video up (offset.height < 0; unflipped AppKit ty > 0)
+                    (CGPoint(x: 0.50, y: 0.22), { xf, af in xf.offset.height < -0.02 && abs(xf.offset.width) < 1e-6 && af.ty > 0 }),
+                ]
+                for (pt, predicate) in cardinalTests {
+                    var dirCtrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                    dirCtrl.reset(at: 0.0)
+                    _ = dirCtrl.updateFaceCenter(pt, at: 0.0)
+                    for step in 1...180 {
+                        _ = dirCtrl.advance(to: Double(step) / 120.0)
+                    }
+                    let xf = dirCtrl.currentTransform
+                    let af = xf.layerAffineTransform(in: cardBounds, isGeometryFlipped: false)
+                    if !predicate(xf, af) || !coversCard(xf, flipped: false) || !coversCard(xf, flipped: true) {
+                        directionSignsOK = false
+                    }
+                }
+
+                // Step response at 120 Hz: monotonic, zero overshoot, <= 5.5% pan, continuous velocity, full edge coverage.
+                var stepCtrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                stepCtrl.reset(at: 0.0)
+                _ = stepCtrl.updateFaceCenter(CGPoint(x: 1.25, y: 0.95), at: 0.0)
+                var prevRadius: CGFloat = 0.0
+                var monotonicApproach = true
+                var maxStepDelta: CGFloat = 0.0
+                var allFramesCoverCard = true
+                var maxObservedPan: CGFloat = 0.0
+                for step in 1...300 {
+                    let t = Double(step) / 120.0
+                    let xf = stepCtrl.advance(to: t)
+                    let r = hypot(xf.offset.width, xf.offset.height)
+                    if r + 1e-7 < prevRadius {
+                        monotonicApproach = false
+                    }
+                    maxStepDelta = max(maxStepDelta, abs(r - prevRadius))
+                    prevRadius = r
+                    maxObservedPan = max(maxObservedPan, r)
+                    if !coversCard(xf, flipped: false) || !coversCard(xf, flipped: true) {
+                        allFramesCoverCard = false
+                    }
+                }
+                let panWithinCeiling = maxObservedPan <= stepCtrl.config.maxPanFraction + 1e-6
+                    && maxObservedPan >= stepCtrl.config.maxPanFraction * 0.95
+                let settledAfterApproach = stepCtrl.isSettled
+
+                // T31c: Off-center floating tracking deadzone absorbs resting jitter with zero movement.
+                var holdCtrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                holdCtrl.reset(at: 0.0)
+                _ = holdCtrl.updateFaceCenter(CGPoint(x: 0.66, y: 0.50), at: 0.0)
+                for step in 1...240 {
+                    _ = holdCtrl.advance(to: Double(step) / 120.0)
+                }
+                // Let one small outer jitter settle the leash envelope, then verify subsequent +/-0.008 sway stays locked.
+                _ = holdCtrl.updateFaceCenter(CGPoint(x: 0.668, y: 0.50), at: 2.08)
+                for step in 1...180 {
+                    _ = holdCtrl.advance(to: 2.08 + Double(step) / 120.0)
+                }
+                let lockedTransform = holdCtrl.currentTransform
+                var offCenterJitterLocked = holdCtrl.isSettled
+                for i in 1...40 {
+                    let t = 4.0 + Double(i) * 0.08
+                    let swayX: CGFloat = (i % 2 == 0) ? 0.654 : 0.668
+                    let changed = holdCtrl.updateFaceCenter(CGPoint(x: swayX, y: 0.50), at: t)
+                    let xf = holdCtrl.advance(to: t + 0.016)
+                    if changed || xf != lockedTransform || !holdCtrl.isSettled {
+                        offCenterJitterLocked = false
+                    }
+                }
+
+                // T31d: Brief 1-2 frame drop does not recenter; sustained face loss smoothly recenters without jump cut.
+                let preDropTransform = holdCtrl.currentTransform
+                _ = holdCtrl.updateFaceCenter(nil, at: 8.0)
+                _ = holdCtrl.advance(to: 8.12)
+                let heldDuringGrace = holdCtrl.currentTransform == preDropTransform
+                // Face returns within grace window -> stays locked without recentering.
+                _ = holdCtrl.updateFaceCenter(CGPoint(x: 0.661, y: 0.50), at: 8.16)
+                _ = holdCtrl.advance(to: 8.20)
+                let recoveredWithoutJump = holdCtrl.currentTransform == preDropTransform
+
+                // Sustained face loss via a SINGLE coalesced `nil` event -> grace hold, then monotonic smooth glide back to .identity.
+                _ = holdCtrl.updateFaceCenter(nil, at: 9.0)
+                var recenterMonotonic = true
+                var recenterMaxStepDelta: CGFloat = 0.0
+                var recenterPrevRadius = hypot(holdCtrl.currentTransform.offset.width, holdCtrl.currentTransform.offset.height)
+                for step in 1...360 {
+                    let t = 9.0 + Double(step) / 120.0
+                    let xf = holdCtrl.advance(to: t)
+                    let r = hypot(xf.offset.width, xf.offset.height)
+                    if r > recenterPrevRadius + 1e-7 {
+                        recenterMonotonic = false
+                    }
+                    recenterMaxStepDelta = max(recenterMaxStepDelta, abs(r - recenterPrevRadius))
+                    recenterPrevRadius = r
+                    if !coversCard(xf, flipped: false) {
+                        allFramesCoverCard = false
+                    }
+                }
+                let recenteredToIdentity = holdCtrl.currentTransform == .identity && holdCtrl.isSettled
+
+                // Off-window wake clock sync + out-of-order bind/unbind ownership safety.
+                let wakeDriver = EnrollmentPreviewFollowDriver(reduceMotion: false)
+                wakeDriver.reset(at: 10.0)
+                wakeDriver.updateFaceCenter(CGPoint(x: 0.85, y: 0.50), at: 10.0)
+                wakeDriver.markDisplayLinkStarted(at: 10.25)
+                let firstWakeTransform = wakeDriver.advance(to: 10.25 + 1.0 / 120.0)
+                let wakeStepSmooth = hypot(firstWakeTransform.offset.width, firstWakeTransform.offset.height) < 0.001
+
+                final class DummyOwner {}
+                let ownerA = DummyOwner()
+                let ownerB = DummyOwner()
+                var ownerBNotified = 0
+                wakeDriver.bind(owner: ownerA) {}
+                wakeDriver.bind(owner: ownerB) { ownerBNotified += 1 }
+                wakeDriver.unbind(owner: ownerA)
+                wakeDriver.reset(at: 11.0)
+                let outOfOrderUnbindSafe = (ownerBNotified == 1)
+
+                // T31e: Reduce Motion disables follow, immediately locks to .identity on live toggle, and ignores updates.
+                var rmCtrl = EnrollmentPreviewFollowController(reduceMotion: true)
+                rmCtrl.reset(at: 0.0)
+                _ = rmCtrl.updateFaceCenter(CGPoint(x: 0.85, y: 0.85), at: 0.1)
+                let rmInitialIdentity = rmCtrl.currentTransform == .identity && rmCtrl.isSettled
+
+                var toggleCtrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                toggleCtrl.reset(at: 0.0)
+                _ = toggleCtrl.updateFaceCenter(CGPoint(x: 0.80, y: 0.75), at: 0.0)
+                for step in 1...120 {
+                    _ = toggleCtrl.advance(to: Double(step) / 120.0)
+                }
+                let movedBeforeToggle = toggleCtrl.currentTransform != .identity
+                toggleCtrl.setReduceMotion(true, at: 1.5)
+                let snappedOnReduceMotion = toggleCtrl.currentTransform == .identity && toggleCtrl.isSettled
+                _ = toggleCtrl.updateFaceCenter(CGPoint(x: 0.85, y: 0.85), at: 1.6)
+                _ = toggleCtrl.advance(to: 1.8)
+                let stayedFixedUnderReduceMotion = toggleCtrl.currentTransform == .identity && toggleCtrl.isSettled
+                toggleCtrl.setReduceMotion(false, at: 2.0)
+                let cleanResumeFromCenter = toggleCtrl.currentTransform == .identity && toggleCtrl.isSettled
+
+                // T31f: Adversarial transform clamp + NaN input resilience + VideoPreviewNSView rounded clip & teardown.
+                let adversarial = EnrollmentPreviewFollowTransform(zoom: 1.0, offset: CGSize(width: 0.5, height: -0.5))
+                let adversarialCovers = coversCard(adversarial, flipped: false) && coversCard(adversarial, flipped: true)
+                var nanCtrl = EnrollmentPreviewFollowController(reduceMotion: false)
+                nanCtrl.reset(at: 0.0)
+                _ = nanCtrl.updateFaceCenter(CGPoint(x: CGFloat.nan, y: CGFloat.infinity), at: 0.1)
+                let nanSafe = nanCtrl.currentTransform == .identity && nanCtrl.isSettled
+
+                let previewDriver = EnrollmentPreviewFollowDriver(reduceMotion: false)
+                previewDriver.reset(at: 0.0)
+                previewDriver.updateFaceCenter(CGPoint(x: 0.80, y: 0.25), at: 0.0)
+                for step in 1...120 {
+                    _ = previewDriver.advance(to: Double(step) / 120.0)
+                }
+                let previewLayer = AVCaptureVideoPreviewLayer()
+                let hostView = VideoPreviewNSView(frame: cardBounds)
+                hostView.attach(
+                    previewLayer: previewLayer,
+                    followDriver: previewDriver,
+                    zoomScale: 1.0,
+                    cornerRadius: 28.0,
+                    reduceMotion: false,
+                    isBlurred: false
+                )
+                hostView.layout()
+                let viewClipsRounded = (hostView.layer?.masksToBounds == true)
+                    && (hostView.layer?.cornerRadius == 28.0)
+                    && (hostView.layer?.cornerCurve == .continuous)
+                let layerCoversView = previewLayer.frame.minX <= cardBounds.minX + 1e-4
+                    && previewLayer.frame.maxX >= cardBounds.maxX - 1e-4
+                    && previewLayer.frame.minY <= cardBounds.minY + 1e-4
+                    && previewLayer.frame.maxY >= cardBounds.maxY - 1e-4
+                let systemReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                let layerReflectsFollowPolicy = systemReduceMotion
+                    ? CATransform3DIsIdentity(previewLayer.transform)
+                    : !CATransform3DIsIdentity(previewLayer.transform)
+                hostView.attach(
+                    previewLayer: previewLayer,
+                    followDriver: previewDriver,
+                    zoomScale: 1.0,
+                    cornerRadius: 28.0,
+                    reduceMotion: true,
+                    isBlurred: false
+                )
+                let viewSnappedOnReduceMotion = CATransform3DIsIdentity(previewLayer.transform)
+                hostView.teardown()
+
+                // T31g: CaptureCoordinator wires `.previewFaceCenterChanged` only during active capture and smoothly recenters on `.saving`.
+                let followTmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-follow-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: followTmp) }
+                let followVault = TemplateVault(
+                    vaultDirectoryURL: followTmp.appendingPathComponent("vault", isDirectory: true),
+                    keychainService: "ryo.RecognizeMe.test.follow.vault",
+                    keyStore: InMemoryTestKeyStore()
+                )
+                let followEscrow = EscrowSecretVault(
+                    service: "ryo.RecognizeMe.test.follow.escrow",
+                    account: "escrow",
+                    keychainBackend: InMemoryKeychainBackend()
+                )
+                let followAdj = UnlockAdjudicator(
+                    templateVault: followVault,
+                    escrowVault: followEscrow,
+                    calibrator: cal,
+                    lockoutStore: InMemoryLockoutStore(),
+                    reauthPolicy: .disabled
+                )
+                let followCoord = CaptureCoordinator(
+                    initialStep: .capturing,
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: followAdj),
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend())
+                )
+                let coordT0 = CACurrentMediaTime()
+                followCoord.previewFollowDriver.setReduceMotion(false, at: coordT0)
+                followCoord.previewFollowDriver.reset(at: coordT0)
+                followCoord.step = .capturing
+                followCoord.phase = .centerCapture
+                let runID = followCoord.activeRunID
+                followCoord.handleEngineEvent(.previewFaceCenterChanged(CGPoint(x: 0.82, y: 0.50)), runID: runID)
+                let coordAfterEvent = CACurrentMediaTime()
+                for step in 1...120 {
+                    _ = followCoord.previewFollowDriver.advance(to: coordAfterEvent + Double(step) / 120.0)
+                }
+                let coordTrackedDuringCapture = followCoord.previewFollowDriver.currentTransform.offset.width < -0.02
+                followCoord.handleEngineEvent(.allRequiredBucketsCaptured(totalSampleCount: 25), runID: runID)
+                // Subsequent face-center events in `.saving` are ignored while smooth recenter finishes.
+                followCoord.handleEngineEvent(.previewFaceCenterChanged(CGPoint(x: 0.85, y: 0.85)), runID: runID)
+                let coordSavingStart = max(coordAfterEvent + 1.0, CACurrentMediaTime())
+                for step in 1...360 {
+                    _ = followCoord.previewFollowDriver.advance(to: coordSavingStart + Double(step) / 120.0)
+                }
+                let coordRecenteredOnSaving = followCoord.previewFollowDriver.currentTransform == .identity
+                    && followCoord.previewFollowDriver.isSettled
+                followCoord.shutdown(reason: "t31_done")
+
+                check(
+                    "T31 Enrollment Preview Center Stage Follow (Deadzone, Zero Overshoot, Smooth Recenter, Rounded Clip & Reduce Motion)",
+                    deadzoneRemainedIdentity
+                        && directionSignsOK
+                        && monotonicApproach
+                        && maxStepDelta < 0.0025
+                        && panWithinCeiling
+                        && settledAfterApproach
+                        && allFramesCoverCard
+                        && offCenterJitterLocked
+                        && heldDuringGrace
+                        && recoveredWithoutJump
+                        && recenterMonotonic
+                        && recenterMaxStepDelta < 0.0025
+                        && recenteredToIdentity
+                        && wakeStepSmooth
+                        && outOfOrderUnbindSafe
+                        && rmInitialIdentity
+                        && movedBeforeToggle
+                        && snappedOnReduceMotion
+                        && stayedFixedUnderReduceMotion
+                        && cleanResumeFromCenter
+                        && adversarialCovers
+                        && nanSafe
+                        && viewClipsRounded
+                        && layerCoversView
+                        && layerReflectsFollowPolicy
+                        && viewSnappedOnReduceMotion
+                        && coordTrackedDuringCapture
+                        && coordRecenteredOnSaving,
+                    "deadzone=\(deadzoneRemainedIdentity) dirs=\(directionSignsOK) mono=\(monotonicApproach) maxStep=\(String(format: "%.5f", maxStepDelta)) maxPan=\(String(format: "%.5f", maxObservedPan))(\(panWithinCeiling)) settled=\(settledAfterApproach) cover=\(allFramesCoverCard) offCenterLock=\(offCenterJitterLocked) grace=\(heldDuringGrace)/\(recoveredWithoutJump) recenterMono=\(recenterMonotonic)(maxStep=\(String(format: "%.5f", recenterMaxStepDelta)),id=\(recenteredToIdentity)) wake=\(wakeStepSmooth) unbind=\(outOfOrderUnbindSafe) rm=\(rmInitialIdentity)/\(movedBeforeToggle)/\(snappedOnReduceMotion)/\(stayedFixedUnderReduceMotion)/\(cleanResumeFromCenter) adv=\(adversarialCovers) nan=\(nanSafe) view=\(viewClipsRounded)/\(layerCoversView)/\(layerReflectsFollowPolicy)/\(viewSnappedOnReduceMotion) coord=\(coordTrackedDuringCapture)/\(coordRecenteredOnSaving)"
                 )
             }
         }

@@ -1657,6 +1657,9 @@ nonisolated enum FaceCaptureEvent: @unchecked Sendable {
     case allRequiredBucketsCaptured(totalSampleCount: Int)
     /// Single arbitrated, 0.3 s debounced feedback update (`nil` clears immediately on valid frame).
     case feedbackChanged(CaptureFeedback?)
+    /// Normalized primary-face center (`0...1`, Vision bottom-left) in the visible 1:1 camera square,
+    /// emitted strictly for display-only Center Stage follow in the enrollment preview (`nil` when no single face is present).
+    case previewFaceCenterChanged(CGPoint?)
     /// 60.0 s cardinal timer fired -> UI transitions to 3-button `CardinalPosesTimeoutView`.
     case cardinalTimeoutReached(collectedSampleCount: Int, filledCardinalCount: Int)
     /// Encrypted batch persisted (and purged if consumed by pipeline) -> enrollment finalized.

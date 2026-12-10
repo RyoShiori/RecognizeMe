@@ -44,6 +44,7 @@ xcrun swiftc \
     "$ROOT/RecognizeMe/Capture/Engine/FaceCaptureEngine.swift" \
     "$ROOT/RecognizeMe/Tutorial/CAPackageBridge.swift" \
     "$ROOT/RecognizeMe/Notch/CaptureRingAndCheckmarkView.swift" \
+    "$ROOT/RecognizeMe/Notch/EnrollmentPreviewFollowController.swift" \
     "$ROOT/RecognizeMe/Notch/NotchCaptureView.swift" \
     "$ROOT/RecognizeMe/Notch/NotchPanelController.swift" \
     "$ROOT/RecognizeMe/Notch/NotchPanelShape.swift" \

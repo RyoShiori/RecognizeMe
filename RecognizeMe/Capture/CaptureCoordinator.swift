@@ -60,6 +60,7 @@ final class CaptureCoordinator {
     @ObservationIgnored let pipelineRuntime: RecognitionPipelineRuntime
     @ObservationIgnored let externalCameraApprovalStore: ExternalCameraApprovalStore
     @ObservationIgnored let notchController = NotchPanelController()
+    @ObservationIgnored let previewFollowDriver = EnrollmentPreviewFollowDriver()
     @ObservationIgnored private let soundPlayer = SoundEffectPlayer()
     @ObservationIgnored private var captureEngine: FaceCaptureEngine?
     @ObservationIgnored private var lazyRuntimeConsumer: LazyRuntimeEnrollmentConsumer?
@@ -227,6 +228,7 @@ final class CaptureCoordinator {
         showsSimulatedCameraBackdrop = false
         previewLayer = nil
         hasLiveCameraFrame = false
+        previewFollowDriver.reset()
         isCancellingCapture = false
         phase = .initializing
         ringStage = .initial
@@ -452,6 +454,7 @@ final class CaptureCoordinator {
         case .previewLayerReady(let layer):
             // External-camera consent is completed before the engine configures and exposes its preview layer.
             previewLayer = layer
+            previewFollowDriver.reset()
             presentAndExpandNotchPanel(runID: runID)
 
         case .firstFrameRendered:
@@ -507,6 +510,15 @@ final class CaptureCoordinator {
             guard step == .capturing, (phase == .centerCapture || phase == .cardinalCapture) else { return }
             activeFeedback = feedback
 
+        case .previewFaceCenterChanged(let center):
+            guard step == .capturing,
+                  !isCancellingCapture,
+                  phase != .saving,
+                  phase != .saved else {
+                return
+            }
+            previewFollowDriver.updateFaceCenter(center)
+
         case .cardinalTimeoutReached:
             transitionToCardinalTimeout()
 
@@ -525,6 +537,7 @@ final class CaptureCoordinator {
         // Keep Escape/⌘. active during `.saving` and arm a 15 s watchdog so a stalled persistence step
         // can never trap the user with an active camera LED.
         phase = .saving
+        previewFollowDriver.setFollowActive(false, animated: true)
         activeFeedback = nil
         currentInstruction = .savingEnrollment
         savingStartedAt = CFAbsoluteTimeGetCurrent()
@@ -549,6 +562,7 @@ final class CaptureCoordinator {
             currentInstruction = .savingEnrollment
             savingStartedAt = CFAbsoluteTimeGetCurrent()
         }
+        previewFollowDriver.setFollowActive(false, animated: true)
         let startedAt = savingStartedAt ?? CFAbsoluteTimeGetCurrent()
 
         lifecycleTask?.cancel()
@@ -609,6 +623,7 @@ final class CaptureCoordinator {
         showsSimulatedCameraBackdrop = false
         previewLayer = nil
         hasLiveCameraFrame = false
+        previewFollowDriver.reset()
         phase = .saving
         ringStage = .connected
         fillState = .allFilled
@@ -651,6 +666,7 @@ final class CaptureCoordinator {
         // clear only our local preview references.
         previewLayer = nil
         hasLiveCameraFrame = false
+        previewFollowDriver.reset()
         soundPlayer.play(.enrollmentError)
 
         lifecycleTask = Task { @MainActor [weak self] in
@@ -741,6 +757,7 @@ final class CaptureCoordinator {
         captureEngine?.stop(clearRetainedSamples: clearRetainedSamples)
         previewLayer = nil
         hasLiveCameraFrame = false
+        previewFollowDriver.reset()
     }
 
     private func cancelTasksAndMonitors(resetExternalCameraConsent: Bool = true) {

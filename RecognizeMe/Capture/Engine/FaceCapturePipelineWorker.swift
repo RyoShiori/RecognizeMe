@@ -40,6 +40,7 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
     private var lastAuditedLightingSource: LightingSignalSource? = nil
     private var lastAuditedFallbackReason: ALSFallbackReason? = nil
     private var lastFaultHeartbeatTime: CFAbsoluteTime = 0
+    private var lastEmittedPreviewFacePresent = false
 
     /// Target processing cadence (`~12.5 Hz`, aligned with `minBucketSampleIntervalSeconds = 0.08 s`).
     private let minFrameInterval: CFAbsoluteTime = 0.08
@@ -249,6 +250,13 @@ nonisolated final class FaceCapturePipelineWorker: NSObject, AVCaptureVideoDataO
         }
 
         guard !checkInvalidated() else { return }
+
+        // Display-only Center Stage preview target reusing the already-selected primary face center.
+        // Coalesce steady no-face frames so idle waiting avoids unnecessary main-thread dispatches.
+        if visibleCenter != nil || lastEmittedPreviewFacePresent {
+            lastEmittedPreviewFacePresent = (visibleCenter != nil)
+            onEvent(.previewFaceCenterChanged(visibleCenter))
+        }
 
         // 4. Single-feedback arbitration (7-tier priority + ALS dark hysteresis + 1.0 s no-face + 0.30 s debounce + immediate clear).
         let metrics = FrameGateMetrics(
