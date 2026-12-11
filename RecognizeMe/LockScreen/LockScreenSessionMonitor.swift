@@ -288,6 +288,14 @@ final class LockScreenSessionMonitor {
         ).isLocked
     }
 
+    /// Startup recovery can run before notification observers have been installed.
+    var isCurrentlyLocked: Bool {
+        Self.evaluateSessionLock(
+            state: sessionLockStateProvider(), nowEpoch: wallClockEpochProvider(),
+            confirmedLockUIShowing: confirmedLockUIShowingProvider
+        ).isLocked
+    }
+
     nonisolated private static let cachedNotifyTokens = Mutex<[String: Int32]>([:])
 
     /// Reads a Darwin `notifyd` boolean state key published by `loginwindow`'s `SessionAgentNotificationCenter`,

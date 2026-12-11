@@ -40,7 +40,8 @@
   <h2>Required macOS Permissions</h2>
   <ul>
     <li><strong>Camera</strong>: Captures multi-angle enrollment samples and performs live lock-screen recognition. The camera turns off immediately upon unlock, display sleep, or lockout.</li>
-    <li><strong>Accessibility</strong>: Verifies that the lock-screen secure password field is focused and empty before submitting the escrowed password after dual-verdict verification.</li>
+    <li>On <strong>macOS 27.3 or later</strong>, open <strong>Privacy &amp; Security &gt; System &amp; App Protection Override</strong> and select RecognizeMe. Automatic unlock requires <strong>Control Your Entire Mac and All Apps</strong>. This grants full control of your Mac. The lock screen cannot confirm an <strong>Ask First</strong> request. You can keep using your Mac login password with a limited grant.</li>
+    <li>On earlier releases, <strong>Accessibility</strong> lets RecognizeMe check the secure field and submit the saved password after a face match.</li>
     <li><strong>Login Item</strong>: Keeps the lightweight resident agent ready automatically after login without needing manual launch.</li>
   </ul>
 

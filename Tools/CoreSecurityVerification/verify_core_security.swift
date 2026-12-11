@@ -1366,19 +1366,27 @@ private nonisolated func testS5ExternalCameraKeychainStoreAndIPC() async throws 
     )
 
     let server = RecognizeMeCommandServer(socketURL: socketURL)
-    let started = server.start { envelope in
+    let started = server.startWithReply { envelope in
+        if envelope.command == RecognizeMeIPC.Command.resetLockout.rawValue {
+            return .resetFailed(.keychain)
+        }
         guard envelope.command == RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue else {
-            return false
+            return .err
         }
         do {
             try store.revoke()
-            return true
+            return .ok
         } catch {
-            return false
+            return .err
         }
     }
     defer { server.stop() }
     try check(started, "RecognizeMeCommandServer failed to bind test socket at \(socketURL.path)")
+
+    let resetResult = await RecognizeMeCommandClient.sendAndWaitDetailed(
+        command: RecognizeMeIPC.Command.resetLockout.rawValue, socketURL: socketURL
+    )
+    try check(resetResult == .resetFailed(.keychain), "A failed reset must carry the agent's result over IPC")
 
     let revokeOK = await RecognizeMeCommandClient.sendAndWaitDetailed(
         command: RecognizeMeIPC.Command.revokeExternalCameraApproval.rawValue,
@@ -1798,12 +1806,22 @@ private nonisolated func testS7EnrollmentAuditAndDiagnosticExporter(tempRoot: UR
     // 3. Write allowlisted log & status files containing a synthetic user home path to verify redaction.
     let fakeHome = "/Users/synthetic-privacy-user"
     let agentLogURL = fakeSupport.appendingPathComponent("agent-events.jsonl")
+    let recoveryEvents = ["lockout_engaged", "reset_attempted", "reset_result", "vault_load_failed"]
+    let eventLines = recoveryEvents.map { "{\"detail\":\"path=\(fakeHome)/Applications/RecognizeMe.app\",\"event\":\"\($0)\"}" }
     try RecognizeMeSecureFileIO.writePrivateAtomic(
-        Data("{\"detail\":\"path=\(fakeHome)/Applications/RecognizeMe.app\",\"event\":\"test\"}\n".utf8),
+        Data((eventLines.joined(separator: "\n") + "\n").utf8),
         to: agentLogURL
     )
     var statusSnap = RecognizeMeAgentStatusSnapshot()
     statusSnap.appBundlePath = "\(fakeHome)/Applications/RecognizeMe.app"
+    statusSnap.startupPolicyState = "ready"
+    statusSnap.readinessState = "vaultUnavailable"
+    statusSnap.vaultLoadError = "path=Vault/template_*_static.enc domain=NSOSStatusErrorDomain code=-25308 records=1"
+    let measuredControl = LockScreenControlAccess(
+        scope: .limitedApplications, accessibilityTrusted: true, lockScreenTargetTrusted: false, postEventAccess: true
+    )
+    statusSnap.accessibilityTrusted = true
+    statusSnap.protectionOverride = measuredControl
     let statusData = try JSONEncoder().encode(statusSnap)
     try RecognizeMeSecureFileIO.writePrivateAtomic(statusData, to: fakeSupport.appendingPathComponent("agent-status.json"))
 
@@ -1872,8 +1890,12 @@ private nonisolated func testS7EnrollmentAuditAndDiagnosticExporter(tempRoot: UR
         destinationZipURL: outZipURL,
         includeOSLog: false,
         includeHardwareProbes: false,
-        maxBytesPerLogFile: 1024,
-        homeDirectoryPathToRedact: fakeHome
+        maxBytesPerLogFile: max(1024, statusData.count),
+        homeDirectoryPathToRedact: fakeHome,
+        permissionsSnapshot: DiagnosticPermissionInfo(
+            cameraAuthorization: "authorized", accessibilityTrusted: true, loginItemState: "enabled",
+            source: .residentAgent, protectionOverride: measuredControl, userReportedLockScreenAppSetting: .askFirst
+        )
     ))
     try check(FileManager.default.fileExists(atPath: outZipURL.path) && result.archiveBytes > 0,
               "Exported zip archive missing or empty")
@@ -1926,8 +1948,22 @@ private nonisolated func testS7EnrollmentAuditAndDiagnosticExporter(tempRoot: UR
         if rel.hasSuffix("diagnostics-summary.json") {
             sawSummary = true
             try check(content.contains("~/Applications/RecognizeMe.app"), "Expected redacted home path in summary")
+            let summary = try JSONDecoder().decode(DiagnosticEnvironmentSummary.self, from: Data(content.utf8))
+            try check(summary.agentStatus?.startupPolicyState == "ready"
+                      && summary.agentStatus?.vaultLoadError == statusSnap.vaultLoadError,
+                      "The diagnostic summary must preserve startup and vault failure details")
+            try check(summary.agentStatus?.protectionOverride == measuredControl
+                      && summary.permissions?.source == .residentAgent
+                      && summary.permissions?.protectionOverride == measuredControl
+                      && summary.permissions?.userReportedLockScreenAppSetting == .askFirst
+                      && summary.permissions?.protectionOverride?.permitsLockScreenControl == false,
+                      "Export must distinguish measured scope from the user-reported per-app rule")
+        }
+        if rel.hasSuffix("logs/agent-events.jsonl") {
+            try check(recoveryEvents.allSatisfy(content.contains), "Recovery events missing from exported log")
         }
     }
+    try check(relativePaths.contains { $0.hasSuffix("/agent-events.jsonl") }, "Exported archive missing recovery events")
     try check(sawEnrollmentAudit, "Exported archive missing logs/enrollment-audit.jsonl (files=\(relativePaths))")
     try check(sawTruncatedTail, "Exported archive missing logs/update-audit.jsonl (files=\(relativePaths))")
     try check(sawSummary, "Exported archive missing diagnostics-summary.json (files=\(relativePaths))")

@@ -247,6 +247,7 @@ nonisolated enum OutcomeUnavailable: Error, Equatable, Sendable {
 nonisolated enum AdjudicatorReadinessState: Equatable, Sendable {
     case ready(enrolledUserCount: Int)
     case noEnrolledTemplate
+    case vaultUnavailable
     case noEscrowedSecret
     case lockedOut(reason: AdjudicatorLockoutReason)
     case disabled
@@ -514,7 +515,7 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     func recordVerdictDisagreement() async
 
     /// Resets lockout state after explicit passcode / Touch ID re-authentication.
-    func resetLockoutAfterPasscodeAuth() async
+    @discardableResult func resetLockoutAfterPasscodeAuth() async -> Bool
 
     /// Commits at most `N = 3` down-selected candidates from the active confirmation RAM buffer into
     /// `confirmedDynamic` when the user unlocks manually (password / Touch ID) within the confirmation window.

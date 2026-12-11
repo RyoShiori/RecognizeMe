@@ -412,16 +412,26 @@ nonisolated enum RecognizeMeIPCPeerVerifier {
 
 // MARK: - Authenticated Command Server (Owned by `RecognizeMe.app`)
 
-nonisolated enum RecognizeMeIPCServerReply: Sendable {
+nonisolated enum LockoutResetFailure: String, Sendable {
+    case password
+    case startup
+    case keychain
+    case vault
+    case notReady
+}
+
+nonisolated enum RecognizeMeIPCServerReply: Equatable, Sendable {
     case ok
     case busy
     case err
+    case resetFailed(LockoutResetFailure)
 
     var wireLine: String {
         switch self {
         case .ok: return "ok\n"
         case .busy: return "busy\n"
         case .err: return "err\n"
+        case .resetFailed(let reason): return "reset.\(reason.rawValue)\n"
         }
     }
 }
@@ -672,8 +682,11 @@ nonisolated enum RecognizeMeIPCResult: Equatable, Sendable {
     case ok
     case busy
     case connectionFailed
+    /// The command may already have executed. Never replay it automatically.
+    case replyUnavailable
     case serverError
     case denied
+    case resetFailed(LockoutResetFailure)
 
     var isSuccess: Bool {
         self == .ok
@@ -736,7 +749,7 @@ nonisolated enum RecognizeMeCommandClient {
             }
             return true
         }
-        guard wroteAll else { return .connectionFailed }
+        guard wroteAll else { return .replyUnavailable }
 
         var replyData = Data()
         var chunk = [UInt8](repeating: 0, count: 16)
@@ -750,9 +763,12 @@ nonisolated enum RecognizeMeCommandClient {
             replyData.append(contentsOf: chunk[0..<n])
             if replyData.contains(0x0A) { break }
         }
-        guard !replyData.isEmpty else { return .connectionFailed }
-        let lineBytes = replyData.firstIndex(of: 0x0A).map { replyData[..<$0] } ?? replyData[...]
-        switch String(decoding: lineBytes, as: UTF8.self) {
+        guard let newline = replyData.firstIndex(of: 0x0A) else { return .replyUnavailable }
+        let line = String(decoding: replyData[..<newline], as: UTF8.self)
+        if line.hasPrefix("reset."), let reason = LockoutResetFailure(rawValue: String(line.dropFirst(6))) {
+            return .resetFailed(reason)
+        }
+        switch line {
         case "ok":
             return .ok
         case "busy":

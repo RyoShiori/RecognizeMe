@@ -30,6 +30,7 @@ import Foundation
 import ImageIO
 import QuartzCore
 import Security
+import Synchronization
 import Vision
 
 // MARK: - Minimal Test Mocks for Password Injector Verification
@@ -79,7 +80,7 @@ private actor MockUnlockAdjudicator: UnlockAdjudicating {
         return .failure(.notRecorded)
     }
     func cancelOperation(operationID: UUID) async {}
-    func resetLockoutAfterPasscodeAuth() async {}
+    func resetLockoutAfterPasscodeAuth() async -> Bool { true }
     func recordVerdictDisagreement() async {}
     func commitTemplateEvolutionUpdate(
         operationID: UUID,
@@ -107,7 +108,7 @@ private nonisolated final class MockPasswordFocusChecker: PasswordFocusChecking,
     var exposedCharCount: Int? = nil
     var simulatedBufferProvider: (@Sendable () -> Int)? = nil
 
-    func isAccessibilityTrusted() -> Bool { trusted }
+    func permitsLockScreenControl() -> Bool { trusted }
     func isSessionLocked() -> Bool { locked }
     func isLockUIShowing() -> Bool { lockUIShowing }
     func activeInteractiveModifierFlags() -> CGEventFlags { heldModifiers }
@@ -555,9 +556,11 @@ private struct UnlockGateVerificationRunner {
         // T9: LockScreenPasswordInjector Trigger-B `.keyDown` Integration Tests
         // -------------------------------------------------------------------------
         do {
+            let escrowBackend = InMemoryKeychainBackend()
             let testVault = EscrowSecretVault(
                 service: "ryo.RecognizeMe.test.unlockGate.\(UUID().uuidString)",
-                account: "ephemeral.test.escrow"
+                account: "ephemeral.test.escrow",
+                keychainBackend: escrowBackend
             )
             let secretString = "P@ssw0rd!9"
             try? testVault.storeSecret(Data(secretString.utf8), label: "RecognizeMe Ephemeral Test")
@@ -582,6 +585,39 @@ private struct UnlockGateVerificationRunner {
 
             let adj = MockUnlockAdjudicator()
             let now = CACurrentMediaTime()
+
+            // The unscoped AX bit may be true in every restricted case. Check the same
+            // policy used by the live preflight, including a grant revoked before input.
+            let controlCases: [(Bool?, Bool, Bool?, Bool, LockScreenControlAccess.Scope)] = [
+                (true, true, nil, true, .allApplications),
+                (true, true, nil, false, .allApplications),
+                (false, true, false, true, .limitedApplications),
+                (false, true, true, true, .limitedApplications),
+                (false, false, false, false, .noCurrentAccess),
+                (nil, true, nil, true, .undetermined),
+            ]
+            for (all, trusted, target, post, expectedScope) in controlCases {
+                let access = LockScreenControlAccess(
+                    scope: .init(allApplicationsTrusted: all, anyApplicationTrusted: trusted || target == true),
+                    accessibilityTrusted: trusted, lockScreenTargetTrusted: target, postEventAccess: post
+                )
+                let focus = MockPasswordFocusChecker()
+                let poster = RecordingKeystrokePoster()
+                let injector = LockScreenPasswordInjector(escrowVault: testVault, focusChecker: focus, eventPoster: poster)
+                focus.lockUIShowing = false
+                focus.trusted = access.permitsLockScreenControl
+                let preflight = injector.preflightFocusCheck(allowPendingLockUI: true)
+                let shouldAllow = all == true && post
+                var correct = access.scope == expectedScope && preflight.isReadyForInjection == shouldAllow
+                if !shouldAllow {
+                    let receipt = await makeAuthorizedReceipt(adjudicator: adj)
+                    let reads = escrowBackend.totalReadOps
+                    let result = await injector.redeemAndInject(receipt: receipt, adjudicator: adj)
+                    correct = correct && result == .aborted(.accessibilityNotTrusted)
+                        && escrowBackend.totalReadOps == reads && poster.recordedEvents.isEmpty
+                }
+                check("T36 lock-screen control preflight \(expectedScope.rawValue) target=\(String(describing: target)) post=\(post)", correct)
+            }
 
             // T9a: Trigger B via Spacebar (1 stray space in hidden-count NSSecureTextField) -> clears space & injects exact password!
             do {
@@ -987,7 +1023,8 @@ private struct UnlockGateVerificationRunner {
             )
             let eVault = EscrowSecretVault(
                 service: "ryo.RecognizeMe.test.bug01.\(UUID().uuidString)",
-                account: "escrow"
+                account: "escrow",
+                keychainBackend: InMemoryKeychainBackend()
             )
             try? eVault.storeSecret(Data("secret".utf8), label: "Test")
             defer { eVault.clearSecret() }
@@ -2250,6 +2287,8 @@ private struct UnlockGateVerificationRunner {
             }
 
             // ---------------------------------------------------------------------
+            await verifyLockoutRecovery(templateVault: tVault, escrowVault: eVault, calibrator: cal, userID: uid)
+
             // T22 & T23: Explicit One-Time Legacy Keychain Migration & Pure Read-Only `--status` Path
             // (Uses shared `Tools/SharedTestSupport/InMemoryKeychainBackend.swift` — zero real Keychain I/O)
             // ---------------------------------------------------------------------
@@ -2731,15 +2770,24 @@ private struct UnlockGateVerificationRunner {
                         && snapshotAfter == snapshotBefore
                         && filesAfter == filesBefore
                         && allROMutatorsBlocked
-                        && summarySameGUI.readinessState == .ready(enrolledUserCount: 1)
+                        && summarySameGUI.readinessState == .vaultUnavailable
                         && summarySameGUI.reauthRemainingSeconds == 2100.0
-                        && summarySSHTokenNil.readinessState == .ready(enrolledUserCount: 1)
+                        && summarySSHTokenNil.readinessState == .vaultUnavailable
                         && summarySSHTokenNil.reauthRemainingSeconds == 2100.0
                         && summaryDiffAudit.readinessState == .lockedOut(reason: .reauthTimeout)
-                        && guiStateAfterStatus == .ready(enrolledUserCount: 1)
+                        && guiStateAfterStatus == .vaultUnavailable
                         && guiRemAfterStatus == 2100.0,
                     "writes=\(writeOpsDuringStatus) snapEq=\(snapshotAfter == snapshotBefore) filesEq=\(filesAfter == filesBefore) roBlocked=\(allROMutatorsBlocked) sameGUI=\(summarySameGUI.readinessState) ssh=\(summarySSHTokenNil.readinessState) diffAudit=\(summaryDiffAudit.readinessState) guiAfter=\(guiStateAfterStatus)"
                 )
+                // Remove only the synthetic corrupt record, then verify the original GUI watermark and healthy face.
+                try? FileManager.default.removeItem(at: legacyFileURL)
+                let repairedStatus = await statusSameGUI.readinessSummary(retryUnavailable: true)
+                let repairedGUI = await guiReloaded.readinessSummary(retryUnavailable: true)
+                check("T23b intact enrollment and reauthentication anchors survive a vault read failure",
+                      repairedStatus.readinessState == .ready(enrolledUserCount: 1)
+                          && repairedGUI.readinessState == .ready(enrolledUserCount: 1)
+                          && repairedStatus.reauthRemainingSeconds == 2100 && repairedGUI.reauthRemainingSeconds == 2100
+                          && roBackend.totalWriteOps == writeOpsDuringStatus)
             }
 
             // ---------------------------------------------------------------------
@@ -4154,6 +4202,140 @@ private struct UnlockGateVerificationRunner {
 
         print("=== Summary: \(passCount) passed, \(failures.count) failed ===")
         return failures.isEmpty ? 0 : 1
+    }
+
+    private mutating func verifyLockoutRecovery(
+        templateVault: TemplateVault, escrowVault: EscrowSecretVault, calibrator: ProbabilityCalibrator?, userID: UUID
+    ) async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("recognizeme-recovery-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logURL = dir.appendingPathComponent("events.jsonl")
+        let backend = InMemoryKeychainBackend()
+        let store = KeychainLockoutStateStore(backend: backend)
+        let migration = Mutex(KeychainLegacyMigrationOutcome.failed(failedItemCount: 1))
+        var passwordConfirmation: @MainActor () async -> Bool = { true }
+        func makeAgent(timeout: TimeInterval) -> LockScreenUnlockAgent {
+            let adjudicator = UnlockAdjudicator(
+                templateVault: templateVault, escrowVault: escrowVault, calibrator: calibrator, lockoutStore: store
+            )
+            return LockScreenUnlockAgent(
+                configuration: LockScreenUnlockAgentConfiguration(
+                    attachToCGSSpace: false, startIslandController: false, publishSystemStatusSnapshots: false,
+                    muteAudio: true, eventLogURL: logURL
+                ),
+                initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: timeout),
+                pipelineRuntime: RecognitionPipelineRuntime(adjudicator: adjudicator),
+                externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
+                sessionMonitor: LockScreenSessionMonitor(
+                    deferInitialQuery: true, sessionLockedProvider: { false },
+                    lockUIShowingProvider: { false }, screenSaverRunningProvider: { false }
+                ),
+                legacyKeychainMigrationHandler: { migration.withLock { $0 } },
+                confirmResetPassword: { await passwordConfirmation() }
+            )
+        }
+        let startup = makeAgent(timeout: 0)
+        startup.start()
+        await startup.waitForStartupReady()
+        let failed = await startup.resetLockout()
+        let failedClosed = startup.readinessState == .lockedOut(reason: .system)
+            && !startup.sessionMonitor.isMonitoring && !startup.hasInstalledWorkspaceObservers
+        migration.withLock { $0 = .alreadyCompleted }
+        passwordConfirmation = { false }
+        let denied = await startup.resetLockout()
+        let untouched = backend.totalWriteOps == 0 && !startup.sessionMonitor.isMonitoring
+        var overlapping: RecognizeMeIPCServerReply?
+        passwordConfirmation = {
+            overlapping = await startup.resetLockout()
+            return true
+        }
+        let recovered = await startup.resetLockout()
+        passwordConfirmation = { true }
+        check("T32 startup recovery requires password, returns migration failure, and reinstalls both listeners",
+              failed == .resetFailed(.startup) && failedClosed && denied == .resetFailed(.password) && untouched
+                  && overlapping == .busy && recovered == .ok && startup.readinessState == .ready(enrolledUserCount: 1)
+                  && startup.hasInstalledWorkspaceObservers && startup.sessionMonitor.isMonitoring)
+        startup.stop()
+
+        do {
+            try store.save(PersistedLockoutState(consecutiveFailures: 2, lockoutReason: nil))
+            let ordinary = makeAgent(timeout: 2700)
+            ordinary.start()
+            defer { ordinary.stop() }
+            await ordinary.waitForStartupReady()
+            let expired = ordinary.readinessState == .lockedOut(reason: .reauthTimeout)
+            let previous = backend.snapshot()
+            backend.failDPUpsert = true
+            let writeFailure = await ordinary.resetLockout()
+            let preserved = previous == backend.snapshot() && ordinary.readinessState == .lockedOut(reason: .system)
+            backend.failDPUpsert = false
+            let success = await ordinary.resetLockout()
+            let persisted = try store.load()
+            check("T33 expired reauthentication recovers only after a durable Keychain write",
+                  expired && writeFailure == .resetFailed(.keychain) && preserved && success == .ok
+                      && ordinary.readinessState == .ready(enrolledUserCount: 1)
+                      && persisted?.consecutiveFailures == 0 && persisted?.lastManualAuthMonotonicSeconds != nil)
+            let readCount = backend.totalReadOps
+            for _ in 0..<1_000 { _ = await ordinary.pipelineRuntime.adjudicator.syncState() }
+            check("T33b cached readiness performs no additional lockout Keychain reads",
+                  backend.totalReadOps == readCount)
+        } catch {
+            check("T33 Keychain fixture", false, String(describing: error))
+        }
+
+        do {
+            let url = templateVault.staticTemplateFileURL(for: userID)
+            let original = try Data(contentsOf: url)
+            try Data([0]).write(to: url, options: .atomic)
+            defer { try? original.write(to: url, options: .atomic) }
+            let agent = makeAgent(timeout: 0)
+            agent.start()
+            defer { agent.stop() }
+            await agent.waitForStartupReady()
+            let failure = agent.vaultLoadFailure
+            let unavailable = agent.readinessState == .vaultUnavailable
+                && failure?.recordCount == 1 && failure?.path == "Vault/template_*_static.enc"
+            let adjudicator = agent.pipelineRuntime.adjudicator
+            let blocked: Bool
+            do { try await adjudicator.beginAuthenticationOperation(operationID: UUID()); blocked = false }
+            catch { blocked = true }
+            try original.write(to: url, options: .atomic)
+            let stillCached = await adjudicator.syncState()
+            await agent.refreshReadinessState(retryUnavailable: true)
+            check("T34 vault read failure blocks matching and recovers the original face on explicit retry",
+                  unavailable && blocked && stillCached == .vaultUnavailable && agent.vaultLoadFailure == nil
+                      && agent.readinessState == .ready(enrolledUserCount: 1))
+        } catch {
+            check("T34 vault fixture", false, String(describing: error))
+        }
+
+        do {
+            let fm = FileManager.default
+            let missing = dir.appendingPathComponent("MissingVault")
+            let vault = TemplateVault(vaultDirectoryURL: missing, keyStore: InMemoryTestKeyStore())
+            let empty = try vault.loadAllUserRecords().isEmpty
+            try Data([0]).write(to: missing)
+            var directoryFailure: VaultLoadFailure?
+            do { _ = try vault.loadAllUserRecords() } catch { directoryFailure = error }
+            let orphan = UUID()
+            let unreadable = templateVault.staticTemplateFileURL(for: orphan)
+            try Data([0]).write(to: unreadable)
+            defer { try? fm.removeItem(at: unreadable) }
+            var recordFailure: VaultLoadFailure?
+            do { _ = try templateVault.loadAllUserRecords() } catch { recordFailure = error }
+            check("T34b missing vault, unreadable directory and partially readable enrollment are distinct",
+                  empty && directoryFailure?.path == "Vault/" && recordFailure?.recordCount == 2
+                      && recordFailure?.code == Int(errSecItemNotFound))
+        } catch {
+            check("T34b vault fixture", false, String(describing: error))
+        }
+
+        RecognizeMeJSONLLogger.flush()
+        let events = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+        check("T35 diagnostic events identify each failed recovery stage",
+              ["lockout_engaged", "reset_attempted", "result=reset.password", "result=reset.startup",
+               "result=reset.keychain", "lockout_write_failed", "vault_load_failed", "vault_load_recovered",
+               "result=ok"].allSatisfy(events.contains) && !events.contains(userID.uuidString))
     }
 }
 

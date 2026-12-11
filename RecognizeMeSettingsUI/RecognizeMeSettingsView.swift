@@ -364,7 +364,7 @@ private struct FaceRecognitionSectionView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.string("pane.face.sectionTitle"))
 
-                Text(faceSectionSubtitle)
+                Text(model.isVaultUnavailable ? L10n.string("pane.face.vaultUnavailable") : faceSectionSubtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -372,6 +372,11 @@ private struct FaceRecognitionSectionView: View {
                 // Centered circular Face slots (Primary + optional Alternate) + translucent "+" button directly on canvas
                 HStack(alignment: .top, spacing: 32) {
                     Spacer(minLength: 0)
+
+                    if model.isVaultUnavailable {
+                        Button(L10n.string("enroll.action.tryAgain")) { model.retryVaultLoad() }
+                            .disabled(model.isRetryingVault)
+                    }
 
                     ForEach(model.enrolledFaces.prefix(RecognizeMeSharedPaths.maxEnrolledFaces)) { face in
                         let isAlternate = (face.role == .alternate)
@@ -409,12 +414,12 @@ private struct FaceRecognitionSectionView: View {
                         }
                     }
 
-                    if model.enrolledCount == 0 {
+                    if model.canOfferEnrollment && model.enrolledCount == 0 {
                         AddFaceSlotView(
                             title: L10n.string("pane.face.addFace"),
                             action: { model.openSetupWindow() }
                         )
-                    } else if model.canAddAlternateFace {
+                    } else if model.canOfferEnrollment && model.canAddAlternateFace {
                         AddFaceSlotView(
                             title: L10n.string("pane.face.addAlternateFace"),
                             action: { model.openAddAlternateFace() }
@@ -458,12 +463,19 @@ private struct SecurityPermissionsSectionView: View {
                         Button(L10n.string("pane.security.lockoutResetButton")) {
                             model.resetLockout()
                         }
+                        .disabled(model.isResettingLockout)
                         .fixedSize()
                     }
                 } label: {
                     Text(L10n.string("pane.security.lockoutLabel"))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            if let message = model.lockoutResetMessage {
+                Text(message)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Picker(selection: $model.reauthTimeoutBucket) {
@@ -492,31 +504,64 @@ private struct SecurityPermissionsSectionView: View {
                 Text(L10n.string("pane.security.idleTimeout5Min")).tag(TimeInterval(300))
             }
 
-            LabeledContent {
-                HStack(spacing: 8) {
-                    if model.cameraAuthorized && model.accessibilityTrusted {
-                        Text(L10n.string("pane.security.permissionsGranted"))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
-                            .fixedSize(horizontal: false, vertical: true)
+            if #available(macOS 27.3, *) {
+                LabeledContent(L10n.string("setup.permissions.camera.title")) {
+                    if model.cameraAuthorized {
+                        Text(L10n.string("setup.permissions.statusAllowed")).foregroundStyle(.secondary)
                     } else {
-                        if !model.cameraAuthorized {
-                            Button(L10n.string("pane.security.cameraButton")) {
-                                model.requestOrOpenCameraPermission()
-                            }
-                            .fixedSize()
+                        Button(L10n.string("pane.security.cameraButton")) { model.requestOrOpenCameraPermission() }
+                    }
+                }
+                LabeledContent {
+                    if model.controlPermissionNotice == nil {
+                        Text(L10n.string("setup.permissions.statusAllowed")).foregroundStyle(.secondary)
+                    } else {
+                        Button(L10n.string("setup.accessibility.openSettingsButton")) {
+                            model.openAccessibilityPrivacySettings()
                         }
-                        if !model.accessibilityTrusted {
-                            Button(L10n.string("pane.security.accessibilityButton")) {
-                                model.openAccessibilityPrivacySettings()
-                            }
-                            .fixedSize()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L10n.string("protectionOverride.title"))
+                        if let message = model.controlPermissionNotice {
+                            Text(message)
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(L10n.string("protectionOverride.guidance"))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
-            } label: {
-                Text(L10n.string("pane.security.permissionsLabel"))
-                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if model.cameraAuthorized && model.accessibilityTrusted {
+                            Text(L10n.string("pane.security.permissionsGranted"))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            if !model.cameraAuthorized {
+                                Button(L10n.string("pane.security.cameraButton")) {
+                                    model.requestOrOpenCameraPermission()
+                                }
+                                .fixedSize()
+                            }
+                            if !model.accessibilityTrusted {
+                                Button(L10n.string("pane.security.accessibilityButton")) {
+                                    model.openAccessibilityPrivacySettings()
+                                }
+                                .fixedSize()
+                            }
+                        }
+                    }
+                } label: {
+                    Text(L10n.string("pane.security.permissionsLabel"))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         } header: {
             VStack(alignment: .leading, spacing: 3) {

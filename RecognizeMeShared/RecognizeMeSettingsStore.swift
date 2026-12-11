@@ -411,6 +411,38 @@ nonisolated struct ExternalCameraApprovalSummary: Codable, Equatable, Sendable {
 
 // MARK: - Non-Secret Runtime Status Snapshot (Agent Writes, Panel Reads)
 
+nonisolated struct LockScreenControlAccess: Codable, Equatable, Sendable {
+    enum Scope: String, Codable, Sendable {
+        case legacyAccessibility
+        case allApplications
+        case limitedApplications
+        case noCurrentAccess
+        case undetermined
+
+        init(allApplicationsTrusted: Bool?, anyApplicationTrusted: Bool) {
+            switch allApplicationsTrusted {
+            case true?: self = .allApplications
+            case false?: self = anyApplicationTrusted ? .limitedApplications : .noCurrentAccess
+            case nil: self = .undetermined
+            }
+        }
+    }
+
+    let scope: Scope
+    let accessibilityTrusted: Bool
+    /// Sampled for limited grants. macOS does not expose the per-app Ask First / Always selection.
+    let lockScreenTargetTrusted: Bool?
+    let postEventAccess: Bool?
+
+    var permitsLockScreenControl: Bool {
+        switch scope {
+        case .legacyAccessibility: accessibilityTrusted
+        case .allApplications: accessibilityTrusted && postEventAccess == true
+        default: false
+        }
+    }
+}
+
 nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable {
     var updatedAtISO8601: String = RecognizeMeDateFormatting.iso8601String()
     var appVersion: String = ""
@@ -423,6 +455,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var cameraState: String = "notDetermined"
     var cameraAuthorized: Bool = false
     var accessibilityTrusted: Bool = false
+    var protectionOverride: LockScreenControlAccess?
     var loginItemState: String = "notRegistered"
     var approvedExternalCamera: ExternalCameraApprovalSummary? = nil
 
@@ -431,6 +464,9 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
     var hasEscrowedSecret: Bool = false
     var readinessState: String = "noEnrolledTemplate"
+    /// Optional for snapshots from agents predating startup recovery diagnostics.
+    var startupPolicyState: String?
+    var vaultLoadError: String?
 
     var hasDynamicObservations: Bool = false
     var confirmedDynamicCount: Int = 0
@@ -458,12 +494,15 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraState: String = "notDetermined",
         cameraAuthorized: Bool = false,
         accessibilityTrusted: Bool = false,
+        protectionOverride: LockScreenControlAccess? = nil,
         loginItemState: String = "notRegistered",
         approvedExternalCamera: ExternalCameraApprovalSummary? = nil,
         enrolledUserCount: Int = 0,
         enrolledFaces: [EnrolledFaceSlotSnapshot] = [],
         hasEscrowedSecret: Bool = false,
         readinessState: String = "noEnrolledTemplate",
+        startupPolicyState: String? = nil,
+        vaultLoadError: String? = nil,
         hasDynamicObservations: Bool = false,
         confirmedDynamicCount: Int = 0,
         inferredDynamicCount: Int = 0,
@@ -484,12 +523,15 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         self.cameraState = cameraState
         self.cameraAuthorized = cameraAuthorized
         self.accessibilityTrusted = accessibilityTrusted
+        self.protectionOverride = protectionOverride
         self.loginItemState = loginItemState
         self.approvedExternalCamera = approvedExternalCamera
         self.enrolledUserCount = enrolledUserCount
         self.enrolledFaces = enrolledFaces
         self.hasEscrowedSecret = hasEscrowedSecret
         self.readinessState = readinessState
+        self.startupPolicyState = startupPolicyState
+        self.vaultLoadError = vaultLoadError
         self.hasDynamicObservations = hasDynamicObservations
         self.confirmedDynamicCount = max(0, confirmedDynamicCount)
         self.inferredDynamicCount = max(0, inferredDynamicCount)
@@ -504,7 +546,9 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     private enum CodingKeys: String, CodingKey {
         case updatedAtISO8601, appVersion, appBundlePath, agentPID, isAgentRunning, agentEnabled, phase
         case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState, approvedExternalCamera
+        case protectionOverride
         case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
+        case startupPolicyState, vaultLoadError
         case hasDynamicObservations, confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
         case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
     }
@@ -521,12 +565,16 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         cameraState = try c.decodeIfPresent(String.self, forKey: .cameraState) ?? "notDetermined"
         cameraAuthorized = try c.decodeIfPresent(Bool.self, forKey: .cameraAuthorized) ?? false
         accessibilityTrusted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityTrusted) ?? false
+        // An older agent or an unfamiliar scope cannot attest to unattended control.
+        protectionOverride = try? c.decode(LockScreenControlAccess.self, forKey: .protectionOverride)
         loginItemState = try c.decodeIfPresent(String.self, forKey: .loginItemState) ?? "notRegistered"
         approvedExternalCamera = try c.decodeIfPresent(ExternalCameraApprovalSummary.self, forKey: .approvedExternalCamera)
         enrolledUserCount = try c.decodeIfPresent(Int.self, forKey: .enrolledUserCount) ?? 0
         enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
         hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
         readinessState = try c.decodeIfPresent(String.self, forKey: .readinessState) ?? "noEnrolledTemplate"
+        startupPolicyState = try c.decodeIfPresent(String.self, forKey: .startupPolicyState)
+        vaultLoadError = try c.decodeIfPresent(String.self, forKey: .vaultLoadError)
         hasDynamicObservations = try c.decodeIfPresent(Bool.self, forKey: .hasDynamicObservations) ?? false
         confirmedDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .confirmedDynamicCount) ?? 0)
         inferredDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .inferredDynamicCount) ?? 0)
@@ -551,6 +599,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
 // MARK: - Offline Vault Summary (Fallback when Agent is Stopped)
 
 nonisolated struct VaultOfflineSummary: Equatable, Sendable {
+    let isUnavailable: Bool
     let enrolledUserCount: Int
     let hasDynamicFile: Bool
     /// Ordered enrolled template UUIDs discovered in Vault (oldest creation date first).
@@ -562,12 +611,14 @@ nonisolated struct VaultOfflineSummary: Equatable, Sendable {
         enrolledUserCount: Int,
         hasDynamicFile: Bool,
         enrolledUserIDs: [UUID] = [],
-        dynamicUserIDs: Set<UUID> = []
+        dynamicUserIDs: Set<UUID> = [],
+        isUnavailable: Bool = false
     ) {
         self.enrolledUserCount = enrolledUserCount
         self.hasDynamicFile = hasDynamicFile
         self.enrolledUserIDs = enrolledUserIDs
         self.dynamicUserIDs = dynamicUserIDs
+        self.isUnavailable = isUnavailable
     }
 }
 
@@ -589,7 +640,8 @@ nonisolated enum RecognizeMeIPC {
         /// Triggers `resetDynamic` (wipes `confirmedDynamic` + `inferredDynamic` without touching `static`).
         case rollbackEvolution = "rollbackEvolution"
         case clearEscrowSecret = "clearEscrowSecret"
-        case resetLockout = "resetLockout"
+        // Older agents acknowledge the legacy command before performing it.
+        case resetLockout = "resetLockoutWithPassword"
         case setLoginItem = "setLoginItem"
         case refreshStatus = "refreshStatus"
         case checkForUpdates = "checkForUpdates"
@@ -790,11 +842,16 @@ nonisolated enum RecognizeMeSettingsStore {
         vaultDirectoryURL: URL = RecognizeMeSharedPaths.vaultDirectoryURL
     ) -> VaultOfflineSummary {
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(
-            at: vaultDirectoryURL,
-            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
-        ) else {
+        let files: [URL]
+        do {
+            files = try fm.contentsOfDirectory(
+                at: vaultDirectoryURL,
+                includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
+            )
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             return VaultOfflineSummary(enrolledUserCount: 0, hasDynamicFile: false)
+        } catch {
+            return VaultOfflineSummary(enrolledUserCount: 0, hasDynamicFile: false, isUnavailable: true)
         }
 
         var earliestDateByUserID: [UUID: Date] = [:]
@@ -920,6 +977,18 @@ nonisolated enum RecognizeMeSettingsStore {
         !NSRunningApplication.runningApplications(
             withBundleIdentifier: RecognizeMeSharedPaths.appBundleIdentifier
         ).filter { !$0.isTerminated }.isEmpty
+    }
+
+    @MainActor
+    static func isLiveAgentSnapshot(_ snapshot: RecognizeMeAgentStatusSnapshot, expectedBundleURL: URL? = nil) -> Bool {
+        guard snapshot.isAgentRunning, snapshot.agentPID > 0, snapshot.appBundlePath.hasPrefix("/"),
+              let app = NSRunningApplication(processIdentifier: snapshot.agentPID), !app.isTerminated,
+              app.bundleIdentifier == RecognizeMeSharedPaths.appBundleIdentifier,
+              let actualURL = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
+              actualURL == URL(fileURLWithPath: snapshot.appBundlePath).resolvingSymlinksInPath().standardizedFileURL else {
+            return false
+        }
+        return expectedBundleURL.map { $0.resolvingSymlinksInPath().standardizedFileURL == actualURL } ?? true
     }
 
     /// Launches `RecognizeMe.app` with optional CLI arguments (e.g. `["--open-setup"]` or `["--background"]`).

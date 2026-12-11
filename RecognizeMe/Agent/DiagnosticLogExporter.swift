@@ -49,9 +49,20 @@ nonisolated struct DiagnosticCameraInfo: Codable, Equatable, Sendable {
 }
 
 nonisolated struct DiagnosticPermissionInfo: Codable, Equatable, Sendable {
+    enum Source: String, Codable, Sendable {
+        case residentAgent, residentSnapshot, localProcess
+    }
+
+    enum ReportedTargetSetting: String, Codable, CaseIterable, Sendable {
+        case notListed, askFirst, always
+    }
+
     let cameraAuthorization: String
     let accessibilityTrusted: Bool
     let loginItemState: String?
+    let source: Source?
+    let protectionOverride: LockScreenControlAccess?
+    var userReportedLockScreenAppSetting: ReportedTargetSetting?
 }
 
 nonisolated struct DiagnosticExportedFileEntry: Codable, Equatable, Sendable {

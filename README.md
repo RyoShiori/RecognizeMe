@@ -70,13 +70,13 @@ macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; m
 Open the setup window (automatically on first install, by opening RecognizeMe, or by clicking **Add Face** in **System Settings** > **RecognizeMe**) and work through each item:
 
 1. Enable **Start RecognizeMe automatically at login** if you want it running after reboot.
-2. Grant **Camera** and **Accessibility** permissions.
+2. Allow **Camera**. On macOS 27.3 or later, open **Privacy & Security > System & App Protection Override**, select RecognizeMe, and review **Control Your Entire Mac and All Apps**. Automatic unlock requires this full-control grant because **Ask First** requests cannot be confirmed on the lock screen. With **Choose Apps**, you can continue to unlock manually. On earlier macOS releases, use **Accessibility**.
 3. Save your macOS login password to the local Keychain.
 4. Enroll your **Primary Face** by following the on-screen head-pose ring. You can optionally add one **Alternate Face** later (for example, with glasses or different lighting).
 
 ### On the lock screen
 
-When your Mac locks, RecognizeMe checks that Camera and Accessibility permissions are granted, a face template is enrolled, and a login password is saved in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) and starts the front camera.
+When your Mac locks, RecognizeMe checks camera and lock-screen control permissions, the enrolled face template, and the login password stored in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) and starts the front camera.
 
 By default, **Delay unlock after locking screen** is enabled so locking your Mac manually (via shortcut, Apple menu, or hot corner) while seated does not unlock it right back. RecognizeMe stays locked until either you step away (no face detected continuously for 1.5 seconds) and return, or you press any key or click the mouse to signal unlock intent. Waking from sleep or dismissing the screen saver skips this wait and unlocks immediately. You can disable this option in **System Settings** > **RecognizeMe** if you prefer immediate unlock after every lock.
 
@@ -118,13 +118,13 @@ By design, RecognizeMe refuses to inject your password if the password box alrea
 
 ### Troubleshooting
 
-If RecognizeMe isn't appearing on the lock screen or stops typing your password after an update, it is usually a stale macOS permission entry.
+After an update, automatic unlock can stop at startup or at the lock-screen permission check. Both conditions can occur together.
 
 1. Lock and unlock your Mac once, or log out and back in.
-2. Check **System Settings** > **RecognizeMe** to see whether Camera, Accessibility, Password, or Lockout is flagged.
+2. In **System Settings > RecognizeMe**, check the startup, lockout, and permission messages. In an exported diagnostic archive, `agentStatus.startupPolicyState` identifies the startup state. On macOS 27.3 or later, `permissions.protectionOverride` reports the measured authorization scope and event-posting access. Use `permissions.source` to identify the process sampled. The resident agent reports its own grants. A standalone command-line process (`localProcess`) can inherit Terminal’s permissions. For a limited grant, the export dialog also lets you record the per-app rule shown in System Settings.
 3. If the lockout state was triggered (too many failed attempts or anti-spoofing / static-frame replay detection), click **Reset** next to **Lockout** in **System Settings** > **RecognizeMe**, or unlock manually once.
 
-#### Resetting macOS Camera and Accessibility permissions
+#### Resetting camera and accessibility permissions on earlier macOS releases
 
 ```bash
 tccutil reset Accessibility ryo.RecognizeMe

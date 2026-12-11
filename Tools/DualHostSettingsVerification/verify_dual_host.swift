@@ -155,6 +155,10 @@ private func testD2CrossHostInstantSync() throws {
     let statusURL = tempDir.appendingPathComponent("agent-status.json")
     let vaultURL = tempDir.appendingPathComponent("Vault", isDirectory: true)
     let notifObject = "ryo.RecognizeMe.verifyDualHost.\(UUID().uuidString)"
+    let fixtureAgentPID: Int32 = 570
+    let isLiveFixture: @MainActor (RecognizeMeAgentStatusSnapshot) -> Bool = {
+        $0.isAgentRunning && $0.agentPID == fixtureAgentPID
+    }
 
     let hostA = SettingsViewModel(
         hostKind: .prefPane,
@@ -162,7 +166,8 @@ private func testD2CrossHostInstantSync() throws {
         settingsFileURL: settingsURL,
         statusFileURL: statusURL,
         vaultDirectoryURL: vaultURL,
-        notificationObject: notifObject
+        notificationObject: notifObject,
+        isLiveResident: isLiveFixture
     )
     let hostB = SettingsViewModel(
         hostKind: .settingsApp,
@@ -170,7 +175,8 @@ private func testD2CrossHostInstantSync() throws {
         settingsFileURL: settingsURL,
         statusFileURL: statusURL,
         vaultDirectoryURL: vaultURL,
-        notificationObject: notifObject
+        notificationObject: notifObject,
+        isLiveResident: isLiveFixture
     )
     hostA.activate()
     hostB.activate()
@@ -252,6 +258,7 @@ private func testD2CrossHostInstantSync() throws {
     let faceID = UUID()
     let snapshot = RecognizeMeAgentStatusSnapshot(
         appVersion: "1.5.0 (202612109999)",
+        agentPID: fixtureAgentPID,
         isAgentRunning: true,
         agentEnabled: true,
         phase: "idle",
@@ -296,6 +303,68 @@ private func testD2CrossHostInstantSync() throws {
             && hostA.totalDynamicObservationCount == 3 && hostB.totalDynamicObservationCount == 3
     }
     try check(syncedStatus, "Both hosts must immediately reflect the same live agent-status.json state")
+    let hosts = [hostA, hostB]
+    try check(hosts.allSatisfy { $0.controlPermissionNotice == L10n.string("protectionOverride.unverified") },
+              "Legacy snapshots cannot confirm the 27.3 permission scope")
+
+    var controlSnapshot = snapshot
+    controlSnapshot.startupPolicyState = "migrationFailed"
+    controlSnapshot.readinessState = "lockedOut:system"
+    let cases: [(LockScreenControlAccess.Scope, Bool?, Bool, String?)] = [
+        (.allApplications, nil, true, nil),
+        (.allApplications, nil, false, "protectionOverride.postingDenied"),
+        (.limitedApplications, false, true, "protectionOverride.limited"),
+        (.limitedApplications, true, true, "protectionOverride.limited"),
+        (.noCurrentAccess, false, false, "protectionOverride.noAccess"),
+        (.undetermined, nil, true, "protectionOverride.unverified"),
+    ]
+    for (scope, target, canPost, messageKey) in cases {
+        let measurement = LockScreenControlAccess(
+            scope: scope, accessibilityTrusted: scope != .noCurrentAccess,
+            lockScreenTargetTrusted: target, postEventAccess: canPost
+        )
+        controlSnapshot.protectionOverride = measurement
+        _ = RecognizeMeSettingsStore.saveStatusSnapshot(controlSnapshot, to: statusURL, notify: true, notificationObject: notifObject)
+        let expected = messageKey.map { L10n.string($0) }
+        try check(waitForCondition(timeout: 2) {
+            hosts.allSatisfy { $0.residentControlAccess == measurement && $0.controlPermissionNotice == expected && $0.isLockedOut }
+        }, "Both hosts must show \(scope) independently of startup lockout")
+    }
+    controlSnapshot.isAgentRunning = false
+    controlSnapshot.protectionOverride = LockScreenControlAccess(
+        scope: .allApplications, accessibilityTrusted: true, lockScreenTargetTrusted: nil, postEventAccess: true
+    )
+    _ = RecognizeMeSettingsStore.saveStatusSnapshot(controlSnapshot, to: statusURL, notify: true, notificationObject: notifObject)
+    try check(waitForCondition(timeout: 2) {
+        hosts.allSatisfy { $0.residentControlAccess == nil && $0.controlPermissionNotice != nil }
+    }, "A stopped agent's last full grant cannot be displayed as current")
+
+    var unreadable = snapshot
+    unreadable.readinessState = "vaultUnavailable"
+    unreadable.startupPolicyState = "ready"
+    unreadable.vaultLoadError = "path=Vault/template_*_static.enc domain=NSOSStatusErrorDomain code=-25308 records=1"
+    _ = RecognizeMeSettingsStore.saveStatusSnapshot(unreadable, to: statusURL, notify: true, notificationObject: notifObject)
+    try check(waitForCondition(timeout: 2) {
+        [hostA, hostB].allSatisfy { $0.isVaultUnavailable && !$0.canOfferEnrollment && $0.enrolledFaces.isEmpty }
+    }, "Both hosts must show a vault failure and suppress enrollment")
+
+    for host in [hostA, hostB] {
+        for result: RecognizeMeIPCResult in [.ok, .resetFailed(.keychain), .resetFailed(.startup), .denied, .replyUnavailable] {
+            var pending: CheckedContinuation<RecognizeMeIPCResult, Never>?
+            var sentCommand: RecognizeMeIPC.Command?
+            host.performLockoutReset { command, _ in
+                sentCommand = command
+                return await withCheckedContinuation { pending = $0 }
+            }
+            try check(waitForCondition(timeout: 1) { pending != nil }, "The reset request must reach the agent")
+            try check(host.lockoutResetMessage == nil && host.isResettingLockout && sentCommand == .resetLockout,
+                      "A pending reset must not show a success banner")
+            pending?.resume(returning: result)
+            try check(waitForCondition(timeout: 1) { !host.isResettingLockout }, "The verified reply must finish the reset")
+            let success = host.lockoutResetMessage == L10n.string("pane.banner.lockoutReset")
+            try check(host.lockoutResetMessage != nil && success == (result == .ok), "Incorrect reset banner for \(result)")
+        }
+    }
 
     print("[PASS] D2: Instant bidirectional Host A <-> Host B settings sync and shared status propagation verified.")
 }

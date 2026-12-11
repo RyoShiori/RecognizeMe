@@ -19,6 +19,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 
 enum SettingsHostKind: String, Equatable, Sendable {
     case prefPane
@@ -34,6 +35,7 @@ enum SettingsConfirmation: Equatable {
 @MainActor
 @Observable
 final class SettingsViewModel {
+    private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "Settings")
     private static let settingsSaveQueue = DispatchQueue(
         label: "ryo.RecognizeMe.settingsSave",
         qos: .userInitiated
@@ -44,6 +46,7 @@ final class SettingsViewModel {
     @ObservationIgnored private let settingsFileURL: URL
     @ObservationIgnored private let statusFileURL: URL
     @ObservationIgnored private let vaultDirectoryURL: URL
+    @ObservationIgnored private let isLiveResident: @MainActor (RecognizeMeAgentStatusSnapshot) -> Bool
     @ObservationIgnored private let notificationObject: String
 
     // MARK: - Persisted Settings (Shared Hosts Write -> Agent & Peer Host Read)
@@ -53,12 +56,16 @@ final class SettingsViewModel {
     // MARK: - Live Agent & Vault Status
 
     private(set) var status: RecognizeMeAgentStatusSnapshot?
+    private(set) var residentControlAccess: LockScreenControlAccess?
     private(set) var offlineVault: VaultOfflineSummary
     private(set) var isAgentProcessAlive: Bool = RecognizeMeSettingsStore.isMainAppRunning()
     private(set) var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var dynamicFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var antiSpoofModelManifest: AntiSpoofModelManifest?
     var statusBannerMessage: String? = nil
+    private(set) var lockoutResetMessage: String?
+    private(set) var isResettingLockout = false
+    private(set) var isRetryingVault = false
     private(set) var isPerformingUninstall: Bool = false
     private(set) var isRevokingExternalCameraApproval: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
@@ -86,7 +93,10 @@ final class SettingsViewModel {
         settingsFileURL: URL = RecognizeMeSharedPaths.settingsFileURL,
         statusFileURL: URL = RecognizeMeSharedPaths.statusFileURL,
         vaultDirectoryURL: URL = RecognizeMeSharedPaths.vaultDirectoryURL,
-        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier
+        notificationObject: String = RecognizeMeSharedPaths.appBundleIdentifier,
+        isLiveResident: @escaping @MainActor (RecognizeMeAgentStatusSnapshot) -> Bool = {
+            RecognizeMeSettingsStore.isLiveAgentSnapshot($0)
+        }
     ) {
         let resolvedBundle = hostBundle ?? Bundle(for: SettingsViewModel.self)
         let initialSettings = RecognizeMeSettingsStore.loadSettings(from: settingsFileURL)
@@ -97,6 +107,7 @@ final class SettingsViewModel {
         self.settingsFileURL = settingsFileURL
         self.statusFileURL = statusFileURL
         self.vaultDirectoryURL = vaultDirectoryURL
+        self.isLiveResident = isLiveResident
         self.notificationObject = notificationObject
         self.settings = initialSettings
         self.status = initialStatus
@@ -106,6 +117,7 @@ final class SettingsViewModel {
             primaryBundle: resolvedBundle,
             lastReportedAppPath: initialStatus?.appBundlePath
         )
+        updateControlAccess(from: initialStatus)
         recomputeDerivedFaces()
     }
 
@@ -242,7 +254,9 @@ final class SettingsViewModel {
     /// `isAgentProcessAlive` changes so SwiftUI body passes never re-sort or build dictionaries.
     private func recomputeDerivedFaces() {
         let computed: [EnrolledFaceSlotSnapshot]
-        if isAgentProcessAlive, let status {
+        if isVaultUnavailable {
+            computed = []
+        } else if isAgentProcessAlive, let status {
             if !status.enrolledFaces.isEmpty {
                 computed = status.enrolledFaces
             } else if status.enrolledUserCount == 0 {
@@ -346,6 +360,24 @@ final class SettingsViewModel {
         status?.accessibilityTrusted ?? false
     }
 
+    var controlPermissionNotice: String? {
+        switch residentControlAccess?.scope {
+        case .allApplications:
+            return residentControlAccess?.permitsLockScreenControl == true ? nil : L10n.string("protectionOverride.postingDenied")
+        case .limitedApplications:
+            return L10n.string("protectionOverride.limited")
+        case .noCurrentAccess:
+            return L10n.string("protectionOverride.noAccess")
+        default:
+            return L10n.string("protectionOverride.unverified")
+        }
+    }
+
+    private func updateControlAccess(from snapshot: RecognizeMeAgentStatusSnapshot?) {
+        let access = snapshot.flatMap { isLiveResident($0) ? $0.protectionOverride : nil }
+        if residentControlAccess != access { residentControlAccess = access }
+    }
+
     var loginItemState: String {
         status?.loginItemState ?? "notRegistered"
     }
@@ -358,6 +390,15 @@ final class SettingsViewModel {
         (status?.readinessState ?? "").hasPrefix("lockedOut:")
     }
 
+    var isVaultUnavailable: Bool {
+        status?.vaultLoadError != nil || status?.readinessState == "vaultUnavailable"
+            || (!isAgentProcessAlive && offlineVault.isUnavailable)
+    }
+
+    var canOfferEnrollment: Bool {
+        !isVaultUnavailable && status?.readinessState != "lockedOut:system"
+    }
+
     var lockoutReasonText: String {
         let raw = status?.readinessState ?? ""
         guard raw.hasPrefix("lockedOut:") else { return "" }
@@ -368,7 +409,9 @@ final class SettingsViewModel {
         case "spoofSuspected":
             return L10n.string("pane.security.lockoutReason.spoofSuspected")
         case "system":
-            return L10n.string("pane.security.lockoutReason.system")
+            return status?.startupPolicyState == "ready"
+                ? L10n.string("pane.security.keychainUnavailable")
+                : L10n.string("pane.security.lockoutReason.system")
         case "reauthTimeout":
             return L10n.string("pane.security.lockoutReason.reauthTimeout")
         case "passcode":
@@ -571,6 +614,7 @@ final class SettingsViewModel {
                 self.status = loaded.status
                 facesInputChanged = true
             }
+            self.updateControlAccess(from: loaded.status)
             if let loadedOffline = loaded.offlineVault, self.offlineVault != loadedOffline {
                 self.offlineVault = loadedOffline
                 facesInputChanged = true
@@ -763,7 +807,7 @@ final class SettingsViewModel {
                         banner: L10n.string("pane.banner.updateCheckInProgress")
                     )
                     return
-                case .serverError, .denied:
+                case .serverError, .denied, .replyUnavailable, .resetFailed:
                     self.finishUpdateCheck(
                         generation: generation,
                         banner: L10n.string("pane.banner.updateCheckFailed")
@@ -914,73 +958,40 @@ final class SettingsViewModel {
         guard !isRevokingExternalCameraApproval else { return }
         isRevokingExternalCameraApproval = true
         statusBannerMessage = nil
-        let command = RecognizeMeIPC.Command.revokeExternalCameraApproval
-
-        if RecognizeMeSettingsStore.isMainAppRunning() {
-            runCameraApprovalRevocation(command)
-            return
-        }
-
-        RecognizeMeSettingsStore.launchMainApp(
-            arguments: ["--background"],
-            lastReportedPath: status?.appBundlePath
-        ) { [weak self] launched in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.isActive else {
-                    self.isRevokingExternalCameraApproval = false
-                    return
-                }
-                guard launched else {
-                    self.isRevokingExternalCameraApproval = false
-                    self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
-                    return
-                }
-                self.runCameraApprovalRevocation(command, retryUntilConnected: true)
-            }
-        }
-    }
-
-    private func runCameraApprovalRevocation(
-        _ command: RecognizeMeIPC.Command,
-        retryUntilConnected: Bool = false
-    ) {
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isRevokingExternalCameraApproval = false }
-            let attempts = retryUntilConnected ? 15 : 1
-            for attempt in 0..<attempts {
-                if attempt > 0 {
-                    try? await Task.sleep(for: .milliseconds(200))
-                }
-                guard !Task.isCancelled else { return }
-                // Unbound Unix sockets fail `connect()` immediately (< 1 ms), so a full 2.0 s
-                // read timeout never slows down cold-launch polling while avoiding premature read
-                // timeouts while the freshly launched agent finishes startup policy initialization.
-                let result = await RecognizeMeIPC.sendCommandAndWaitResult(
-                    command,
-                    timeoutSeconds: 2.0
-                )
-                switch result {
-                case .ok:
-                    guard self.isActive else { return }
-                    self.statusBannerMessage = nil
-                    self.refreshNow()
-                    return
-                case .busy, .serverError, .denied:
-                    if self.isActive {
-                        self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
-                    }
-                    return
-                case .connectionFailed:
-                    break
-                }
-            }
-            if self.isActive {
-                self.statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
+        let task = Task { @MainActor in
+            defer { isRevokingExternalCameraApproval = false }
+            let result = await sendToResidentAgent(.revokeExternalCameraApproval, timeout: 2)
+            guard isActive, !Task.isCancelled else { return }
+            if result == .ok {
+                refreshNow()
+            } else {
+                statusBannerMessage = L10n.string("pane.banner.externalCameraApprovalRevokeFailed")
             }
         }
         trackFollowUpTask(task)
+    }
+
+    /// A cold launch may need a moment to bind the socket. Only retry failures before delivery.
+    private func sendToResidentAgent(
+        _ command: RecognizeMeIPC.Command, timeout: TimeInterval
+    ) async -> RecognizeMeIPCResult {
+        let coldLaunch = !RecognizeMeSettingsStore.isMainAppRunning()
+        if coldLaunch {
+            let launched = await withCheckedContinuation { continuation in
+                RecognizeMeSettingsStore.launchMainApp(arguments: ["--background"], lastReportedPath: status?.appBundlePath) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            guard launched else { return .connectionFailed }
+        }
+        let attempts = coldLaunch ? 15 : 1
+        for attempt in 0..<attempts {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(200)) }
+            guard isActive, !Task.isCancelled else { return .connectionFailed }
+            let result = await RecognizeMeIPC.sendCommandAndWaitResult(command, timeoutSeconds: timeout)
+            if !result.isRetryableConnectionFailure { return result }
+        }
+        return .connectionFailed
     }
 
     func rollbackEvolution(for userID: UUID? = nil) {
@@ -1002,10 +1013,49 @@ final class SettingsViewModel {
     }
 
     func resetLockout() {
-        sendOrLaunchAgentCommand(
-            .resetLockout,
-            runningBanner: L10n.string("pane.banner.lockoutReset")
-        )
+        performLockoutReset(using: sendToResidentAgent)
+    }
+
+    func performLockoutReset(using send: @escaping @MainActor (RecognizeMeIPC.Command, TimeInterval) async -> RecognizeMeIPCResult) {
+        guard !isResettingLockout else { return }
+        isResettingLockout = true
+        lockoutResetMessage = nil
+        Self.logger.notice("reset_attempted host=\(self.hostKind.rawValue, privacy: .public)")
+        let task = Task { @MainActor in
+            defer { isResettingLockout = false }
+            let result = await send(.resetLockout, 90)
+            Self.logger.notice("reset_result host=\(self.hostKind.rawValue, privacy: .public) result=\(String(describing: result), privacy: .public)")
+            guard isActive, !Task.isCancelled else { return }
+            switch result {
+            case .ok:
+                lockoutResetMessage = L10n.string("pane.banner.lockoutReset")
+            case .resetFailed(.password):
+                lockoutResetMessage = L10n.string("pane.security.lockoutReason.passcode")
+            case .resetFailed(.startup):
+                lockoutResetMessage = L10n.string("pane.security.lockoutReason.system")
+            case .resetFailed(.keychain):
+                lockoutResetMessage = L10n.string("setup.escrow.writeFailed")
+            case .resetFailed(.vault):
+                lockoutResetMessage = L10n.string("pane.face.vaultUnavailable")
+            default:
+                lockoutResetMessage = L10n.string("pane.banner.resetUnconfirmed")
+            }
+            refreshNow()
+        }
+        trackFollowUpTask(task)
+    }
+
+    func retryVaultLoad() {
+        guard !isRetryingVault else { return }
+        isRetryingVault = true
+        let task = Task { @MainActor in
+            defer { isRetryingVault = false }
+            let result = await sendToResidentAgent(.refreshStatus, timeout: 10)
+            guard isActive, !Task.isCancelled else { return }
+            if result != .ok { statusBannerMessage = L10n.string("pane.banner.resetUnconfirmed") }
+            refreshNow()
+        }
+        trackFollowUpTask(task)
     }
 
     private func openAppWindowOrCommand(

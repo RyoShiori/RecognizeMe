@@ -95,6 +95,14 @@ nonisolated enum AgentRuntimePolicyState: Equatable, Sendable {
         return false
     }
 
+    var statusName: String {
+        switch self {
+        case .uninitialized: "uninitialized"
+        case .migrationFailed: "migrationFailed"
+        case .ready: "ready"
+        }
+    }
+
     var isReauthTimeoutEnabled: Bool {
         if case .ready(let policy) = self {
             return policy.isEnabled
@@ -152,7 +160,14 @@ final class LockScreenUnlockAgent {
     private(set) var currentSettings: RecognizeMeSettings
     private(set) var phase: AgentUnlockPhase = .stopped
     private(set) var isScreenLocked: Bool = false
-    private(set) var readinessState: AdjudicatorReadinessState = .noEnrolledTemplate
+    private(set) var readinessState: AdjudicatorReadinessState = .noEnrolledTemplate {
+        didSet {
+            if readinessState != oldValue, case .lockedOut(let reason) = readinessState {
+                recordEvent(event: "lockout_engaged", detail: "reason=\(reason.rawValue) startup=\(startupPolicyState.statusName)")
+            }
+        }
+    }
+    private(set) var vaultLoadFailure: VaultLoadFailure?
     private(set) var enrolledUserCount: Int = 0
     private(set) var hasEscrowedSecret: Bool = false
     private(set) var adjudicatorCounters: AdjudicatorCounters = AdjudicatorCounters()
@@ -191,6 +206,7 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var ambientLightSensor: (any AmbientLightSensorProviding)?
     @ObservationIgnored private let systemEdgeLightProvider: any SystemEdgeLightActiveProviding
     @ObservationIgnored private let legacyKeychainMigrationHandler: @Sendable () -> KeychainLegacyMigrationOutcome
+    @ObservationIgnored private let confirmResetPassword: @MainActor () async -> Bool
 
     // MARK: - Lock-Session Runtime Bookkeeping
 
@@ -235,6 +251,8 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var readinessRefreshTask: Task<Void, Never>? = nil
     @ObservationIgnored private var pendingReadinessFollowUp: Bool = false
     @ObservationIgnored private var pendingForcePublish: Bool = false
+    @ObservationIgnored private var pendingStorageRetry = false
+    @ObservationIgnored private var isResettingLockout = false
     @ObservationIgnored private var settingsReloadTask: Task<Void, Never>? = nil
     @ObservationIgnored private var pendingSettingsReload: Bool = false
     @ObservationIgnored private var lastPublishedSnapshot: RecognizeMeAgentStatusSnapshot? = nil
@@ -254,7 +272,8 @@ final class LockScreenUnlockAgent {
         ambientLightSensor: (any AmbientLightSensorProviding)? = nil,
         systemEdgeLightProvider: any SystemEdgeLightActiveProviding = AVFoundationSystemEdgeLightActiveProvider(),
         sessionMonitor: LockScreenSessionMonitor? = nil,
-        legacyKeychainMigrationHandler: (@Sendable () -> KeychainLegacyMigrationOutcome)? = nil
+        legacyKeychainMigrationHandler: (@Sendable () -> KeychainLegacyMigrationOutcome)? = nil,
+        confirmResetPassword: @escaping @MainActor () async -> Bool = LockoutPasswordConfirmation.confirm
     ) {
         self.configuration = configuration
         var loadedSettings = initialSettings ?? RecognizeMeSettingsStore.loadSettings()
@@ -274,6 +293,7 @@ final class LockScreenUnlockAgent {
         self.hidInputReader = hidInputReader
         self.ambientLightSensor = ambientLightSensor
         self.systemEdgeLightProvider = systemEdgeLightProvider
+        self.confirmResetPassword = confirmResetPassword
         self.legacyKeychainMigrationHandler = legacyKeychainMigrationHandler ?? {
             RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
                 markerFileURL: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL
@@ -309,7 +329,6 @@ final class LockScreenUnlockAgent {
         guard !isRunning else { return }
         isRunning = true
         lifecycleGeneration &+= 1
-        let generation = lifecycleGeneration
         startupPolicyState = .uninitialized
         hasInstalledWorkspaceObservers = false
         phase = .standbyUnlocked
@@ -329,17 +348,24 @@ final class LockScreenUnlockAgent {
             detail: "spaceLevel=\(configuration.spaceAbsoluteLevel) activeSpace=\(activeSpaceID.map(String.init) ?? "nil") staleFound=\(staleCount) reclaimed=\(reclaimed) maxFailures=\(configuration.maxFailedAttempts) reauthTimeout=\(Int(configuration.reauthTimeoutSeconds))s"
         )
 
-        // 2. Apply runtime policy BEFORE enabling lock-screen / sleep-wake listeners so no unlock
+        startPolicyInitialization()
+    }
+
+    private func startPolicyInitialization() {
+        let generation = lifecycleGeneration
+        // Apply runtime policy BEFORE enabling lock-screen / sleep-wake listeners so no unlock
         //    judgment can ever race against an uninitialized policy window. Explicit one-time
         //    legacy Keychain migration executes strictly here (never inside read-only `load()`/`--status`).
         let migrationHandler = legacyKeychainMigrationHandler
         let readyTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.lifecycleGeneration == generation, !Task.isCancelled else { return }
             defer {
                 if self.lifecycleGeneration == generation {
                     self.policyReadyTask = nil
                 }
             }
+            await self.pipelineRuntime.adjudicator.suspendRuntimePolicy()
+            guard self.lifecycleGeneration == generation, self.isRunning, !Task.isCancelled else { return }
             let migrationOutcome = await Task.detached(priority: .utility) {
                 migrationHandler()
             }.value
@@ -563,8 +589,9 @@ final class LockScreenUnlockAgent {
             )
         }
 
+        let generation = lifecycleGeneration
         await waitForPolicyReady()
-        if case .migrationFailed = startupPolicyState {
+        guard startupPolicyState.isReady else {
             readinessState = .lockedOut(reason: .system)
             publishStatusSnapshot(force: true)
             return
@@ -574,11 +601,10 @@ final class LockScreenUnlockAgent {
             templateEvolutionEnabled: clean.templateEvolutionEnabled,
             reauthTimeoutSeconds: clean.reauthTimeoutSeconds
         )
-        if startupPolicyState.isReady {
-            startupPolicyState = .ready(
-                reauthPolicy: ReauthTimeoutPolicy.fromConfiguredSeconds(clean.reauthTimeoutSeconds)
-            )
-        }
+        guard generation == lifecycleGeneration, startupPolicyState.isReady else { return }
+        startupPolicyState = .ready(
+            reauthPolicy: ReauthTimeoutPolicy.fromConfiguredSeconds(clean.reauthTimeoutSeconds)
+        )
 
         if !clean.agentEnabled {
             cancelActiveLockCycle(dismissIsland: false)
@@ -651,7 +677,8 @@ final class LockScreenUnlockAgent {
     /// Refreshes Adjudicator readiness, enrolled templates count, Keychain escrow presence, and permissions.
     /// Executes Keychain & ServiceManagement IPC strictly off `@MainActor` via a single actor hop so the UI never blocks.
     /// Concurrent callers coalesce onto the in-flight pass and schedule at most one follow-up pass, preserving `forcePublish: true`.
-    func refreshReadinessState(forcePublish: Bool = false) async {
+    func refreshReadinessState(forcePublish: Bool = false, retryUnavailable: Bool = false) async {
+        if retryUnavailable { pendingStorageRetry = true }
         if forcePublish {
             pendingForcePublish = true
         }
@@ -673,6 +700,8 @@ final class LockScreenUnlockAgent {
                 self.pendingReadinessFollowUp = false
                 let shouldForcePublish = self.pendingForcePublish
                 self.pendingForcePublish = false
+                let retryStorage = self.pendingStorageRetry
+                self.pendingStorageRetry = false
 
                 await self.waitForPolicyReady()
                 await self.permissions.refreshAsync()
@@ -685,7 +714,15 @@ final class LockScreenUnlockAgent {
                     self.externalCameraApprovalRecord = nil
                     NSLog("RecognizeMe: failed to load external camera approval: \(error)")
                 }
-                let summary = await self.pipelineRuntime.adjudicator.readinessSummary()
+                guard self.startupPolicyState.isReady else {
+                    self.readinessState = .lockedOut(reason: .system)
+                    self.publishStatusSnapshot(force: shouldForcePublish)
+                    continue
+                }
+                let summary = await self.pipelineRuntime.adjudicator.readinessSummary(retryUnavailable: retryStorage)
+                guard self.startupPolicyState.isReady else { continue }
+                self.vaultLoadFailure = summary.vaultLoadFailure
+                self.islandController.viewModel.vaultUnavailable = summary.vaultLoadFailure != nil
 
                 if self.readinessState != summary.readinessState {
                     self.readinessState = summary.readinessState
@@ -735,6 +772,7 @@ final class LockScreenUnlockAgent {
         switch readinessState {
         case .ready: readinessString = "ready"
         case .noEnrolledTemplate: readinessString = "noEnrolledTemplate"
+        case .vaultUnavailable: readinessString = "vaultUnavailable"
         case .noEscrowedSecret: readinessString = "noEscrowedSecret"
         case .lockedOut(let reason): readinessString = "lockedOut:\(reason.rawValue)"
         case .disabled: readinessString = "disabled"
@@ -750,13 +788,16 @@ final class LockScreenUnlockAgent {
             phase: phase.rawValue,
             cameraState: permissions.cameraState.rawValue,
             cameraAuthorized: permissions.cameraState.isGranted,
-            accessibilityTrusted: permissions.isAccessibilityTrusted,
+            accessibilityTrusted: permissions.controlAccess.accessibilityTrusted,
+            protectionOverride: permissions.controlAccess,
             loginItemState: permissions.loginItemState.rawValue,
             approvedExternalCamera: externalCameraApprovalRecord?.summary,
             enrolledUserCount: enrolledUserCount,
             enrolledFaces: faceSnapshots,
             hasEscrowedSecret: hasEscrowedSecret,
             readinessState: readinessString,
+            startupPolicyState: startupPolicyState.statusName,
+            vaultLoadError: vaultLoadFailure?.diagnostic,
             hasDynamicObservations: faceSnapshots.contains(where: \.hasDynamicObservations),
             confirmedDynamicCount: summaryConfirmedCount,
             inferredDynamicCount: summaryInferredCount,
@@ -774,7 +815,9 @@ final class LockScreenUnlockAgent {
         lastPublishedSnapshot = snapshot
 
         if synchronous {
-            RecognizeMeSettingsStore.saveStatusSnapshot(snapshot, notify: true)
+            Self.statusIOQueue.sync {
+                _ = RecognizeMeSettingsStore.saveStatusSnapshot(snapshot, notify: true)
+            }
         } else {
             Self.statusIOQueue.async {
                 RecognizeMeSettingsStore.saveStatusSnapshot(snapshot, notify: true)
@@ -791,7 +834,10 @@ final class LockScreenUnlockAgent {
             throw EscrowVaultError.secretNotConfigured
         }
         try await pipelineRuntime.adjudicator.storeEscrowedSecret(bytes)
-        await pipelineRuntime.adjudicator.recordManualAuthWatermark()
+        guard await pipelineRuntime.adjudicator.recordManualAuthWatermark() else {
+            await refreshReadinessState(forcePublish: true)
+            throw AdjudicatorError.lockoutStateUnavailable
+        }
         recordEvent(event: "escrow_secret_updated", detail: "keychain_stored")
         await refreshReadinessState()
     }
@@ -803,6 +849,7 @@ final class LockScreenUnlockAgent {
     }
 
     func removeEnrolledTemplate(userID: UUID) async {
+        guard startupPolicyState.isReady, vaultLoadFailure == nil else { return }
         await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: userID)
         recordEvent(event: "template_removed", detail: "userID=\(userID.uuidString.prefix(8))")
         if await pipelineRuntime.adjudicator.enrolledUserIDs().isEmpty {
@@ -912,10 +959,38 @@ final class LockScreenUnlockAgent {
         }
     }
 
-    func resetLockout() async {
-        await pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
-        recordEvent(event: "lockout_reset", detail: "manual_reset")
-        await refreshReadinessState()
+    func resetLockout() async -> RecognizeMeIPCServerReply {
+        recordEvent(event: "reset_attempted", detail: "startup=\(startupPolicyState.statusName)")
+        func finish(_ reply: RecognizeMeIPCServerReply) -> RecognizeMeIPCServerReply {
+            recordEvent(event: "reset_result", detail: "result=\(reply.wireLine.trimmingCharacters(in: .newlines)) startup=\(startupPolicyState.statusName)")
+            return reply
+        }
+        guard !isResettingLockout else { return finish(.busy) }
+        isResettingLockout = true
+        defer { isResettingLockout = false }
+
+        let generation = lifecycleGeneration
+        func canReset() -> Bool {
+            isRunning && lifecycleGeneration == generation && (!sessionMonitor.isMonitoring || !isScreenLocked)
+                && !Task.isCancelled && !sessionMonitor.isCurrentlyLocked
+        }
+        guard canReset(), await confirmResetPassword() else { return finish(.resetFailed(.password)) }
+        await waitForStartupReady()
+        guard canReset() else { return finish(.resetFailed(.notReady)) }
+        if !startupPolicyState.isReady {
+            startPolicyInitialization()
+            await waitForStartupReady()
+        }
+        guard startupPolicyState.isReady, sessionMonitor.isMonitoring, hasInstalledWorkspaceObservers else {
+            return finish(.resetFailed(.startup))
+        }
+        guard canReset() else { return finish(.resetFailed(.notReady)) }
+        let saved = await pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
+        await refreshReadinessState(forcePublish: true, retryUnavailable: true)
+        guard saved else { return finish(.resetFailed(.keychain)) }
+        guard vaultLoadFailure == nil else { return finish(.resetFailed(.vault)) }
+        guard canReset(), case .ready = readinessState else { return finish(.resetFailed(.notReady)) }
+        return finish(.ok)
     }
 
     /// One-click `resetDynamic`: wipes `confirmedDynamic` and `inferredDynamic` observations for a user,
@@ -1101,7 +1176,7 @@ final class LockScreenUnlockAgent {
         // in parallel with lock settle + camera ISP warm-up (~750 ms).
         modelEvictionTask?.cancel()
         modelEvictionTask = nil
-        if enrolledUserCount > 0 {
+        if enrolledUserCount > 0 && permissions.controlAccess.permitsLockScreenControl {
             modelPrewarmTask?.cancel()
             let runtime = pipelineRuntime
             let presenceDetector = facePresenceDetector
@@ -1130,11 +1205,12 @@ final class LockScreenUnlockAgent {
 
             // 1. Strict fail-closed preflight (zero prompts, zero camera activation on failure).
             let cameraAuth = AgentSystemPermissions.currentCameraAuthorization()
-            let axTrusted = AgentSystemPermissions.currentAccessibilityTrusted()
+            let controlAccess = self.permissions.refreshControlAccess()
             let readiness = await self.pipelineRuntime.adjudicator.syncState()
             guard self.isCycleActive(cycleID) else { return }
 
             self.readinessState = readiness
+            self.islandController.viewModel.vaultUnavailable = (readiness == .vaultUnavailable || self.vaultLoadFailure != nil)
 
             let readyUserCount: Int?
             if case .ready(let count) = readiness {
@@ -1142,10 +1218,8 @@ final class LockScreenUnlockAgent {
             } else {
                 readyUserCount = nil
             }
-            let canRunFaceAuth = axTrusted && cameraAuth.isGranted && (readyUserCount != nil)
-            if !canRunFaceAuth {
-                self.publishStatusSnapshot()
-            }
+            let canRunFaceAuth = controlAccess.permitsLockScreenControl && cameraAuth.isGranted && (readyUserCount != nil)
+            self.publishStatusSnapshot()
             let initialIslandState: LockScreenIslandState = canRunFaceAuth ? .idle : .yielded
 
             // 2. Always keep the lock visible on the Notch while the Mac is locked (showing fingerprint-only
@@ -1171,12 +1245,12 @@ final class LockScreenUnlockAgent {
             }
             self.activeSpaceID = self.islandController.spaceManager.activeSpaceID
 
-            guard axTrusted else {
+            guard controlAccess.permitsLockScreenControl else {
                 self.failClosedYield(
                     cycleID: cycleID,
                     phase: .preflightRejected,
-                    event: "preflight_failed_no_accessibility",
-                    detail: "AXIsProcessTrusted=false -> fingerprint-only on notch"
+                    event: "preflight_failed_control_permission",
+                    detail: "scope=\(controlAccess.scope.rawValue) postEventAccess=\(controlAccess.postEventAccess.map(String.init) ?? "unknown") startup=\(self.startupPolicyState.statusName)"
                 )
                 return
             }
@@ -1903,6 +1977,8 @@ final class LockScreenUnlockAgent {
             guard !isHandlingAttemptOutcome else { return }
             isHandlingAttemptOutcome = true
             isScanningActive = false
+            readinessState = readiness
+            publishStatusSnapshot()
             failClosedYield(
                 cycleID: cycleID,
                 phase: .yieldedToPasscode,
@@ -1964,16 +2040,18 @@ final class LockScreenUnlockAgent {
                 mayBeReauthExpiry = false
             }
 
-            if mayBeReauthExpiry {
+            if mayBeReauthExpiry || isTerminalLockout {
                 let reasonSummary = Self.safeRejectionSummary(reason)
                 activeAttemptTask?.cancel()
                 activeAttemptTask = Task { @MainActor [weak self] in
                     guard let self, self.isCycleActive(cycleID) else { return }
                     let latestReadiness = await self.pipelineRuntime.adjudicator.syncState()
                     guard self.isCycleActive(cycleID) else { return }
-                    if case .lockedOut(.reauthTimeout) = latestReadiness {
+                    if case .lockedOut = latestReadiness {
                         self.readinessState = latestReadiness
                         self.publishStatusSnapshot()
+                    }
+                    if case .lockedOut(.reauthTimeout) = latestReadiness {
                         self.failClosedYield(
                             cycleID: cycleID,
                             phase: .yieldedToPasscode,
@@ -2039,6 +2117,10 @@ final class LockScreenUnlockAgent {
             let reasonStr: String
             if case .notFocused(let reason, let detail) = focusCheck {
                 reasonStr = detail.isEmpty ? reason.rawValue : "\(reason.rawValue)(\(detail))"
+                if reason == .accessibilityNotTrusted {
+                    permissions.refreshControlAccess()
+                    publishStatusSnapshot()
+                }
             } else {
                 reasonStr = "unknown"
             }
@@ -2122,6 +2204,10 @@ final class LockScreenUnlockAgent {
             }
 
         case .aborted(let abortReason):
+            if abortReason == .accessibilityNotTrusted {
+                permissions.refreshControlAccess()
+                publishStatusSnapshot()
+            }
             failClosedYield(
                 cycleID: cycleID,
                 phase: .yieldedToPasscode,
@@ -2233,7 +2319,7 @@ final class LockScreenUnlockAgent {
                 scheduleAsyncTemplateEvolution(matchInfo: matchInfo)
             }
             Task { @MainActor [weak self] in
-                await self?.refreshReadinessState()
+                await self?.refreshReadinessState(retryUnavailable: true)
             }
         } else {
             recordEvent(
@@ -2249,7 +2335,7 @@ final class LockScreenUnlockAgent {
                 guard let self else { return }
                 _ = await self.pipelineRuntime.adjudicator.confirmPendingUpdateWindow()
                 await self.pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
-                await self.refreshReadinessState(forcePublish: true)
+                await self.refreshReadinessState(forcePublish: true, retryUnavailable: true)
             }
         }
     }
@@ -2462,6 +2548,9 @@ final class LockScreenUnlockAgent {
         }
 
         lastSleepWakeMediaTime = CACurrentMediaTime()
+        if vaultLoadFailure != nil || readinessState == .lockedOut(reason: .system) {
+            Task { await refreshReadinessState(retryUnavailable: true) }
+        }
         sessionMonitor.recalibrateForWake()
         guard sessionMonitor.snapshot.isSessionLocked else { return }
 

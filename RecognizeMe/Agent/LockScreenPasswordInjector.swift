@@ -109,7 +109,7 @@ nonisolated enum PasswordInjectionAbortReason: String, Codable, Equatable, Senda
 
 /// Testable abstraction over macOS Accessibility focused-element inspection & lock-UI readiness.
 nonisolated protocol PasswordFocusChecking: Sendable {
-    func isAccessibilityTrusted() -> Bool
+    func permitsLockScreenControl() -> Bool
     func isSessionLocked() -> Bool
     /// True once `loginwindow` has raised the Lock UI (`com.apple.sessionagent.screenLockUIIsShowing == 1`).
     func isLockUIShowing() -> Bool
@@ -235,8 +235,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         self.secondsSinceHardwareKeyDownProvider = secondsSinceHardwareKeyDownProvider
     }
 
-    func isAccessibilityTrusted() -> Bool {
-        AXIsProcessTrusted()
+    func permitsLockScreenControl() -> Bool {
+        AgentSystemPermissions.currentControlAccess().permitsLockScreenControl
     }
 
     func isSessionLocked() -> Bool {
@@ -274,8 +274,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
     }
 
     func verifyPasswordFieldFocus(requireEmptyField: Bool, maxAllowedExistingCharacters: Int) -> PasswordFocusCheckResult {
-        guard isAccessibilityTrusted() else {
-            return .notFocused(.accessibilityNotTrusted, detail: "AXIsProcessTrusted=false")
+        guard permitsLockScreenControl() else {
+            return .notFocused(.accessibilityNotTrusted, detail: "lock_screen_control_not_authorized")
         }
 
         if requireLockedSession && !isSessionLockedProvider() {
@@ -284,7 +284,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
 
         let (focusedElement, focusStatus) = Self.copyCurrentFocusedElement()
         guard let focusedElement else {
-            return .notFocused(.noFocusedElement, detail: "axErr=\(focusStatus.rawValue)")
+            return .notFocused(focusStatus == .apiDisabled ? .accessibilityNotTrusted : .noFocusedElement,
+                               detail: "axErr=\(focusStatus.rawValue)")
         }
 
         // Ensure we never inject the user's password into our own process or a spoofed non-loginwindow process.
@@ -336,8 +337,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
     /// Fast 1-IPC continuity check between consecutive characters: confirms session is still locked
     /// and the currently focused AX element equals the previously verified `AXSecureTextField`.
     func verifyFocusContinuity() -> PasswordFocusCheckResult {
-        guard isAccessibilityTrusted() else {
-            return .notFocused(.accessibilityNotTrusted, detail: "AXIsProcessTrusted=false")
+        guard permitsLockScreenControl() else {
+            return .notFocused(.accessibilityNotTrusted, detail: "lock_screen_control_not_authorized")
         }
         if requireLockedSession && !isSessionLockedProvider() {
             return .notFocused(.sessionNotLocked, detail: "CGSSessionScreenIsLocked=false")
@@ -350,7 +351,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
 
         let (currentFocused, status) = Self.copyCurrentFocusedElement()
         guard let currentFocused else {
-            return .notFocused(.noFocusedElement, detail: "axErr=\(status.rawValue)")
+            return .notFocused(status == .apiDisabled ? .accessibilityNotTrusted : .noFocusedElement,
+                               detail: "axErr=\(status.rawValue)")
         }
         if CFEqual(currentFocused, cachedElement) {
             return .focusedSecureField(ownerPID: cached.ownerPID)
@@ -715,8 +717,8 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         maxAllowedExistingCharacters: Int = 0
     ) -> PasswordFocusCheckResult {
         if allowPendingLockUI && !focusChecker.isLockUIShowing() {
-            guard focusChecker.isAccessibilityTrusted() else {
-                return .notFocused(.accessibilityNotTrusted, detail: "AXIsProcessTrusted=false")
+            guard focusChecker.permitsLockScreenControl() else {
+                return .notFocused(.accessibilityNotTrusted, detail: "lock_screen_control_not_authorized")
             }
             guard focusChecker.isSessionLocked() else {
                 return .notFocused(.sessionNotLocked, detail: "CGSSessionScreenIsLocked=false")
@@ -802,7 +804,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         }
 
         // 4a. Confirm Accessibility trust & active lock session before preparing Lock UI.
-        guard focusChecker.isAccessibilityTrusted() else {
+        guard focusChecker.permitsLockScreenControl() else {
             return .aborted(.accessibilityNotTrusted)
         }
         guard focusChecker.isSessionLocked() else {
@@ -830,7 +832,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
             var didNudgeCursor = false
 
             while !focusChecker.isLockUIShowing() {
-                guard focusChecker.isAccessibilityTrusted() else {
+                guard focusChecker.permitsLockScreenControl() else {
                     return .aborted(.accessibilityNotTrusted)
                 }
                 guard focusChecker.isSessionLocked() else {
@@ -865,7 +867,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         if !focusChecker.activeInteractiveModifierFlags().isEmpty {
             let modDeadline = CACurrentMediaTime() + (modifierReleaseTimeoutMilliseconds / 1_000.0)
             while !focusChecker.activeInteractiveModifierFlags().isEmpty {
-                guard focusChecker.isAccessibilityTrusted() else {
+                guard focusChecker.permitsLockScreenControl() else {
                     return .aborted(.accessibilityNotTrusted)
                 }
                 guard focusChecker.isSessionLocked() else {

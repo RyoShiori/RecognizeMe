@@ -85,12 +85,13 @@ nonisolated struct KeychainEnrollmentKeyStore: EnrollmentKeyStore {
 
     func loadKey(for reference: EnrollmentKeyReference) throws -> SymmetricKey {
         let (status, loadedData) = itemStore(for: reference).load()
-        guard status == errSecSuccess, var keyData = loadedData else {
+        guard status == errSecSuccess else {
             throw EnrollmentStorageError.keychainLoadFailed(status)
         }
+        guard var keyData = loadedData else { throw EnrollmentStorageError.keychainLoadFailed(errSecDecode) }
         defer { RecognizeMeSecureMemory.zeroOut(&keyData) }
         guard keyData.count == 32 else {
-            throw EnrollmentStorageError.keychainLoadFailed(status)
+            throw EnrollmentStorageError.keychainLoadFailed(errSecDecode)
         }
         return SymmetricKey(data: keyData)
     }
@@ -264,6 +265,31 @@ nonisolated enum TemplateVaultError: Error, Equatable, Sendable {
     case encryptionFailed
     case decryptionFailed
     case templateNotFound
+}
+
+/// Safe to export. Paths identify the artifact category without disclosing a home path or face ID.
+nonisolated struct VaultLoadFailure: Error, Equatable {
+    let path: String
+    let domain: String
+    let code: Int
+    var recordCount: Int?
+
+    init(_ error: Error, path: String) {
+        self.path = path
+        switch error {
+        case EnrollmentStorageError.keychainLoadFailed(let status), EnrollmentStorageError.keychainStoreFailed(let status):
+            domain = NSOSStatusErrorDomain
+            code = Int(status)
+        default:
+            let nsError = error as NSError
+            domain = nsError.domain
+            code = nsError.code
+        }
+    }
+
+    var diagnostic: String {
+        "path=\(path) domain=\(domain) code=\(code) records=\(recordCount.map(String.init) ?? "unknown")"
+    }
 }
 
 // MARK: - Isolated Three-Category Encrypted Template Vault (TemplateVault v2)
@@ -453,26 +479,33 @@ nonisolated struct TemplateVault: Sendable {
     /// Loads all enrolled user records (`static` + `confirmedDynamic` + `inferredDynamic`).
     /// Pass `allowLegacyMigration: false` on strictly read-only / audit paths (`--status`) so
     /// unmigrated legacy v1/v1.1 files never trigger disk or Keychain writes.
-    func loadAllUserRecords(allowLegacyMigration: Bool = true) -> [UserTemplateVaultRecord] {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: vaultDirectoryURL, includingPropertiesForKeys: nil) else {
+    func loadAllUserRecords(allowLegacyMigration: Bool = true) throws(VaultLoadFailure) -> [UserTemplateVaultRecord] {
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: vaultDirectoryURL, includingPropertiesForKeys: nil)
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             return []
+        } catch {
+            throw VaultLoadFailure(error, path: "Vault/")
         }
 
         var userIDs = Set<UUID>()
         for url in files where url.lastPathComponent.hasPrefix("template_") && url.pathExtension == "enc" {
-            if let uid = Self.extractUserID(fromVaultFilename: url.lastPathComponent) {
-                userIDs.insert(uid)
+            guard let uid = Self.extractUserID(fromVaultFilename: url.lastPathComponent) else {
+                throw VaultLoadFailure(CocoaError(.fileReadCorruptFile), path: "Vault/template_*.enc")
             }
+            userIDs.insert(uid)
         }
 
-        var loaded: [UserTemplateVaultRecord] = []
-        for uid in userIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-            if let record = try? loadUserRecord(userID: uid, allowLegacyMigration: allowLegacyMigration) {
-                loaded.append(record)
+        do {
+            return try userIDs.sorted(by: { $0.uuidString < $1.uuidString }).map {
+                try loadUserRecord(userID: $0, allowLegacyMigration: allowLegacyMigration)
             }
+        } catch {
+            var failure = error as? VaultLoadFailure ?? VaultLoadFailure(error, path: "Vault/template_*_static.enc")
+            failure.recordCount = userIDs.count
+            throw failure
         }
-        return loaded
     }
 
     /// Loads a single user's three-category vault record, migrating legacy templates to frozen `static` once if allowed.
@@ -481,8 +514,8 @@ nonisolated struct TemplateVault: Sendable {
             userID: userID,
             allowLegacyMigration: allowLegacyMigration
         )
-        let confirmed = (try? loadDynamicCategory(.confirmedDynamic, userID: userID)) ?? []
-        let inferred = (try? loadDynamicCategory(.inferredDynamic, userID: userID)) ?? []
+        let confirmed = try loadDynamicCategory(.confirmedDynamic, userID: userID)
+        let inferred = try loadDynamicCategory(.inferredDynamic, userID: userID)
         return UserTemplateVaultRecord(
             staticTemplate: staticTemplate,
             confirmedDynamic: confirmed,
@@ -497,8 +530,8 @@ nonisolated struct TemplateVault: Sendable {
     }
 
     /// Compatibility helper returning every enrolled user's read-only `static` template.
-    func loadAllTemplates() -> [SealedIdentityTemplate] {
-        loadAllUserRecords().map(\.staticTemplate)
+    func loadAllTemplates() throws -> [SealedIdentityTemplate] {
+        try loadAllUserRecords().map(\.staticTemplate)
     }
 
     /// Compatibility helper returning a single user's read-only `static` template.
@@ -512,15 +545,12 @@ nonisolated struct TemplateVault: Sendable {
         userID: UUID
     ) throws -> [DynamicFaceObservation] {
         let fileURL = dynamicFileURL(for: userID, source: source)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return []
-        }
-        let store: SealedDynamicCategoryStore = try openEncryptedPayload(
+        guard let store = try openEncryptedPayloadIfPresent(
             SealedDynamicCategoryStore.self,
             fileURL: fileURL,
             keyRef: dynamicKeyReference(for: userID, source: source),
             aad: dynamicAAD(userID: userID, source: source)
-        )
+        ) else { return [] }
         return store.observations.compactMap { obs -> DynamicFaceObservation? in
             guard obs.source == source, obs.embedding.count == FacePrintOutput.embeddingDimension else {
                 return nil
@@ -588,13 +618,12 @@ nonisolated struct TemplateVault: Sendable {
         allowLegacyMigration: Bool
     ) throws -> (template: SealedIdentityTemplate, migratedFromLegacy: Bool) {
         let staticURL = staticTemplateFileURL(for: userID)
-        if FileManager.default.fileExists(atPath: staticURL.path) {
-            let tpl: SealedIdentityTemplate = try openEncryptedPayload(
-                SealedIdentityTemplate.self,
-                fileURL: staticURL,
-                keyRef: staticKeyReference(for: userID),
-                aad: staticTemplateAAD(userID: userID)
-            )
+        if let tpl = try openEncryptedPayloadIfPresent(
+            SealedIdentityTemplate.self,
+            fileURL: staticURL,
+            keyRef: staticKeyReference(for: userID),
+            aad: staticTemplateAAD(userID: userID)
+        ) {
             return (tpl, false)
         }
 
@@ -604,20 +633,11 @@ nonisolated struct TemplateVault: Sendable {
 
         // Legacy migration: historical EMA updates merged into the active mean cannot be separated
         // back into individual observations. Promote the currently active legacy mean
-        // (`_evolved.enc` if present and valid, else `_original.enc`, else v1 `.enc`) as the new
+        // (evolved, original, then v1 in order of presence) as the new
         // frozen `static` template, verify readability, and securely remove superseded legacy files.
-        let legacyCandidate: SealedIdentityTemplate?
-        if let evolved = try? openLegacyEvolvedTemplate(userID: userID) {
-            legacyCandidate = evolved
-        } else if let original = try? openLegacyOriginalTemplate(userID: userID) {
-            legacyCandidate = original
-        } else if let v1 = try? openLegacyV1Template(userID: userID) {
-            legacyCandidate = v1
-        } else {
-            legacyCandidate = nil
-        }
-
-        guard let sourceTemplate = legacyCandidate else {
+        guard let sourceTemplate = try openLegacyEvolvedTemplate(userID: userID)
+            ?? openLegacyOriginalTemplate(userID: userID)
+            ?? openLegacyV1Template(userID: userID) else {
             throw TemplateVaultError.templateNotFound
         }
 
@@ -652,8 +672,8 @@ nonisolated struct TemplateVault: Sendable {
         return (verified, true)
     }
 
-    private func openLegacyEvolvedTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        try openEncryptedPayload(
+    private func openLegacyEvolvedTemplate(userID: UUID) throws -> SealedIdentityTemplate? {
+        try openEncryptedPayloadIfPresent(
             SealedIdentityTemplate.self,
             fileURL: legacyEvolvedFileURL(for: userID),
             keyRef: legacyEvolvedKeyReference(for: userID),
@@ -661,8 +681,8 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    private func openLegacyOriginalTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        try openEncryptedPayload(
+    private func openLegacyOriginalTemplate(userID: UUID) throws -> SealedIdentityTemplate? {
+        try openEncryptedPayloadIfPresent(
             SealedIdentityTemplate.self,
             fileURL: legacyOriginalFileURL(for: userID),
             keyRef: legacyOriginalKeyReference(for: userID),
@@ -670,8 +690,8 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    private func openLegacyV1Template(userID: UUID) throws -> SealedIdentityTemplate {
-        try openEncryptedPayload(
+    private func openLegacyV1Template(userID: UUID) throws -> SealedIdentityTemplate? {
+        try openEncryptedPayloadIfPresent(
             SealedIdentityTemplate.self,
             fileURL: legacyV1FileURL(for: userID),
             keyRef: legacyOriginalKeyReference(for: userID),
@@ -695,17 +715,33 @@ nonisolated struct TemplateVault: Sendable {
         keyRef: EnrollmentKeyReference,
         aad: Data
     ) throws -> T {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let value = try openEncryptedPayloadIfPresent(type, fileURL: fileURL, keyRef: keyRef, aad: aad) else {
             throw TemplateVaultError.templateNotFound
         }
-        let key = try keyStore.loadKey(for: keyRef)
-        let encrypted = try Data(contentsOf: fileURL)
-        let box = try AES.GCM.SealedBox(combined: encrypted)
-        var plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
-        defer { RecognizeMeSecureMemory.zeroOut(&plaintext) }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(T.self, from: plaintext)
+        return value
+    }
+
+    private func openEncryptedPayloadIfPresent<T: Decodable>(
+        _ type: T.Type, fileURL: URL, keyRef: EnrollmentKeyReference, aad: Data
+    ) throws -> T? {
+        do {
+            // A full dynamic category contains 40 × 512 floats. Leave room for legacy JSON encodings.
+            let encrypted = try RecognizeMeSecureFileIO.loadBoundedRegularFile(at: fileURL, maxBytes: 8 * 1024 * 1024)
+            let key = try keyStore.loadKey(for: keyRef)
+            let box = try AES.GCM.SealedBox(combined: encrypted)
+            var plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
+            defer { RecognizeMeSecureMemory.zeroOut(&plaintext) }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(type, from: plaintext)
+        } catch POSIXError.ENOENT {
+            return nil
+        } catch {
+            let filename = fileURL.lastPathComponent
+            let id = Self.extractUserID(fromVaultFilename: filename)
+            let category = id.map { filename.replacingOccurrences(of: $0.uuidString, with: "*") } ?? "template_*.enc"
+            throw VaultLoadFailure(error, path: "Vault/" + category)
+        }
     }
 
     private func persistEncryptedPayload<T: Encodable>(
@@ -720,10 +756,10 @@ nonisolated struct TemplateVault: Sendable {
         // random 96-bit nonce per seal) so a write failure never invalidates the prior ciphertext on disk.
         let symmetricKey: SymmetricKey
         let createdNewKey: Bool
-        if let existingKey = try? keyStore.loadKey(for: keyRef) {
-            symmetricKey = existingKey
+        do {
+            symmetricKey = try keyStore.loadKey(for: keyRef)
             createdNewKey = false
-        } else {
+        } catch EnrollmentStorageError.keychainLoadFailed(errSecItemNotFound) {
             symmetricKey = SymmetricKey(size: .bits256)
             createdNewKey = true
         }

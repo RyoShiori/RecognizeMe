@@ -126,6 +126,7 @@ final class LockScreenIslandViewModel {
     var reduceBlurOverride: Bool? = nil
     /// Optional subtle diagnostic tag (e.g., `"SPACE=400"`, `nil` in production).
     var diagnosticBadgeText: String? = nil
+    var vaultUnavailable = false
     /// Non-nil overrides live timers for deterministic 60 fps offscreen verification rendering.
     var deterministicTime: TimeInterval? = nil
     /// Optional stateful `LAUIDualRingAnimator` supplied by the verification harness for continuous captures.
@@ -397,6 +398,16 @@ struct LockScreenIslandForegroundView: View {
                     .padding(.top, m.topEdgeInset + islandH + 20.0)
             }
 
+            if model.vaultUnavailable && model.state == .yielded && !model.isUnlocking {
+                Text(L10n.string("pane.face.vaultUnavailable"))
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.top, m.topEdgeInset + islandH + 4)
+            }
+
             // 2. Lock + Biometric glyph layer tree:
             //    - Mounts on the exact lock geometry start frame (+313 ms rest / +298 ms expanded).
             //    - Direct parent layer (`compositingGroup` + `glyphDirectParentOpacity`):
@@ -439,17 +450,25 @@ struct LockScreenIslandForegroundView: View {
                     // Preserves RecognizeMe's layout, optical alignment, Duo A5 shake, and 5.5 s carousel.
                     HStack(spacing: 0) {
                         Spacer(minLength: 0)
-                        BiometricGlyphCAStageView(
-                            mode: model.biometricStageMode,
-                            shakeNonce: model.shakeNonce,
-                            glyphDiameter: m.biometricGlyphSize,
-                            glyphStyle: model.glyphStyle,
-                            reduceBlurOverride: model.reduceBlurOverride,
-                            deterministicTime: model.deterministicTime,
-                            deterministicAnimator: model.deterministicAnimator,
-                            onShakeApplied: model.onShakeApplied
-                        )
-                        .equatable()
+                        Group {
+                            if model.vaultUnavailable && model.state == .yielded {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .accessibilityLabel(L10n.string("pane.face.vaultUnavailable"))
+                            } else {
+                                BiometricGlyphCAStageView(
+                                    mode: model.biometricStageMode,
+                                    shakeNonce: model.shakeNonce,
+                                    glyphDiameter: m.biometricGlyphSize,
+                                    glyphStyle: model.glyphStyle,
+                                    reduceBlurOverride: model.reduceBlurOverride,
+                                    deterministicTime: model.deterministicTime,
+                                    deterministicAnimator: model.deterministicAnimator,
+                                    onShakeApplied: model.onShakeApplied
+                                )
+                                .equatable()
+                            }
+                        }
                         .frame(width: m.biometricGlyphSize, height: m.biometricGlyphSize)
                         Spacer().frame(width: m.biometricRightInset)
                     }

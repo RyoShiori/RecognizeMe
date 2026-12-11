@@ -455,7 +455,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func isInitialSetupComplete(agent: LockScreenUnlockAgent) -> Bool {
         agent.permissions.cameraState.isGranted
-            && agent.permissions.isAccessibilityTrusted
+            && agent.permissions.controlAccess.permitsLockScreenControl
             && agent.enrolledUserCount > 0
             && agent.hasEscrowedSecret
     }
@@ -519,7 +519,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         source: CameraPermissionRequestSource = .ipc,
         deniedAction: CameraPermissionDeniedAction = .openSetupWindow
     ) async -> RecognizeMeIPCServerReply {
-        guard let cmd = RecognizeMeIPC.Command(rawValue: raw), let agent else { return .err }
+        // A settings host left open across an upgrade still receives the same password challenge.
+        let command = raw == "resetLockout" ? .resetLockout : RecognizeMeIPC.Command(rawValue: raw)
+        guard let cmd = command, let agent else { return .err }
         switch cmd {
         case .openSetup:
             openSetupWindowForCurrentReadiness()
@@ -563,14 +565,14 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             Task { await agent.clearEscrowedPasscode() }
 
         case .resetLockout:
-            Task { await agent.resetLockout() }
+            return await agent.resetLockout()
 
         case .setLoginItem:
             agent.permissions.setLoginItemEnabled(enabledFlag)
             Task { await agent.refreshReadinessState() }
 
         case .refreshStatus:
-            Task { await agent.refreshReadinessState(forcePublish: true) }
+            await agent.refreshReadinessState(forcePublish: true, retryUnavailable: true)
 
         case .checkForUpdates:
             guard let updater = sparkleUpdater else { return .err }
@@ -650,7 +652,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func nextIncompleteOnboardingStage(for agent: LockScreenUnlockAgent) -> SetupWindowStage {
-        if !(agent.permissions.cameraState.isGranted && agent.permissions.isAccessibilityTrusted) {
+        if !(agent.permissions.cameraState.isGranted && agent.permissions.controlAccess.permitsLockScreenControl) {
             return .permissions
         }
         if !agent.hasEscrowedSecret {
@@ -728,7 +730,12 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func openSetupWindow(stage: SetupWindowStage) {
-        guard let agent, let coordinator = ensureCaptureCoordinator() else { return }
+        guard let agent else { return }
+        if agent.readinessState == .lockedOut(reason: .system) || agent.vaultLoadFailure != nil,
+           RecognizeMeSettingsStore.openPreferredSettingsHost() {
+            return
+        }
+        guard let coordinator = ensureCaptureCoordinator() else { return }
         if case .enrollment = stage {
             coordinator.returnToTutorial(.welcome)
         }
@@ -961,6 +968,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        let reportedSettingMenu = addControlPermissionAccessory(to: panel)
 
         activeExportSavePanel = panel
         NSApp.activate(ignoringOtherApps: true)
@@ -969,61 +977,78 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 guard let self else { return }
                 self.activeExportSavePanel = nil
                 guard response == .OK, let destinationURL = panel.url else { return }
-                await self.performDiagnosticExportToURL(destinationURL, revealInFinder: true)
+                let selection = (reportedSettingMenu?.selectedItem?.representedObject as? String)
+                    .flatMap(DiagnosticPermissionInfo.ReportedTargetSetting.init(rawValue:))
+                await self.performDiagnosticExportToURL(destinationURL, revealInFinder: true, reportedSetting: selection)
             }
         }
     }
 
+    /// AX reports effective access. Only the user can see the per-app prompt rule in System Settings.
+    private func addControlPermissionAccessory(to panel: NSSavePanel) -> NSPopUpButton? {
+        guard #available(macOS 27.3, *), let access = agent?.permissions.refreshControlAccess(),
+              access.scope == .limitedApplications || access.scope == .noCurrentAccess else { return nil }
+        let label = NSTextField(labelWithString: L10n.string("export.control.targetSetting"))
+        let menu = NSPopUpButton()
+        menu.setAccessibilityLabel(label.stringValue)
+        menu.addItem(withTitle: L10n.string("export.control.unspecified"))
+        for setting in DiagnosticPermissionInfo.ReportedTargetSetting.allCases {
+            let title: String = switch setting {
+            case .notListed: L10n.string("export.control.notListed")
+            case .askFirst: L10n.string("export.control.askFirst")
+            case .always: L10n.string("export.control.always")
+            }
+            menu.addItem(withTitle: title)
+            menu.lastItem?.representedObject = setting.rawValue
+        }
+        let stack = NSStackView(views: [label, menu])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.setFrameSize(stack.fittingSize)
+        panel.accessoryView = stack
+        return menu
+    }
+
     private func loadVerifiedLiveResidentStatusSnapshot() -> RecognizeMeAgentStatusSnapshot? {
-        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
-        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
-        let myPID = getpid()
-        let liveResidentPIDs = Set(
-            NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                .filter { app in
-                    app.processIdentifier != myPID
-                        && !app.isTerminated
-                        && app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == bundleURL
-                }
-                .map(\.processIdentifier)
-        )
-        guard !liveResidentPIDs.isEmpty,
-              let snapshot = RecognizeMeSettingsStore.loadStatusSnapshot(),
-              snapshot.isAgentRunning,
-              liveResidentPIDs.contains(snapshot.agentPID),
-              !snapshot.appBundlePath.isEmpty,
-              snapshot.appBundlePath.hasPrefix("/"),
-              URL(fileURLWithPath: snapshot.appBundlePath).resolvingSymlinksInPath().standardizedFileURL == bundleURL else {
+        guard let snapshot = RecognizeMeSettingsStore.loadStatusSnapshot(),
+              snapshot.agentPID != getpid(),
+              RecognizeMeSettingsStore.isLiveAgentSnapshot(snapshot, expectedBundleURL: Bundle.main.bundleURL) else {
             return nil
         }
         return snapshot
     }
 
-    private func makeDiagnosticExportOptions(destinationURL: URL) async -> DiagnosticExportOptions {
+    private func makeDiagnosticExportOptions(
+        destinationURL: URL, reportedSetting: DiagnosticPermissionInfo.ReportedTargetSetting? = nil
+    ) async -> DiagnosticExportOptions {
         let displays = RecognizeMeDiagnosticExporter.captureDisplayDiagnosticsOnMain()
-        let permSnapshot: DiagnosticPermissionInfo
+        var permSnapshot: DiagnosticPermissionInfo
         if let agent {
             await agent.permissions.refreshAsync()
             permSnapshot = DiagnosticPermissionInfo(
                 cameraAuthorization: agent.permissions.cameraState.rawValue,
-                accessibilityTrusted: agent.permissions.isAccessibilityTrusted,
-                loginItemState: agent.permissions.loginItemState.rawValue
+                accessibilityTrusted: agent.permissions.controlAccess.accessibilityTrusted,
+                loginItemState: agent.permissions.loginItemState.rawValue,
+                source: .residentAgent, protectionOverride: agent.permissions.controlAccess
             )
         } else if let liveResident = loadVerifiedLiveResidentStatusSnapshot() {
             permSnapshot = DiagnosticPermissionInfo(
                 cameraAuthorization: liveResident.cameraState,
                 accessibilityTrusted: liveResident.accessibilityTrusted,
-                loginItemState: liveResident.loginItemState
+                loginItemState: liveResident.loginItemState,
+                source: .residentSnapshot, protectionOverride: liveResident.protectionOverride
             )
         } else {
             let perms = AgentSystemPermissions()
             await perms.refreshAsync()
             permSnapshot = DiagnosticPermissionInfo(
                 cameraAuthorization: perms.cameraState.rawValue,
-                accessibilityTrusted: perms.isAccessibilityTrusted,
-                loginItemState: perms.loginItemState.rawValue
+                accessibilityTrusted: perms.controlAccess.accessibilityTrusted,
+                loginItemState: perms.loginItemState.rawValue,
+                source: .localProcess, protectionOverride: perms.controlAccess
             )
         }
+        permSnapshot.userReportedLockScreenAppSetting = reportedSetting
         return DiagnosticExportOptions(
             destinationZipURL: destinationURL,
             displaysSnapshot: displays,
@@ -1031,12 +1056,14 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         )
     }
 
-    private func performDiagnosticExportToURL(_ destinationURL: URL, revealInFinder: Bool) async {
+    private func performDiagnosticExportToURL(
+        _ destinationURL: URL, revealInFinder: Bool, reportedSetting: DiagnosticPermissionInfo.ReportedTargetSetting? = nil
+    ) async {
         guard !isDiagnosticExportRunning else { return }
         isDiagnosticExportRunning = true
         defer { isDiagnosticExportRunning = false }
 
-        let options = await makeDiagnosticExportOptions(destinationURL: destinationURL)
+        let options = await makeDiagnosticExportOptions(destinationURL: destinationURL, reportedSetting: reportedSetting)
         agent?.publishStatusSnapshot(force: true, synchronous: true)
         do {
             let result = try await Task.detached(priority: .userInitiated) {
@@ -1302,11 +1329,13 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let templateEvolutionEnabled: Bool
         let cameraAuthorization: String
         let accessibilityTrusted: Bool
+        let protectionOverride: LockScreenControlAccess?
         let loginItemStatus: String
         let enrolledTemplateCount: Int
         let enrolledFaces: [CLIEnrolledFaceEntry]
         let hasEscrowedSecret: Bool
         let adjudicatorReadiness: String
+        let startupPolicyState: String?
         let totalUnlocked: UInt64
         let totalNoMatch: UInt64
         let lockoutReauthTimeout: UInt64
@@ -1362,6 +1391,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             let tccAttributionNote: String?
             let cameraAuthorization: String
             let accessibilityTrusted: Bool
+            let protectionOverride: LockScreenControlAccess?
             let loginItemStatus: String
             let enrolledTemplateCount: Int
             let enrolledFaces: [CLIEnrolledFaceEntry]
@@ -1380,6 +1410,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     : nil
                 tccAttributionNote = nil
                 cameraAuthorization = liveResident.cameraState
+                protectionOverride = liveResident.protectionOverride
                 accessibilityTrusted = liveResident.accessibilityTrusted
                 loginItemStatus = liveResident.loginItemState
                 enrolledTemplateCount = liveResident.enrolledUserCount
@@ -1398,7 +1429,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     ? "Direct CLI invocation without a running LaunchServices RecognizeMe.app instance inherits the parent terminal's TCC permissions."
                     : nil
                 cameraAuthorization = AgentSystemPermissions.currentCameraAuthorization().rawValue
-                accessibilityTrusted = AgentSystemPermissions.currentAccessibilityTrusted()
+                let controlAccess = AgentSystemPermissions.currentControlAccess()
+                protectionOverride = controlAccess
+                accessibilityTrusted = controlAccess.accessibilityTrusted
                 loginItemStatus = (localLoginItemState ?? .notRegistered).rawValue
                 enrolledTemplateCount = summary.enrolledUserCount
                 enrolledFaces = summary.evolutionStatuses.map(CLIEnrolledFaceEntry.init(from:))
@@ -1427,11 +1460,13 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 templateEvolutionEnabled: settings.templateEvolutionEnabled,
                 cameraAuthorization: cameraAuthorization,
                 accessibilityTrusted: accessibilityTrusted,
+                protectionOverride: protectionOverride,
                 loginItemStatus: loginItemStatus,
                 enrolledTemplateCount: enrolledTemplateCount,
                 enrolledFaces: enrolledFaces,
                 hasEscrowedSecret: hasEscrowedSecret,
                 adjudicatorReadiness: adjudicatorReadiness,
+                startupPolicyState: liveResident?.startupPolicyState,
                 totalUnlocked: totalUnlocked,
                 totalNoMatch: totalNoMatch,
                 lockoutReauthTimeout: summary.counters.lockoutReauthTimeout,

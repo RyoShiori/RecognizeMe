@@ -13,8 +13,36 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Foundation
+import LocalAuthentication
 import Observation
+import Security
 import ServiceManagement
+
+@MainActor
+enum LockoutPasswordConfirmation {
+    static func confirm() async -> Bool {
+        guard let access = SecAccessControlCreateWithFlags(
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, .devicePasscode, nil
+        ) else { return false }
+        let context = LAContext()
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(60))
+            context.invalidate()
+        }
+        defer {
+            timeout.cancel()
+            context.invalidate()
+        }
+        do {
+            try await context.evaluateAccessControl(
+                access, operation: .useItem, localizedReason: L10n.string("pane.security.confirmReset")
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+}
 
 nonisolated enum AgentCameraAuthorizationState: String, Codable, Equatable, Sendable {
     case authorized
@@ -38,7 +66,9 @@ nonisolated enum AgentLoginItemState: String, Codable, Equatable, Sendable {
 @Observable
 final class AgentSystemPermissions {
     private(set) var cameraState: AgentCameraAuthorizationState = .notDetermined
-    private(set) var isAccessibilityTrusted: Bool = false
+    private(set) var controlAccess = LockScreenControlAccess(
+        scope: .undetermined, accessibilityTrusted: false, lockScreenTargetTrusted: nil, postEventAccess: nil
+    )
     private(set) var loginItemState: AgentLoginItemState = .notRegistered
     private(set) var isRequestingCameraAccess: Bool = false
 
@@ -50,7 +80,7 @@ final class AgentSystemPermissions {
 
     func refresh() {
         cameraState = Self.currentCameraAuthorization()
-        isAccessibilityTrusted = Self.currentAccessibilityTrusted()
+        refreshControlAccess()
         Task { @MainActor [weak self] in
             let loginState = await Task.detached(priority: .utility) {
                 AgentSystemPermissions.currentLoginItemState()
@@ -60,14 +90,19 @@ final class AgentSystemPermissions {
     }
 
     func refreshAsync() async {
-        let cam = Self.currentCameraAuthorization()
-        let ax = Self.currentAccessibilityTrusted()
         let loginState = await Task.detached(priority: .utility) {
             AgentSystemPermissions.currentLoginItemState()
         }.value
-        cameraState = cam
-        isAccessibilityTrusted = ax
+        cameraState = Self.currentCameraAuthorization()
+        refreshControlAccess()
         loginItemState = loginState
+    }
+
+    @discardableResult
+    func refreshControlAccess() -> LockScreenControlAccess {
+        let current = Self.currentControlAccess()
+        if current != controlAccess { controlAccess = current }
+        return current
     }
 
     // MARK: - Live Queries (Safe on Lock Screen — Zero UI Prompts)
@@ -82,8 +117,35 @@ final class AgentSystemPermissions {
         }
     }
 
-    nonisolated static func currentAccessibilityTrusted() -> Bool {
-        AXIsProcessTrusted()
+    // Resolve the two public 27.3 AXUIElement.h constants on demand so builds made with
+    // an older SDK can use them too. Only the constants are cached, never a trust decision.
+    private nonisolated static let scopedAXOptions: (key: String, all: String)? = {
+        guard let framework = CFBundleGetBundleWithIdentifier("com.apple.HIServices" as CFString) else { return nil }
+        func constant(_ name: String) -> String? {
+            guard let address = CFBundleGetDataPointerForName(framework, name as CFString) else { return nil }
+            return address.load(as: Unmanaged<CFString>?.self)?.takeUnretainedValue() as String?
+        }
+        guard let key = constant("kAXTrustedCheckOptionTargetBundleIdentifier"),
+              let all = constant("kAXTrustedCheckTargetAllApplications") else { return nil }
+        return (key, all)
+    }()
+
+    nonisolated static func currentControlAccess() -> LockScreenControlAccess {
+        guard #available(macOS 27.3, *) else {
+            return LockScreenControlAccess(scope: .legacyAccessibility, accessibilityTrusted: AXIsProcessTrusted(),
+                                           lockScreenTargetTrusted: nil, postEventAccess: nil)
+        }
+        let all = scopedAXOptions.map { AXIsProcessTrustedWithOptions([$0.key: $0.all] as CFDictionary) }
+        let trusted = all == true || AXIsProcessTrusted()
+        let targetTrusted: Bool? = all == true ? nil : scopedAXOptions.map {
+            AXIsProcessTrustedWithOptions([$0.key: "com.apple.loginwindow"] as CFDictionary)
+        }
+        return LockScreenControlAccess(
+            scope: .init(allApplicationsTrusted: all, anyApplicationTrusted: trusted || targetTrusted == true),
+            accessibilityTrusted: trusted,
+            lockScreenTargetTrusted: targetTrusted,
+            postEventAccess: CGPreflightPostEventAccess()
+        )
     }
 
     nonisolated static func currentLoginItemState() -> AgentLoginItemState {

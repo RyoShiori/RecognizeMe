@@ -9,6 +9,7 @@
 
 import CryptoKit
 import Foundation
+import Security
 
 nonisolated final class InMemoryTestKeyStore: EnrollmentKeyStore, @unchecked Sendable {
     private let lock = NSLock()
@@ -25,7 +26,7 @@ nonisolated final class InMemoryTestKeyStore: EnrollmentKeyStore, @unchecked Sen
     func loadKey(for reference: EnrollmentKeyReference) throws -> SymmetricKey {
         try lock.withLock {
             guard let k = keys[mapKey(reference)] else {
-                throw TemplateVaultError.decryptionFailed
+                throw EnrollmentStorageError.keychainLoadFailed(errSecItemNotFound)
             }
             return k
         }

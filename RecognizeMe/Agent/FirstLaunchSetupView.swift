@@ -168,8 +168,24 @@ struct FirstLaunchSetupWindowView: View {
                 .transition(.opacity)
 
             case .enrollment:
-                ContentView(coordinator: coordinator)
-                    .transition(.opacity)
+                if agent.vaultLoadFailure != nil {
+                    VStack(spacing: 12) {
+                        Label(L10n.string("pane.face.vaultUnavailable"), systemImage: "exclamationmark.triangle")
+                        Button(L10n.string("enroll.action.tryAgain")) {
+                            Task {
+                                await agent.refreshReadinessState(retryUnavailable: true)
+                                if agent.vaultLoadFailure == nil, agent.enrolledUserCount > 0 {
+                                    onCloseWindow()
+                                    _ = RecognizeMeSettingsStore.openPreferredSettingsHost()
+                                }
+                            }
+                        }
+                    }
+                    .padding()
+                } else {
+                    ContentView(coordinator: coordinator)
+                        .transition(.opacity)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -223,7 +239,7 @@ private struct FirstLaunchPermissionsView: View {
     private var hasPermissionFooterHelper: Bool {
         agent.permissions.cameraState == .restricted
             || agent.permissions.cameraState == .denied
-            || (showFinderHelper && !accessibilityReady)
+            || showsLegacyFinderHint
     }
 
     private var cameraReady: Bool {
@@ -231,7 +247,12 @@ private struct FirstLaunchPermissionsView: View {
     }
 
     private var accessibilityReady: Bool {
-        agent.permissions.isAccessibilityTrusted
+        agent.permissions.controlAccess.permitsLockScreenControl
+    }
+
+    private var showsLegacyFinderHint: Bool {
+        if #available(macOS 27.3, *) { return false }
+        return showFinderHelper && !accessibilityReady
     }
 
     private var requiresLoginItemApproval: Bool {
@@ -296,7 +317,7 @@ private struct FirstLaunchPermissionsView: View {
                                 }
                             }
 
-                            if showFinderHelper && !accessibilityReady {
+                            if showsLegacyFinderHint {
                                 HStack(spacing: 2) {
                                     Text(L10n.string("setup.permissions.accessibility.finderHintPrefix"))
                                         .foregroundStyle(.secondary)
@@ -468,9 +489,9 @@ private struct FirstLaunchPermissionsView: View {
                 .frame(width: 24, alignment: .center)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.string("setup.permissions.accessibility.title"))
+                Text(L10n.string(controlPermissionTitleKey))
                     .font(.system(size: 13, weight: .medium))
-                Text(L10n.string("setup.permissions.accessibility.subtitle"))
+                Text(L10n.string(controlPermissionSubtitleKey))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -500,6 +521,16 @@ private struct FirstLaunchPermissionsView: View {
             }
         }
         .padding(.vertical, 3)
+    }
+
+    private var controlPermissionTitleKey: String {
+        if #available(macOS 27.3, *) { return "protectionOverride.title" }
+        return "setup.permissions.accessibility.title"
+    }
+
+    private var controlPermissionSubtitleKey: String {
+        if #available(macOS 27.3, *) { return "protectionOverride.guidance" }
+        return "setup.permissions.accessibility.subtitle"
     }
 
     private var loginItemApprovalRow: some View {

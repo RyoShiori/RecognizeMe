@@ -771,19 +771,24 @@ nonisolated enum RecognizeMeSecureFileIO {
         maxBytes: Int,
         requireCurrentUserOwner: Bool = false
     ) -> Data? {
-        guard maxBytes > 0 else { return nil }
-        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
+        try? loadBoundedRegularFile(at: fileURL, maxBytes: maxBytes, requireCurrentUserOwner: requireCurrentUserOwner)
+    }
+
+    static func loadBoundedRegularFile(
+        at fileURL: URL,
+        maxBytes: Int,
+        requireCurrentUserOwner: Bool = false
+    ) throws -> Data {
+        guard maxBytes > 0 else { throw POSIXError(.EINVAL) }
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         defer { close(fd) }
 
         var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              (!requireCurrentUserOwner || st.st_uid == getuid()),
-              st.st_size >= 0,
-              st.st_size <= Int64(maxBytes) else {
-            return nil
-        }
+        guard fstat(fd, &st) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EFTYPE) }
+        guard !requireCurrentUserOwner || st.st_uid == getuid() else { throw POSIXError(.EACCES) }
+        guard (0...Int64(maxBytes)).contains(st.st_size) else { throw POSIXError(.EFBIG) }
 
         let initialCapacity = Int(st.st_size)
         if initialCapacity == 0 {
@@ -798,7 +803,7 @@ nonisolated enum RecognizeMeSecureFileIO {
             let n = read(fd, &chunk, toRead)
             if n < 0 {
                 if errno == EINTR { continue }
-                return nil
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             if n == 0 { break }
             buffer.append(contentsOf: chunk[0..<n])
@@ -810,11 +815,9 @@ nonisolated enum RecognizeMeSecureFileIO {
                 let extra = read(fd, &probe, 1)
                 if extra < 0 {
                     if errno == EINTR { continue }
-                    return nil
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                if extra != 0 {
-                    return nil
-                }
+                guard extra == 0 else { throw POSIXError(.EFBIG) }
                 break
             }
         }

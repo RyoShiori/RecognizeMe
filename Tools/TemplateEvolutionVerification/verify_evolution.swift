@@ -261,9 +261,9 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 keychainService: legacyService,
                 keyStore: legacyKeyStore
             )
-            let firstLoad = migrationVault.loadAllUserRecords()
+            let firstLoad = try migrationVault.loadAllUserRecords()
             let staticHashAfterFirst = migrationVault.staticTemplateFileSHA256Hex(userID: legacyUserID)
-            let secondLoad = migrationVault.loadAllUserRecords()
+            let secondLoad = try migrationVault.loadAllUserRecords()
             let staticHashAfterSecond = migrationVault.staticTemplateFileSHA256Hex(userID: legacyUserID)
 
             let fm = FileManager.default
@@ -287,6 +287,8 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
                 ok,
                 "migrated=\(firstLoad.first?.migratedFromLegacy ?? false) activeMeanPromoted=\(firstLoad.first?.staticTemplate.embeddingBitwiseSHA256Hex() == evolvedTemplate.embeddingBitwiseSHA256Hex()) legacyCleaned=\(!origExists && !evolvedExists) idempotent=\(staticHashAfterFirst == staticHashAfterSecond)"
             )
+        } catch {
+            record("T0 Legacy vault migration", false, String(describing: error))
         }
 
         // =========================================================================
