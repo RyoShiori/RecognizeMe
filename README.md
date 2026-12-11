@@ -9,7 +9,12 @@
   <h1 align="center">RecognizeMe</h1>
   <p>English | <a href="README.zh-Hans.md">简体中文</a></p>
   <p>
-    <a href="https://trendshift.io/repositories/392214?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-392214" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392214/daily?language=Swift" alt="RyouDYFZ%2FRecognizeMe | Trendshift" width="250" height="55"/></a>
+    <a href="https://trendshift.io/repositories/392214?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-392214" target="_blank" rel="noopener noreferrer">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/392214/daily?language=Swift&amp;theme=dark"/>
+        <img src="https://trendshift.io/api/badge/trendshift/repositories/392214/daily?language=Swift" alt="RyoShiori%2FRecognizeMe | Trendshift" width="250" height="55"/>
+      </picture>
+    </a>
   </p>
 </div>
 
