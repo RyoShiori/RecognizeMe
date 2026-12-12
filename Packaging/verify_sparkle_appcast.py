@@ -11,11 +11,11 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+from sparkle_history import DISALLOWED_XML_RE, SPARKLE_NS, item_value, previous_items
+
 STABLE_SHORT_RE = re.compile(r"^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$")
 BETA_SHORT_RE = re.compile(r"^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?-beta\.([0-9]+)$")
 SIGNATURE_COMMENT_RE = re.compile(r"<!--\s*sparkle-signatures:\s*[^>]+-->", flags=re.DOTALL)
-DISALLOWED_XML_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
 
 
 def fail(msg: str) -> None:
@@ -203,33 +203,9 @@ def main() -> None:
     target_base = parse_base_semver(args.expected_short_version)
 
     if args.previous_appcast:
-        prev_path = Path(args.previous_appcast)
-        if prev_path.is_file():
-            prev_raw = prev_path.read_text(encoding="utf-8")
-            prev_clean = SIGNATURE_COMMENT_RE.sub("", prev_raw)
-            if DISALLOWED_XML_RE.search(prev_clean):
-                fail(f"Previous appcast contains disallowed XML DOCTYPE/ENTITY ({prev_path}).")
-            try:
-                prev_root = ET.fromstring(prev_clean)
-                prev_chan = prev_root.find("channel")
-                if prev_chan is not None:
-                    prev_builds: list[int] = []
-                    for p_item in prev_chan.findall("item"):
-                        p_ver_el = p_item.find(f"{{{SPARKLE_NS}}}version")
-                        p_enc_el = p_item.find("enclosure")
-                        p_ver = (
-                            (p_ver_el.text.strip() if p_ver_el is not None and p_ver_el.text else "")
-                            or (p_enc_el.attrib.get(f"{{{SPARKLE_NS}}}version", "").strip() if p_enc_el is not None else "")
-                        )
-                        if p_ver.isdigit():
-                            prev_builds.append(int(p_ver))
-                    if prev_builds and target_build <= max(prev_builds):
-                        fail(
-                            f"New build {target_build} ({args.expected_short_version}) must be strictly greater than "
-                            f"previous max build {max(prev_builds)} in {prev_path}"
-                        )
-            except ET.ParseError as exc:
-                fail(f"Previous appcast XML parse error ({prev_path}): {exc}")
+        prior_max = max(int(item_value(item, "version")) for item in previous_items(args.previous_appcast))
+        if target_build <= prior_max:
+            fail(f"New build {target_build} must be strictly greater than previous max build {prior_max}")
 
     if args.expected_channel == "beta" and stable_items:
         latest_stable_build = max(int(it["build"]) for it in stable_items)

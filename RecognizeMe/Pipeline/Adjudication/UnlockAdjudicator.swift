@@ -76,7 +76,7 @@ nonisolated struct PersistedLockoutState: Codable, Equatable, Sendable {
 nonisolated protocol LockoutStateStoring: Sendable {
     func load() throws -> PersistedLockoutState?
     func save(_ state: PersistedLockoutState) throws
-    func clear()
+    func clear() throws
 }
 
 nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Sendable {
@@ -124,9 +124,9 @@ nonisolated struct KeychainLockoutStateStore: LockoutStateStoring, Sendable {
         guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
     }
 
-    func clear() {
-        guard enabled, !readOnly else { return }
-        _ = itemStore.delete()
+    func clear() throws {
+        guard !readOnly else { throw AdjudicatorError.readOnlyMode }
+        if enabled { try itemStore.deleteIfPresent() }
     }
 }
 
@@ -345,6 +345,7 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     private var lockoutReadFailed = false
     private var lockoutWriteFailed = false
     private var vaultLoadFailure: VaultLoadFailure?
+    private var interruptedTemplateRemoval: UUID?
     private var hasEscrowedSecretCached: Bool? = nil
 
     /// Strictly private three-category templates — NEVER exposed outside Adjudication.
@@ -680,6 +681,9 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     private func loadVaultTemplates() {
+        staticTemplatesByUserID.removeAll()
+        confirmedDynamicByUserID.removeAll()
+        inferredDynamicByUserID.removeAll()
         do {
             let records = try templateVault.loadAllUserRecords(allowLegacyMigration: !readOnly)
             for record in records {
@@ -697,6 +701,17 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             }
             vaultLoadFailure = error
         }
+    }
+
+    /// A multi-file mutation can fail after one category was already removed.
+    /// Discard work derived from the old templates and read the authoritative files again.
+    private func reloadAfterVaultMutationFailure(_ error: Error) {
+        auditStorageFailure(event: "vault_mutation_failed", error: error)
+        activeOperations.removeAll()
+        closeAllPendingDonationSessions()
+        discardPendingConfirmationWindowInternal(reason: "vault_mutation_failed")
+        dirtyDynamicPersistKeys.removeAll()
+        loadVaultTemplates()
     }
 
     private func auditStorageFailure(event: String, error: Error) {
@@ -811,12 +826,6 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             }
             recordedOutcomeOrder.removeFirst(overflow)
         }
-    }
-
-    /// Updates the internal self-calibrated LUT (e.g. after running calibration or switching model).
-    func updateCalibrator(_ newCalibrator: ProbabilityCalibrator?) {
-        ensureLoaded()
-        self.calibrator = newCalibrator
     }
 
     /// Updates non-secret runtime policy settings synced from `settings.json` (written by `RecognizeMe.prefPane`).
@@ -949,10 +958,18 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         hasEscrowedSecretCached = true
     }
 
-    func clearEscrowedSecret() async {
-        guard !readOnly else { return }
-        escrowVault.clearSecret()
+    @discardableResult
+    func clearEscrowedSecret() async -> Bool {
+        guard !readOnly else { return false }
+        do {
+            try escrowVault.clearSecret()
+        } catch {
+            hasEscrowedSecretCached = nil
+            auditStorageFailure(event: "escrow_delete_failed", error: error)
+            return false
+        }
         hasEscrowedSecretCached = false
+        return true
     }
 
     /// Sole non-migration write path for `static` templates (enrollment flow).
@@ -975,13 +992,17 @@ actor UnlockAdjudicator: UnlockAdjudicating {
             previousConfirmed: confirmedDynamicByUserID[userID] ?? [],
             previousInferred: inferredDynamicByUserID[userID] ?? []
         )
-        let sealed = try templateVault.aggregateAndSaveTemplate(
-            userID: userID,
-            samples: samples,
-            providerID: providerID,
-            usedFewerAngles: usedFewerAngles,
-            faceRole: effectiveRole
-        )
+        let sealed: SealedIdentityTemplate
+        do {
+            sealed = try templateVault.aggregateAndSaveTemplate(
+                userID: userID, samples: samples, providerID: providerID,
+                usedFewerAngles: usedFewerAngles, faceRole: effectiveRole
+            )
+        } catch {
+            reloadAfterVaultMutationFailure(error)
+            throw error
+        }
+        if interruptedTemplateRemoval == userID { interruptedTemplateRemoval = nil }
         lastEnrollmentRollbackSnapshot = rollbackSnapshot
         staticTemplatesByUserID[userID] = sealed
         confirmedDynamicByUserID[userID] = []
@@ -1016,10 +1037,10 @@ actor UnlockAdjudicator: UnlockAdjudicating {
                 staticTemplatesByUserID[userID] = previousStatic
                 let now = nowProvider()
                 if !snapshot.previousConfirmed.isEmpty {
-                    try? templateVault.saveConfirmedDynamic(snapshot.previousConfirmed, for: userID, updatedAt: now)
+                    try templateVault.saveConfirmedDynamic(snapshot.previousConfirmed, for: userID, updatedAt: now)
                 }
                 if !snapshot.previousInferred.isEmpty {
-                    try? templateVault.saveInferredDynamic(snapshot.previousInferred, for: userID, updatedAt: now)
+                    try templateVault.saveInferredDynamic(snapshot.previousInferred, for: userID, updatedAt: now)
                 }
                 confirmedDynamicByUserID[userID] = snapshot.previousConfirmed
                 inferredDynamicByUserID[userID] = snapshot.previousInferred
@@ -1027,18 +1048,28 @@ actor UnlockAdjudicator: UnlockAdjudicating {
                 closePendingDonationSessions(forUserID: userID)
                 discardPendingConfirmationWindowInternal(reason: "enrollment_rolled_back")
             } catch {
-                // If restoring the previous template fails, leave in-memory state aligned with disk.
-                NSLog("RecognizeMe: failed to restore previous template during rollback: \(error)")
+                reloadAfterVaultMutationFailure(error)
             }
         } else {
             await removeEnrolledTemplate(userID: userID)
         }
     }
 
-    func removeEnrolledTemplate(userID: UUID) async {
-        guard !readOnly else { return }
+    @discardableResult
+    func removeEnrolledTemplate(userID: UUID) async -> Bool {
+        guard !readOnly else { return false }
         ensureLoaded()
-        guard vaultLoadFailure == nil else { return }
+        // An unreadable vault cannot authorize a new deletion. Only the same explicit
+        // operation may finish removing artifacts left by an interrupted deletion.
+        guard vaultLoadFailure == nil || interruptedTemplateRemoval == userID else { return false }
+        do {
+            try templateVault.deleteTemplate(userID: userID)
+        } catch {
+            interruptedTemplateRemoval = userID
+            reloadAfterVaultMutationFailure(error)
+            return false
+        }
+        if interruptedTemplateRemoval == userID { interruptedTemplateRemoval = nil }
         if lastEnrollmentRollbackSnapshot?.userID == userID {
             lastEnrollmentRollbackSnapshot = nil
         }
@@ -1048,7 +1079,9 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         clearDirtyDynamicPersistKeys(for: userID)
         closePendingDonationSessions(forUserID: userID)
         discardPendingConfirmationWindowInternal(reason: "template_removed")
-        templateVault.deleteTemplate(userID: userID)
+        if vaultLoadFailure != nil { loadVaultTemplates() }
+        activeOperations.removeAll()
+        return true
     }
 
     @discardableResult
@@ -1064,14 +1097,21 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     }
 
     /// Removes the persisted Keychain lockout entry during app uninstall cleanup.
-    func clearPersistedLockoutState() async {
-        guard !readOnly else { return }
+    @discardableResult
+    func clearPersistedLockoutState() async -> Bool {
+        guard !readOnly else { return false }
+        do {
+            try lockoutStore.clear()
+        } catch {
+            auditStorageFailure(event: "lockout_delete_failed", error: error)
+            return false
+        }
         lockoutReason = nil
         consecutiveFailures = 0
         lastManualAuthAnchor = nil
         loginSessionToken = nil
         hasCountedCurrentReauthTimeout = false
-        lockoutStore.clear()
+        return true
     }
 
     // MARK: - Lock Session Lifecycle
@@ -1951,7 +1991,13 @@ actor UnlockAdjudicator: UnlockAdjudicating {
         let removedConfirmed = confirmedDynamicByUserID[userID]?.count ?? 0
         let removedInferred = inferredDynamicByUserID[userID]?.count ?? 0
 
-        templateVault.resetDynamic(userID: userID)
+        do {
+            try templateVault.resetDynamic(userID: userID)
+        } catch {
+            reloadAfterVaultMutationFailure(error)
+            throw error
+        }
+        activeOperations.removeAll()
         confirmedDynamicByUserID[userID] = []
         inferredDynamicByUserID[userID] = []
         clearDirtyDynamicPersistKeys(for: userID)

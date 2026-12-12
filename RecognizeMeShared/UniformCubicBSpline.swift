@@ -202,29 +202,6 @@ nonisolated enum UniformCubicBSpline {
         }
     }
 
-    /// Converts the 6 uniform cubic B-spline spans of a quadrant into exact equivalent cubic Bezier
-    /// segments, optionally rotated and trimmed in normalized quadrant parameter space `0...1`.
-    static func bezierSegments(
-        for quadrant: Quadrant,
-        diameter: Double,
-        stateScale: Double = restingStateScale,
-        rotationRadians: Double = 0.0,
-        trimStart: Double = 0.0,
-        trimEnd: Double = 1.0
-    ) -> [CubicBezierSegment] {
-        var segments: [CubicBezierSegment] = []
-        segments.reserveCapacity(spansPerQuadrant)
-        forEachBezierSegment(
-            for: quadrant,
-            diameter: diameter,
-            stateScale: stateScale,
-            rotationRadians: rotationRadians,
-            trimStart: trimStart,
-            trimEnd: trimEnd
-        ) { segments.append($0) }
-        return segments
-    }
-
     /// Builds a SwiftUI `Path` (y-down canvas space) for a single B-spline quadrant arc.
     static func quadrantArcPath(
         quadrant: Quadrant,

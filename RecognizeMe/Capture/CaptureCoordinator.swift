@@ -63,8 +63,8 @@ final class CaptureCoordinator {
     @ObservationIgnored let previewFollowDriver = EnrollmentPreviewFollowDriver()
     @ObservationIgnored private let soundPlayer = SoundEffectPlayer()
     @ObservationIgnored private var captureEngine: FaceCaptureEngine?
-    @ObservationIgnored private var lazyRuntimeConsumer: LazyRuntimeEnrollmentConsumer?
-    @ObservationIgnored private var sampleConsumer: (any FaceEnrollmentSampleConsumer)?
+    @ObservationIgnored private let lazyRuntimeConsumer: LazyRuntimeEnrollmentConsumer?
+    @ObservationIgnored private let sampleConsumer: (any FaceEnrollmentSampleConsumer)?
     @ObservationIgnored private(set) weak var hostAppWindow: NSWindow?
     /// Direct in-process status refresh callback wired by `RecognizeMeAppDelegate` (avoids self-IPC round-trips).
     @ObservationIgnored var onStatusRefreshNeeded: (@MainActor () -> Void)?
@@ -170,12 +170,6 @@ final class CaptureCoordinator {
     func attachHostWindow(_ window: NSWindow?) {
         guard let window else { return }
         self.hostAppWindow = window
-    }
-
-    func setSampleConsumer(_ consumer: (any FaceEnrollmentSampleConsumer)?) {
-        self.lazyRuntimeConsumer = consumer as? LazyRuntimeEnrollmentConsumer
-        self.sampleConsumer = consumer
-        captureEngine?.sampleConsumer = consumer
     }
 
     /// Configures the enrollment target (Primary / Alternate, add / safe in-place replace) and resets to Tutorial.

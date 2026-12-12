@@ -466,7 +466,8 @@ nonisolated protocol UnlockAdjudicating: Sendable {
 
     /// Configures or updates the escrowed unlock credential stored strictly inside Adjudication Keychain.
     func storeEscrowedSecret(_ secretData: Data, label: String) async throws
-    func clearEscrowedSecret() async
+    @discardableResult
+    func clearEscrowedSecret() async -> Bool
 
     /// Aggregates per-bucket embeddings into the read-only encrypted `static` template inside the vault.
     /// Raw template embeddings NEVER return across this boundary.
@@ -479,7 +480,8 @@ nonisolated protocol UnlockAdjudicating: Sendable {
     ) async throws -> UUID
 
     /// Deletes an enrolled user's static + dynamic encrypted templates and Keychain keys from the vault.
-    func removeEnrolledTemplate(userID: UUID) async
+    @discardableResult
+    func removeEnrolledTemplate(userID: UUID) async -> Bool
 
     /// Marks the start of a new lock-screen session (resets per-session donation throttle and
     /// discards any stale confirmation buffer from a previous lock session).

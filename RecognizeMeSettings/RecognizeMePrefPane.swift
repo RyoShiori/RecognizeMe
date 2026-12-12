@@ -75,10 +75,6 @@ nonisolated final class RecognizeMePrefPane: NSPreferencePane, @unchecked Sendab
         }
     }
 
-    override func mainViewDidLoad() {
-        super.mainViewDidLoad()
-    }
-
     override func willSelect() {
         super.willSelect()
         MainActor.assumeIsolated {
@@ -147,15 +143,10 @@ private final class PrefPaneContainerView: NSView {
     private static let measurementProbeHeight: CGFloat = 2400
 
     init(model: SettingsViewModel) {
-        let initialHeight = Self.measureInitialContentHeight(
-            model: model,
-            width: Self.preferredWidth
-        )
+        let hosting = NSHostingView(rootView: RecognizeMeSettingsView(model: model, layoutState: layoutState))
+        let initialHeight = Self.measureInitialContentHeight(of: hosting, width: Self.preferredWidth)
         self.initialContentHeight = initialHeight
         self.measuredContentHeight = initialHeight
-
-        let rootView = RecognizeMeSettingsView(model: model, layoutState: layoutState)
-        let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.sizingOptions = []
@@ -220,14 +211,7 @@ private final class PrefPaneContainerView: NSView {
     /// Synchronously measures the grouped `Form` document height inside a temporary offscreen
     /// `NSWindow` (never ordered on screen) because SwiftUI's `HostingScrollView` only populates
     /// its `DocumentView` frame once attached to a window.
-    private static func measureInitialContentHeight(model: SettingsViewModel, width: CGFloat) -> CGFloat {
-        let probeLayoutState = SettingsLayoutState(isInnerScrollDisabled: true)
-        let probeView = NSHostingView(
-            rootView: RecognizeMeSettingsView(
-                model: model,
-                layoutState: probeLayoutState
-            )
-        )
+    private static func measureInitialContentHeight(of probeView: NSHostingView<RecognizeMeSettingsView>, width: CGFloat) -> CGFloat {
         probeView.sizingOptions = []
         probeView.frame = NSRect(x: 0, y: 0, width: width, height: Self.measurementProbeHeight)
 
@@ -242,7 +226,10 @@ private final class PrefPaneContainerView: NSView {
         measurementWindow.layoutIfNeeded()
         probeView.layoutSubtreeIfNeeded()
 
-        var measured = Self.findFormDocumentHeight(in: probeView)
+        var measured = findFormScrollView(in: probeView) { scroll in
+            guard let height = scroll.documentView?.frame.height else { return false }
+            return height.isFinite && height >= 200
+        }?.documentView?.frame.height
         if measured == nil {
             probeView.sizingOptions = [.intrinsicContentSize]
             probeView.layoutSubtreeIfNeeded()
@@ -259,28 +246,10 @@ private final class PrefPaneContainerView: NSView {
         return max(Self.minimumHeight, resolved.isFinite && resolved >= 200 ? resolved : Self.fallbackHeight)
     }
 
-    private static func findFormScrollView(in view: NSView) -> NSScrollView? {
-        if let scrollView = view as? NSScrollView {
-            return scrollView
-        }
-        for subview in view.subviews {
-            if let found = findFormScrollView(in: subview) {
-                return found
-            }
-        }
-        return nil
-    }
-
-    private static func findFormDocumentHeight(in view: NSView) -> CGFloat? {
-        if let scrollView = view as? NSScrollView,
-           let docHeight = scrollView.documentView?.frame.height,
-           docHeight.isFinite, docHeight >= 200 {
-            return docHeight
-        }
-        for subview in view.subviews {
-            if let found = findFormDocumentHeight(in: subview) {
-                return found
-            }
+    private static func findFormScrollView(in view: NSView, matching predicate: (NSScrollView) -> Bool = { _ in true }) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, predicate(scroll) { return scroll }
+        for child in view.subviews {
+            if let found = findFormScrollView(in: child, matching: predicate) { return found }
         }
         return nil
     }

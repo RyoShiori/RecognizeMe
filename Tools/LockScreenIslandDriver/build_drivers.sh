@@ -17,6 +17,7 @@ SOURCES=(
   "$ROOT/RecognizeMe/Tutorial/CAPackageBridge.swift"
   "$ROOT/RecognizeMe/Notch/NotchPanelShape.swift"
   "$ROOT/RecognizeMeShared/SharedUtilities.swift"
+  "$ROOT/RecognizeMeShared/Localization.swift"
   "$ROOT/RecognizeMeShared/UniformCubicBSpline.swift"
   "$ROOT/RecognizeMeShared/FaceGlyphPaths.swift"
   "$ROOT/RecognizeMe/LockScreen/SkyLightSpaceBridge.swift"

@@ -436,11 +436,6 @@ final class LockScreenSpaceManager {
         return bridge.enumerateAllSpaces()
     }
 
-    /// Current live spaces snapshot for verification tooling.
-    func enumerateLiveSpaces() -> [CGSSpaceInfo] {
-        bridge.enumerateAllSpaces()
-    }
-
     /// Returns all live WindowServer spaces currently containing `windowNumber`.
     func spacesForWindow(_ windowNumber: Int) -> [UInt64] {
         bridge.spacesForWindow(windowNumber)

@@ -109,21 +109,6 @@ nonisolated enum FacePrintVectorMath {
         return max(-1.0, min(1.0, dot))
     }
 
-    /// Computes `normalize(weightA * a + weightB * b)` using Accelerate `vDSP_vsmsma`.
-    static func weightedBlendAndNormalize(
-        _ a: [Float],
-        weightA: Float,
-        _ b: [Float],
-        weightB: Float
-    ) -> [Float] {
-        precondition(a.count == b.count && !a.isEmpty)
-        var wa = weightA
-        var wb = weightB
-        var blended = [Float](repeating: 0, count: a.count)
-        vDSP_vsmsma(a, 1, &wa, b, 1, &wb, &blended, 1, vDSP_Length(a.count))
-        return l2Normalize(blended).normalized
-    }
-
     /// Aggregates multiple embeddings by element-wise mean followed by L2 normalization.
     static func meanAndNormalize(_ vectors: [[Float]]) -> [Float]? {
         guard let first = vectors.first, !first.isEmpty else { return nil }
@@ -145,140 +130,75 @@ nonisolated enum FacePrintVectorMath {
 /// Shared SIMD-accelerated `MLMultiArray` uint8 grayscale input writer and Float32/Float16/Double reader
 /// used by both `ArcFaceCoreMLProvider` and `AntiSpoofCoreMLProvider`.
 nonisolated enum CoreMLMultiArrayBuffer {
-    private static let uint8ToFloat16Bits: [UInt16] = {
-        var floats = (0..<256).map(Float.init)
-        var halfs = [UInt16](repeating: 0, count: 256)
-        floats.withUnsafeMutableBufferPointer { srcPtr in
-            halfs.withUnsafeMutableBufferPointer { dstPtr in
-                var srcBuf = vImage_Buffer(
-                    data: srcPtr.baseAddress,
-                    height: 1,
-                    width: 256,
-                    rowBytes: 256 * MemoryLayout<Float>.stride
-                )
-                var dstBuf = vImage_Buffer(
-                    data: dstPtr.baseAddress,
-                    height: 1,
-                    width: 256,
-                    rowBytes: 256 * MemoryLayout<UInt16>.stride
-                )
-                _ = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-            }
+    static func fillGrayscaleInputArray(_ array: MLMultiArray, pixels: [UInt8], sideLength: Int) throws {
+        guard array.count == pixels.count, pixels.count == sideLength * sideLength else {
+            throw FacePrintProviderError.predictionFailed("Grayscale input does not match the tensor size.")
         }
-        return halfs
-    }()
+        try array.withUnsafeMutableBytes { bytes, strides in
+            guard strides.count == 4 else {
+                throw FacePrintProviderError.predictionFailed("Expected a rank-four grayscale tensor.")
+            }
+            let rowStride = strides[2]
+            let colStride = strides[3]
+            let contiguous = colStride == 1 && rowStride == sideLength
 
-    static func fillGrayscaleInputArray(
-        _ array: MLMultiArray,
-        dataType: MLMultiArrayDataType,
-        pixels: [UInt8],
-        sideLength: Int,
-        rowStride: Int,
-        colStride: Int
-    ) {
-        let isContiguous = (colStride == 1 && rowStride == sideLength)
-        let pixelCount = sideLength * sideLength
-
-        array.withUnsafeMutableBytes { rawBuf, _ in
-            guard let basePtr = rawBuf.baseAddress else { return }
-            switch dataType {
-            case .float32:
-                let dst = basePtr.assumingMemoryBound(to: Float.self)
-                if isContiguous {
-                    pixels.withUnsafeBufferPointer { src in
-                        guard let base = src.baseAddress else { return }
-                        vDSP_vfltu8(base, 1, dst, 1, vDSP_Length(pixelCount))
-                    }
-                } else {
-                    pixels.withUnsafeBufferPointer { src in
-                        guard let base = src.baseAddress else { return }
-                        for y in 0..<sideLength {
-                            let srcRow = base.advanced(by: y * sideLength)
-                            let dstRow = dst.advanced(by: y * rowStride)
-                            vDSP_vfltu8(srcRow, 1, dstRow, vDSP_Stride(colStride), vDSP_Length(sideLength))
-                        }
-                    }
-                }
-            case .float16:
-                let dst = basePtr.assumingMemoryBound(to: UInt16.self)
-                uint8ToFloat16Bits.withUnsafeBufferPointer { lut in
-                    guard let lutBase = lut.baseAddress, lut.count == 256 else { return }
-                    if isContiguous {
-                        for i in 0..<pixelCount {
-                            dst[i] = lutBase[Int(pixels[i])]
-                        }
-                    } else {
-                        for y in 0..<sideLength {
-                            let srcOff = y * sideLength
-                            let dstOff = y * rowStride
-                            for x in 0..<sideLength {
-                                dst[dstOff + x * colStride] = lutBase[Int(pixels[srcOff + x])]
-                            }
-                        }
-                    }
-                }
-            case .int32:
-                let dst = basePtr.assumingMemoryBound(to: Int32.self)
-                if isContiguous {
-                    for i in 0..<pixelCount {
-                        dst[i] = Int32(pixels[i])
-                    }
+            func write<T>(_ type: T.Type, converting: (UInt8) -> T) {
+                let dst = bytes.bindMemory(to: type)
+                if contiguous {
+                    for i in pixels.indices { dst[i] = converting(pixels[i]) }
                 } else {
                     for y in 0..<sideLength {
-                        let srcOff = y * sideLength
-                        let dstOff = y * rowStride
                         for x in 0..<sideLength {
-                            dst[dstOff + x * colStride] = Int32(pixels[srcOff + x])
+                            dst[y * rowStride + x * colStride] = converting(pixels[y * sideLength + x])
                         }
                     }
                 }
-            default:
-                let dst = basePtr.assumingMemoryBound(to: Float.self)
-                for i in 0..<pixelCount {
-                    dst[i] = Float(pixels[i])
+            }
+
+            switch array.dataType {
+            case .float32:
+                let dst = bytes.bindMemory(to: Float.self)
+                pixels.withUnsafeBufferPointer { src in
+                    guard let input = src.baseAddress, let output = dst.baseAddress else { return }
+                    if contiguous {
+                        vDSP_vfltu8(input, 1, output, 1, vDSP_Length(pixels.count))
+                    } else {
+                        for y in 0..<sideLength {
+                            vDSP_vfltu8(input + y * sideLength, 1, output + y * rowStride,
+                                        vDSP_Stride(colStride), vDSP_Length(sideLength))
+                        }
+                    }
                 }
+            case .float16: write(Float16.self, converting: Float16.init)
+            case .int32: write(Int32.self, converting: Int32.init)
+            case .double: write(Double.self, converting: Double.init)
+            default: throw FacePrintProviderError.predictionFailed("Unsupported grayscale input type.")
             }
         }
     }
 
-    /// Zero-allocation fast path reading the first scalar element of a `[1]` / `[1, 1]` `MLMultiArray`.
     static func readScalarFloat(_ array: MLMultiArray) -> Float? {
-        guard array.count > 0 else { return nil }
-        switch array.dataType {
-        case .float32:
-            return array.withUnsafeBytes { rawBuf -> Float? in
-                guard rawBuf.count >= MemoryLayout<Float>.size else { return nil }
-                return rawBuf.load(as: Float.self)
-            }
-        case .float16:
-            return array.withUnsafeBytes { rawBuf -> Float? in
-                guard rawBuf.count >= MemoryLayout<UInt16>.size else { return nil }
-                var half = rawBuf.load(as: UInt16.self)
-                var out: Float = 0
-                let err: vImage_Error = withUnsafeMutablePointer(to: &half) { srcPtr in
-                    withUnsafeMutablePointer(to: &out) { dstPtr in
-                        var srcBuf = vImage_Buffer(data: srcPtr, height: 1, width: 1, rowBytes: MemoryLayout<UInt16>.stride)
-                        var dstBuf = vImage_Buffer(data: dstPtr, height: 1, width: 1, rowBytes: MemoryLayout<Float>.stride)
-                        return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-                    }
-                }
-                return err == kvImageNoError ? out : array[0].floatValue
-            }
-        case .double:
-            return array.withUnsafeBytes { rawBuf -> Float? in
-                guard rawBuf.count >= MemoryLayout<Double>.size else { return nil }
-                return Float(rawBuf.load(as: Double.self))
-            }
-        default:
-            return array[0].floatValue
-        }
+        array.count > 0 ? array[0].floatValue : nil
     }
 
     static func readFloatArray(_ array: MLMultiArray) -> [Float] {
         let count = array.count
-        var result = [Float](repeating: 0, count: count)
-        guard count > 0 else { return result }
-
+        guard count > 0 else { return [] }
+        if array.shape.last?.intValue == count && array.strides.last?.intValue == 1 {
+            switch array.dataType {
+            case .float32:
+                return array.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(count)) }
+            case .float16:
+                return array.withUnsafeBytes { bytes in
+                    let halves = bytes.bindMemory(to: Float16.self)
+                    return Array(unsafeUninitializedCapacity: count) { output, initialized in
+                        for i in 0..<count { output.initializeElement(at: i, to: Float(halves[i])) }
+                        initialized = count
+                    }
+                }
+            default: break
+            }
+        }
         let shape = array.shape.map(\.intValue)
         let strides = array.strides.map(\.intValue)
         let isContiguous: Bool = {
@@ -297,7 +217,6 @@ nonisolated enum CoreMLMultiArrayBuffer {
 
         @inline(__always)
         func elementOffset(_ linearIndex: Int) -> Int {
-            if isContiguous { return linearIndex }
             var rem = linearIndex
             var offset = 0
             for d in stride(from: shape.count - 1, through: 0, by: -1) {
@@ -309,90 +228,21 @@ nonisolated enum CoreMLMultiArrayBuffer {
             return offset
         }
 
-        switch array.dataType {
-        case .float32:
-            array.withUnsafeBytes { rawBuf in
-                let src = rawBuf.bindMemory(to: Float.self)
-                if isContiguous && src.count >= count, let srcBase = src.baseAddress {
-                    result.withUnsafeMutableBufferPointer { dst in
-                        if let dstBase = dst.baseAddress {
-                            memcpy(dstBase, srcBase, count * MemoryLayout<Float>.stride)
-                        }
-                    }
-                } else {
-                    for i in 0..<count {
-                        let off = elementOffset(i)
-                        if off >= 0 && off < src.count { result[i] = src[off] }
-                    }
-                }
+        func unpack<T>(_ type: T.Type, converting: (T) -> Float) -> [Float] {
+            array.withUnsafeBytes { bytes in
+                let source = bytes.bindMemory(to: type)
+                if isContiguous { return source.prefix(count).map(converting) }
+                return (0..<count).map { converting(source[elementOffset($0)]) }
             }
-        case .float16:
-            var convertedOK = false
-            array.withUnsafeBytes { rawBuf in
-                let src = rawBuf.bindMemory(to: UInt16.self)
-                guard let srcBase = src.baseAddress else { return }
-                if isContiguous && src.count >= count {
-                    let err = result.withUnsafeMutableBufferPointer { dst -> vImage_Error in
-                        var srcBuf = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(mutating: srcBase),
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<UInt16>.stride
-                        )
-                        var dstBuf = vImage_Buffer(
-                            data: dst.baseAddress,
-                            height: 1,
-                            width: vImagePixelCount(count),
-                            rowBytes: count * MemoryLayout<Float>.stride
-                        )
-                        return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-                    }
-                    convertedOK = (err == kvImageNoError)
-                } else {
-                    var packed = [UInt16](repeating: 0, count: count)
-                    for i in 0..<count {
-                        let off = elementOffset(i)
-                        if off >= 0 && off < src.count { packed[i] = src[off] }
-                    }
-                    let err = packed.withUnsafeMutableBufferPointer { pSrc -> vImage_Error in
-                        result.withUnsafeMutableBufferPointer { dst -> vImage_Error in
-                            var srcBuf = vImage_Buffer(
-                                data: pSrc.baseAddress,
-                                height: 1,
-                                width: vImagePixelCount(count),
-                                rowBytes: count * MemoryLayout<UInt16>.stride
-                            )
-                            var dstBuf = vImage_Buffer(
-                                data: dst.baseAddress,
-                                height: 1,
-                                width: vImagePixelCount(count),
-                                rowBytes: count * MemoryLayout<Float>.stride
-                            )
-                            return vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, vImage_Flags(kvImageNoFlags))
-                        }
-                    }
-                    convertedOK = (err == kvImageNoError)
-                }
-            }
-            if !convertedOK {
-                for i in 0..<count { result[i] = array[elementOffset(i)].floatValue }
-            }
-        case .double:
-            array.withUnsafeBytes { rawBuf in
-                let src = rawBuf.bindMemory(to: Double.self)
-                if isContiguous && src.count >= count {
-                    for i in 0..<count { result[i] = Float(src[i]) }
-                } else {
-                    for i in 0..<count {
-                        let off = elementOffset(i)
-                        if off >= 0 && off < src.count { result[i] = Float(src[off]) }
-                    }
-                }
-            }
-        default:
-            for i in 0..<count { result[i] = array[elementOffset(i)].floatValue }
         }
-        return result
+
+        switch array.dataType {
+        case .float32: return unpack(Float.self) { $0 }
+        case .float16: return unpack(Float16.self, converting: Float.init)
+        case .double: return unpack(Double.self, converting: Float.init)
+        case .int32: return unpack(Int32.self, converting: Float.init)
+        default: return MLShapedArray<Float>(converting: array).scalars
+        }
     }
 }
 
@@ -409,12 +259,8 @@ nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
     }
 
     let model: MLModel
-    let inputFeatureName: String
     let inputSideLength: Int
-    let expectedInputDataType: MLMultiArrayDataType
     private let buffers: Mutex<InferenceBuffers>
-    private let inputRowStride: Int
-    private let inputColStride: Int
 
     static func loadModel(at url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
         let config = MLModelConfiguration()
@@ -434,12 +280,10 @@ nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
         inputSideLength: Int
     ) throws {
         self.model = model
-        self.inputFeatureName = inputFeatureName
         self.inputSideLength = inputSideLength
 
         let inputDesc = model.modelDescription.inputDescriptionsByName[inputFeatureName]
         let dataType = inputDesc?.multiArrayConstraint?.dataType ?? .float32
-        self.expectedInputDataType = dataType
 
         let shape: [NSNumber] = [1, 1, NSNumber(value: inputSideLength), NSNumber(value: inputSideLength)]
         let arr = try MLMultiArray(shape: shape, dataType: dataType)
@@ -447,21 +291,11 @@ nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
             inputFeatureName: MLFeatureValue(multiArray: arr),
         ])
         self.buffers = Mutex(InferenceBuffers(inputArray: arr, featureProvider: provider))
-        let strides = arr.strides.map(\.intValue)
-        self.inputRowStride = strides.count >= 4 ? strides[2] : inputSideLength
-        self.inputColStride = strides.count >= 4 ? strides[3] : 1
     }
 
     func predict(grayscalePixels: [UInt8]) throws -> MLFeatureProvider {
         try buffers.withLock { buf -> FeatureProviderBox in
-            CoreMLMultiArrayBuffer.fillGrayscaleInputArray(
-                buf.inputArray,
-                dataType: expectedInputDataType,
-                pixels: grayscalePixels,
-                sideLength: inputSideLength,
-                rowStride: inputRowStride,
-                colStride: inputColStride
-            )
+            try CoreMLMultiArrayBuffer.fillGrayscaleInputArray(buf.inputArray, pixels: grayscalePixels, sideLength: inputSideLength)
             return FeatureProviderBox(value: try model.prediction(from: buf.featureProvider))
         }.value
     }

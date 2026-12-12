@@ -27,9 +27,7 @@ nonisolated struct AntiSpoofModelManifest: Codable, Equatable, Sendable {
         let landmarkAlignment: Bool
     }
 
-    /// Structural fallback constant only for default-initialized `LivenessQuorumConfiguration`;
-    /// production `AntiSpoofCoreMLProvider` always reads `deploymentThreshold.threshold` from
-    /// bundled `manifest.json` and fails closed if the manifest is missing or invalid.
+    /// Calibration of the shipped model. The provider verifies the bundle manifest against it.
     static let defaultDeploymentThreshold: Float = 0.5300
 
     let schemaVersion: Int

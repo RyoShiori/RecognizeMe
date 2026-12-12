@@ -72,7 +72,7 @@ nonisolated struct EscrowSecretVault: Sendable {
         return data
     }
 
-    func clearSecret() {
-        _ = itemStore.delete()
+    func clearSecret() throws {
+        try itemStore.deleteIfPresent()
     }
 }

@@ -40,25 +40,9 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 BIN="$WORK_DIR/verify_dual_host"
 
-echo "==> Compiling verify_dual_host (with -warnings-as-errors)..."
-xcrun swiftc \
-    -O \
-    -swift-version 6 \
-    -default-isolation=MainActor \
-    -enable-upcoming-feature MemberImportVisibility \
-    -enable-upcoming-feature InferIsolatedConformances \
-    -enable-upcoming-feature NonisolatedNonsendingByDefault \
-    -warnings-as-errors \
-    -parse-as-library \
-    -target arm64-apple-macos15.0 \
-    "$ROOT/RecognizeMeShared/SharedUtilities.swift" \
-    "$ROOT/RecognizeMeShared/AntiSpoofModelManifest.swift" \
-    "$ROOT/RecognizeMeShared/Localization.swift" \
-    "$ROOT/RecognizeMeShared/RecognizeMeCommandIPC.swift" \
-    "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
-    "$ROOT/RecognizeMeSettingsUI/SettingsViewModel.swift" \
-    "$ROOT/Tools/DualHostSettingsVerification/verify_dual_host.swift" \
-    -o "$BIN"
+bash "$ROOT/Tools/SharedTestSupport/compile_suite.sh" "$BIN" settings \
+    "$ROOT/RecognizeMeSettings/RecognizeMePrefPane.swift" \
+    "$ROOT/Tools/DualHostSettingsVerification/verify_dual_host.swift"
 
 ISOLATED_HOME="$WORK_DIR/home"
 mkdir -p -m 700 "$ISOLATED_HOME"

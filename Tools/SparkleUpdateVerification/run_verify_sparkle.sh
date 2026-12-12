@@ -73,27 +73,17 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 BIN="$WORK_DIR/verify_sparkle_update"
 
-echo "==> Compiling verify_sparkle_update (with -warnings-as-errors)..."
-xcrun swiftc \
-    -O \
-    -swift-version 6 \
-    -default-isolation=MainActor \
-    -enable-upcoming-feature MemberImportVisibility \
-    -enable-upcoming-feature InferIsolatedConformances \
-    -enable-upcoming-feature NonisolatedNonsendingByDefault \
-    -warnings-as-errors \
-    -parse-as-library \
-    -target arm64-apple-macos15.0 \
+bash "$ROOT/Tools/SharedTestSupport/compile_suite.sh" "$BIN" none \
     -F "$COMPILE_FW_DIR" \
     -framework Sparkle \
     -Xlinker -rpath -Xlinker "$FW_DIR" \
     "$ROOT/RecognizeMeShared/SharedUtilities.swift" \
-    "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
+    "$ROOT/RecognizeMeShared/Localization.swift" \
     "$ROOT/RecognizeMeShared/RecognizeMeCommandIPC.swift" \
+    "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \
     "$ROOT/RecognizeMe/Agent/SparkleUpdateController.swift" \
-    "$ROOT/Tools/SparkleUpdateVerification/verify_sparkle_update.swift" \
-    -o "$BIN"
+    "$ROOT/Tools/SparkleUpdateVerification/verify_sparkle_update.swift"
 
 echo "==> Running T1-T6 Swift verification harness..."
 "$BIN" "$APP_PATH" "$ROOT"
@@ -416,6 +406,8 @@ if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
     echo "FAIL: verify_sparkle_appcast.py unexpectedly accepted XML with DOCTYPE/ENTITY!" >&2
     exit 1
 fi
+
+python3 -B "$ROOT/Tools/SparkleUpdateVerification/verify_feed_properties.py" "$APPCAST_1" "$WORK_DIR"
 
 # Tamper tests: 1-byte mutation to PKG or appcast.xml MUST fail EdDSA verification!
 SIG_STABLE_2="$(python3 -c 'import re, sys; m=re.search(r"sparkle:edSignature=\"([^\"]+)\"", open(sys.argv[1]).read()); print(m.group(1))' "$APPCAST_4")"

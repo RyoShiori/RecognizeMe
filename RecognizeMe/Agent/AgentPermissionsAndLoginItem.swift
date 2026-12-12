@@ -213,16 +213,19 @@ final class AgentSystemPermissions {
         SMAppService.openSystemSettingsLoginItems()
     }
 
-    func setLoginItemEnabled(_ enabled: Bool) {
+    @discardableResult
+    func setLoginItemEnabled(_ enabled: Bool) -> Bool {
+        defer { refresh() }
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            return true
         } catch {
             // Non-fatal: `SMAppService.mainApp.status` will reflect `.requiresApproval` or current state.
+            return false
         }
-        refresh()
     }
 }

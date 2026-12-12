@@ -33,12 +33,22 @@ nonisolated struct CGSessionLockState: Equatable, Sendable {
     static let unlocked = CGSessionLockState(rawScreenIsLocked: false, screenLockedTimeEpoch: nil)
 }
 
-nonisolated struct CGSessionLockEvaluation: Equatable, Sendable {
-    let isLocked: Bool
-    let isLockUIConfirmed: Bool
-    let isInGracePeriod: Bool
-    /// When `isInGracePeriod == true`, the `CGSSessionScreenLockedTime` epoch that triggered deferral.
-    let graceLockTimeEpoch: TimeInterval?
+nonisolated enum CGSessionLockEvaluation: Equatable, Sendable {
+    case unlocked
+    case grace(until: TimeInterval)
+    case locked(uiConfirmed: Bool)
+
+    var isLocked: Bool {
+        if case .locked = self { return true }
+        return false
+    }
+
+    var isLockUIConfirmed: Bool { self == .locked(uiConfirmed: true) }
+
+    var graceLockTimeEpoch: TimeInterval? {
+        if case .grace(let epoch) = self { return epoch }
+        return nil
+    }
 }
 
 nonisolated struct LockScreenSessionSnapshot: Equatable, Sendable {
@@ -228,39 +238,19 @@ final class LockScreenSessionMonitor {
         graceBoundarySlackSeconds: TimeInterval = 0.0
     ) -> CGSessionLockEvaluation {
         guard state.rawScreenIsLocked else {
-            return CGSessionLockEvaluation(
-                isLocked: false,
-                isLockUIConfirmed: false,
-                isInGracePeriod: false,
-                graceLockTimeEpoch: nil
-            )
+            return .unlocked
         }
         // Authoritative override: if `loginwindow` has already raised Lock UI (`screenLockUIIsShowing == 1`),
         // the session is genuinely locked regardless of wall-clock skew / NTP adjustments or grace escalation.
         if confirmedLockUIShowing() {
-            return CGSessionLockEvaluation(
-                isLocked: true,
-                isLockUIConfirmed: true,
-                isInGracePeriod: false,
-                graceLockTimeEpoch: nil
-            )
+            return .locked(uiConfirmed: true)
         }
         if let lockedTimeEpoch = state.screenLockedTimeEpoch,
            lockedTimeEpoch.isFinite,
            nowEpoch < (lockedTimeEpoch + max(0.0, graceBoundarySlackSeconds)) {
-            return CGSessionLockEvaluation(
-                isLocked: false,
-                isLockUIConfirmed: false,
-                isInGracePeriod: true,
-                graceLockTimeEpoch: lockedTimeEpoch
-            )
+            return .grace(until: lockedTimeEpoch)
         }
-        return CGSessionLockEvaluation(
-            isLocked: true,
-            isLockUIConfirmed: false,
-            isInGracePeriod: false,
-            graceLockTimeEpoch: nil
-        )
+        return .locked(uiConfirmed: false)
     }
 
     nonisolated static func evaluateSessionLocked(
@@ -693,7 +683,7 @@ final class LockScreenSessionMonitor {
                 )
                 self.commitIfChanged(finalSnapshot)
 
-                let needsFollowUp = (isLockingEvent && !finalSnapshot.isSessionLocked && (!evaluation.isInGracePeriod || uiShown == true))
+                let needsFollowUp = (isLockingEvent && !finalSnapshot.isSessionLocked && (evaluation.graceLockTimeEpoch == nil || uiShown == true))
                     || (lockedOverride == false && finalSnapshot.isSessionLocked)
                     || (finalSnapshot.isSessionLocked && uiShown != nil && finalSnapshot.isLockUIShown != uiShown)
                 if needsFollowUp {

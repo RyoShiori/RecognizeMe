@@ -55,7 +55,7 @@ nonisolated enum EnrollmentStorageError: Error, Equatable, Sendable {
 nonisolated protocol EnrollmentKeyStore: Sendable {
     func storeKey(_ key: SymmetricKey, for reference: EnrollmentKeyReference) throws
     func loadKey(for reference: EnrollmentKeyReference) throws -> SymmetricKey
-    func deleteKey(for reference: EnrollmentKeyReference)
+    func deleteKey(for reference: EnrollmentKeyReference) throws
     func keyExists(for reference: EnrollmentKeyReference) -> Bool
 }
 
@@ -96,8 +96,8 @@ nonisolated struct KeychainEnrollmentKeyStore: EnrollmentKeyStore {
         return SymmetricKey(data: keyData)
     }
 
-    func deleteKey(for reference: EnrollmentKeyReference) {
-        _ = itemStore(for: reference).delete()
+    func deleteKey(for reference: EnrollmentKeyReference) throws {
+        try itemStore(for: reference).deleteIfPresent()
     }
 
     func keyExists(for reference: EnrollmentKeyReference) -> Bool {
@@ -380,15 +380,14 @@ nonisolated struct TemplateVault: Sendable {
             faceRole: faceRole
         )
 
+        try resetDynamic(userID: userID)
+        try cleanupLegacyFilesAndKeys(userID: userID)
         try persistEncryptedPayload(
             template,
             fileURL: staticTemplateFileURL(for: userID),
             keyRef: staticKeyReference(for: userID),
             aad: staticTemplateAAD(userID: userID)
         )
-        // Re-enrollment establishes a clean baseline: remove prior dynamic observations & any legacy files.
-        resetDynamic(userID: userID)
-        cleanupLegacyFilesAndKeys(userID: userID)
         return template
     }
 
@@ -450,8 +449,7 @@ nonisolated struct TemplateVault: Sendable {
         }
 
         if filtered.isEmpty {
-            keyStore.deleteKey(for: keyRef)
-            securelyDeleteFile(at: fileURL)
+            try deleteDynamicCategory(source, for: userID)
             return
         }
 
@@ -467,11 +465,15 @@ nonisolated struct TemplateVault: Sendable {
 
     /// One-click dynamic reset: securely deletes both `confirmedDynamic` and `inferredDynamic`
     /// encrypted files and their Keychain keys. Strictly NEVER touches `static`.
-    func resetDynamic(userID: UUID) {
-        keyStore.deleteKey(for: dynamicKeyReference(for: userID, source: .confirmedDynamic))
-        securelyDeleteFile(at: dynamicFileURL(for: userID, source: .confirmedDynamic))
-        keyStore.deleteKey(for: dynamicKeyReference(for: userID, source: .inferredDynamic))
-        securelyDeleteFile(at: dynamicFileURL(for: userID, source: .inferredDynamic))
+    func resetDynamic(userID: UUID) throws {
+        for source in [DynamicObservationSource.confirmedDynamic, .inferredDynamic] {
+            try deleteDynamicCategory(source, for: userID)
+        }
+    }
+
+    private func deleteDynamicCategory(_ source: DynamicObservationSource, for userID: UUID) throws {
+        try keyStore.deleteKey(for: dynamicKeyReference(for: userID, source: source))
+        try RecognizeMeSecureFileIO.securelyDeleteFile(at: dynamicFileURL(for: userID, source: source))
     }
 
     // MARK: - Loading & One-Time Legacy Migration
@@ -490,16 +492,22 @@ nonisolated struct TemplateVault: Sendable {
         }
 
         var userIDs = Set<UUID>()
+        var usersWithLegacyFiles = Set<UUID>()
         for url in files where url.lastPathComponent.hasPrefix("template_") && url.pathExtension == "enc" {
             guard let uid = Self.extractUserID(fromVaultFilename: url.lastPathComponent) else {
                 throw VaultLoadFailure(CocoaError(.fileReadCorruptFile), path: "Vault/template_*.enc")
             }
             userIDs.insert(uid)
+            if url.lastPathComponent == legacyV1FileURL(for: uid).lastPathComponent
+                || url.lastPathComponent.hasSuffix("_original.enc") || url.lastPathComponent.hasSuffix("_evolved.enc") {
+                usersWithLegacyFiles.insert(uid)
+            }
         }
 
         do {
             return try userIDs.sorted(by: { $0.uuidString < $1.uuidString }).map {
-                try loadUserRecord(userID: $0, allowLegacyMigration: allowLegacyMigration)
+                try loadUserRecord(userID: $0, allowLegacyMigration: allowLegacyMigration,
+                                   hasLegacyFiles: usersWithLegacyFiles.contains($0))
             }
         } catch {
             var failure = error as? VaultLoadFailure ?? VaultLoadFailure(error, path: "Vault/template_*_static.enc")
@@ -509,10 +517,10 @@ nonisolated struct TemplateVault: Sendable {
     }
 
     /// Loads a single user's three-category vault record, migrating legacy templates to frozen `static` once if allowed.
-    func loadUserRecord(userID: UUID, allowLegacyMigration: Bool = true) throws -> UserTemplateVaultRecord {
+    private func loadUserRecord(userID: UUID, allowLegacyMigration: Bool, hasLegacyFiles: Bool) throws -> UserTemplateVaultRecord {
         let (staticTemplate, migrated) = try loadOrMigrateStaticTemplate(
             userID: userID,
-            allowLegacyMigration: allowLegacyMigration
+            allowLegacyMigration: allowLegacyMigration, hasLegacyFiles: hasLegacyFiles
         )
         let confirmed = try loadDynamicCategory(.confirmedDynamic, userID: userID)
         let inferred = try loadDynamicCategory(.inferredDynamic, userID: userID)
@@ -522,21 +530,6 @@ nonisolated struct TemplateVault: Sendable {
             inferredDynamic: inferred,
             migratedFromLegacy: migrated
         )
-    }
-
-    /// Read-only loader for `static` template (runs one-time legacy migration only when allowed and `_static.enc` does not exist).
-    func loadStaticTemplate(userID: UUID, allowLegacyMigration: Bool = true) throws -> SealedIdentityTemplate {
-        try loadOrMigrateStaticTemplate(userID: userID, allowLegacyMigration: allowLegacyMigration).template
-    }
-
-    /// Compatibility helper returning every enrolled user's read-only `static` template.
-    func loadAllTemplates() throws -> [SealedIdentityTemplate] {
-        try loadAllUserRecords().map(\.staticTemplate)
-    }
-
-    /// Compatibility helper returning a single user's read-only `static` template.
-    func loadEncryptedTemplate(userID: UUID) throws -> SealedIdentityTemplate {
-        try loadStaticTemplate(userID: userID)
     }
 
     /// Loads one dynamic observation category (`confirmedDynamic` or `inferredDynamic`) for `userID`.
@@ -580,11 +573,11 @@ nonisolated struct TemplateVault: Sendable {
 
     /// Permanently deletes an enrolled user's `static`, `confirmedDynamic`, `inferredDynamic`,
     /// and any legacy encrypted files + Keychain keys.
-    func deleteTemplate(userID: UUID) {
-        resetDynamic(userID: userID)
-        keyStore.deleteKey(for: staticKeyReference(for: userID))
-        securelyDeleteFile(at: staticTemplateFileURL(for: userID))
-        cleanupLegacyFilesAndKeys(userID: userID)
+    func deleteTemplate(userID: UUID) throws {
+        try resetDynamic(userID: userID)
+        try cleanupLegacyFilesAndKeys(userID: userID)
+        try keyStore.deleteKey(for: staticKeyReference(for: userID))
+        try RecognizeMeSecureFileIO.securelyDeleteFile(at: staticTemplateFileURL(for: userID))
     }
 
     // MARK: - Immutability Verification Helpers (Strictly Digest-Only)
@@ -615,7 +608,7 @@ nonisolated struct TemplateVault: Sendable {
 
     private func loadOrMigrateStaticTemplate(
         userID: UUID,
-        allowLegacyMigration: Bool
+        allowLegacyMigration: Bool, hasLegacyFiles: Bool
     ) throws -> (template: SealedIdentityTemplate, migratedFromLegacy: Bool) {
         let staticURL = staticTemplateFileURL(for: userID)
         if let tpl = try openEncryptedPayloadIfPresent(
@@ -624,6 +617,9 @@ nonisolated struct TemplateVault: Sendable {
             keyRef: staticKeyReference(for: userID),
             aad: staticTemplateAAD(userID: userID)
         ) {
+            if allowLegacyMigration && hasLegacyFiles {
+                try cleanupLegacyFilesAndKeys(userID: userID)
+            }
             return (tpl, false)
         }
 
@@ -668,7 +664,7 @@ nonisolated struct TemplateVault: Sendable {
             keyRef: staticKeyReference(for: userID),
             aad: staticTemplateAAD(userID: userID)
         )
-        cleanupLegacyFilesAndKeys(userID: userID)
+        try cleanupLegacyFilesAndKeys(userID: userID)
         return (verified, true)
     }
 
@@ -699,12 +695,12 @@ nonisolated struct TemplateVault: Sendable {
         )
     }
 
-    private func cleanupLegacyFilesAndKeys(userID: UUID) {
-        keyStore.deleteKey(for: legacyEvolvedKeyReference(for: userID))
-        keyStore.deleteKey(for: legacyOriginalKeyReference(for: userID))
-        securelyDeleteFile(at: legacyEvolvedFileURL(for: userID))
-        securelyDeleteFile(at: legacyOriginalFileURL(for: userID))
-        securelyDeleteFile(at: legacyV1FileURL(for: userID))
+    private func cleanupLegacyFilesAndKeys(userID: UUID) throws {
+        try keyStore.deleteKey(for: legacyEvolvedKeyReference(for: userID))
+        try keyStore.deleteKey(for: legacyOriginalKeyReference(for: userID))
+        try RecognizeMeSecureFileIO.securelyDeleteFile(at: legacyEvolvedFileURL(for: userID))
+        try RecognizeMeSecureFileIO.securelyDeleteFile(at: legacyOriginalFileURL(for: userID))
+        try RecognizeMeSecureFileIO.securelyDeleteFile(at: legacyV1FileURL(for: userID))
     }
 
     // MARK: - Private Encrypted Persistence
@@ -787,14 +783,10 @@ nonisolated struct TemplateVault: Sendable {
             try RecognizeMeSecureFileIO.writePrivateAtomic(combined, to: fileURL)
         } catch {
             if createdNewKey {
-                keyStore.deleteKey(for: keyRef)
+                try keyStore.deleteKey(for: keyRef)
             }
             throw error
         }
-    }
-
-    private func securelyDeleteFile(at fileURL: URL) {
-        RecognizeMeSecureFileIO.securelyDeleteFile(at: fileURL)
     }
 
     // MARK: - Filenames, Key References & AAD Tags
@@ -904,24 +896,4 @@ nonisolated struct TemplateEvolutionAuditLog: Sendable {
         }
     }
 
-    func appendBatch(_ records: [TemplateEvolutionAuditRecord]) {
-        if synchronous {
-            RecognizeMeJSONLLogger.appendBatchSync(records, to: fileURL, sortedKeys: true)
-        } else {
-            RecognizeMeJSONLLogger.appendBatchAsync(records, to: fileURL, sortedKeys: true)
-        }
-    }
-
-    func readRecentRecords(limit: Int = 50) -> [TemplateEvolutionAuditRecord] {
-        if !synchronous {
-            RecognizeMeJSONLLogger.flush()
-        }
-        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return [] }
-        let lines = text.split(separator: "\n").suffix(max(1, limit))
-        let decoder = JSONDecoder()
-        return lines.compactMap { line in
-            guard let data = line.data(using: .utf8) else { return nil }
-            return try? decoder.decode(TemplateEvolutionAuditRecord.self, from: data)
-        }
-    }
 }

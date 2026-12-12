@@ -19,7 +19,9 @@
 //
 
 import Darwin
+import AppKit
 import Foundation
+import PreferencePanes
 import Security
 
 private nonisolated enum DualHostFailure: Error, CustomStringConvertible {
@@ -119,6 +121,14 @@ private nonisolated func testD1PeerVerifierPolicy() throws {
         RecognizeMeSettingsStore.resolveSettingsAppBundleURL(installedURL: symlinkBundle) == nil,
         "resolveSettingsAppBundleURL must refuse symlink targets"
     )
+
+    for (command, legacyName): (RecognizeMeIPC.Command, String) in [
+        (.deleteTemplate, "deleteTemplate"), (.rollbackEvolution, "rollbackEvolution"),
+        (.clearEscrowSecret, "clearEscrowSecret"), (.setLoginItem, "setLoginItem"), (.prepareUninstall, "prepareUninstall")
+    ] {
+        try check(command.rawValue != legacyName && RecognizeMeIPC.Command(received: legacyName) == command
+                  && RecognizeMeIPC.Command(received: command.rawValue) == command, "Mutation needs a completion-aware reply")
+    }
 
     // Verify HTTPS URL validation rejects non-HTTPS schemes.
     try check(SettingsViewModel.validatedHTTPSURL(from: "https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness") != nil, "Valid HTTPS URL must pass")
@@ -339,6 +349,9 @@ private func testD2CrossHostInstantSync() throws {
         hosts.allSatisfy { $0.residentControlAccess == nil && $0.controlPermissionNotice != nil }
     }, "A stopped agent's last full grant cannot be displayed as current")
 
+    try check(hosts.allSatisfy { !$0.cameraAuthorized && !$0.accessibilityTrusted && !$0.isLoginItemEnabled },
+              "A stopped resident cannot attest to live permissions or login item state")
+
     var unreadable = snapshot
     unreadable.readinessState = "vaultUnavailable"
     unreadable.startupPolicyState = "ready"
@@ -366,7 +379,53 @@ private func testD2CrossHostInstantSync() throws {
         }
     }
 
+    for count in 2...8 {
+        var malformed = snapshot
+        malformed.enrolledFaces = Array(repeating: snapshot.enrolledFaces[0], count: count)
+        let encoded = try JSONEncoder().encode(malformed)
+        try check((try? JSONDecoder().decode(RecognizeMeAgentStatusSnapshot.self, from: encoded)) == nil,
+                  "Duplicate face IDs must be rejected before reaching either host")
+    }
+    try FileManager.default.createDirectory(at: vaultURL, withIntermediateDirectories: true)
+    for name in ["template_bad.enc", "template_\(faceID)_confirmed_dynamic.enc", "template_\(faceID)_inferred_dynamic.enc"] {
+        let artifact = vaultURL.appendingPathComponent(name)
+        try Data([0]).write(to: artifact)
+        try check(RecognizeMeSettingsStore.probeOfflineVaultSummary(vaultDirectoryURL: vaultURL).isUnavailable,
+                  "Malformed or orphaned artifacts cannot look like an empty vault")
+        try FileManager.default.removeItem(at: artifact)
+    }
     print("[PASS] D2: Instant bidirectional Host A <-> Host B settings sync and shared status propagation verified.")
+}
+
+/// Exercise the actual principal class and SwiftUI form through offscreen AppKit hosting.
+@MainActor
+private func testPreferencePaneVisibility() throws {
+    _ = NSApplication.shared
+    let pane = RecognizeMePrefPane(bundle: .main)
+    let view = pane.loadMainView()
+    let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { pane.willUnselect(); pane.didUnselect(); window.close() }
+    func hasVisibleDocument(_ view: NSView) -> Bool {
+        guard !view.isHidden else { return false }
+        if let scroll = view as? NSScrollView, let doc = scroll.documentView,
+           doc.bounds.width > 0, doc.bounds.height >= 200, !doc.isHidden { return true }
+        return view.subviews.contains(where: hasVisibleDocument)
+    }
+    for width: CGFloat in [500, 508, 582, 500] {
+        pane.willSelect()
+        pane.didUnselect()  // delayed callback from the previous selection
+        let root = pane.loadMainView()
+        window.contentView = root
+        window.setContentSize(NSSize(width: width, height: root.intrinsicContentSize.height))
+        root.layoutSubtreeIfNeeded()
+        try check(root === view && root.bounds.width > 0 && root.bounds.height >= 420 && hasVisibleDocument(root),
+                  "The preference pane must keep its hosted form on reselection at width \(width)")
+        window.contentView = nil
+        pane.willUnselect()
+        pane.didUnselect()
+    }
+    print("[PASS] Preference pane keeps a visible form through detach, resize and delayed deselection.")
 }
 
 // MARK: - D3: Detached Uninstall Script Completeness & Safety
@@ -528,6 +587,7 @@ struct VerifyDualHostMain {
             try testD1PeerVerifierPolicy()
             try testD2CrossHostInstantSync()
             try testD3UninstallScriptCompleteness()
+            try testPreferencePaneVisibility()
             print("\nALL DUAL-HOST SWIFT VERIFICATION CHECKS PASSED (D1-D3).")
         } catch {
             fputs("FAIL: \(error)\n", stderr)

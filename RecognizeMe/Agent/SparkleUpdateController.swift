@@ -295,6 +295,19 @@ nonisolated enum SparkleManualCheckOutcome: Equatable, Sendable {
     case queuedDuringActiveSession
     case deferredWhileLocked
     case failed
+
+    static func disposition(locked: Bool, canCheck: Bool) -> Self {
+        if locked { return .deferredWhileLocked }
+        return canCheck ? .dispatched : .queuedDuringActiveSession
+    }
+
+    var reply: RecognizeMeIPCServerReply {
+        switch self {
+        case .dispatched: .ok
+        case .queuedDuringActiveSession: .busy
+        case .deferredWhileLocked, .failed: .err
+        }
+    }
 }
 
 // MARK: - Sparkle 2 Updater Controller (MainActor, Standard Sparkle UI)
@@ -438,18 +451,18 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
         }
         guard let controller = updaterController else { return .failed }
 
-        if isScreenLockedProvider() {
+        let updater = controller.updater
+        let disposition = SparkleManualCheckOutcome.disposition(locked: isScreenLockedProvider(), canCheck: updater.canCheckForUpdates)
+        switch disposition {
+        case .deferredWhileLocked:
             pendingDeferredReminderOnUnlock = true
             recordAudit(
                 event: "check_deferred_screen_locked",
                 outcome: "deferred",
                 detail: "user_initiated_deferred_until_unlock"
             )
-            return .deferredWhileLocked
-        }
-
-        let updater = controller.updater
-        if !updater.canCheckForUpdates && updater.sessionInProgress {
+            return disposition
+        case .queuedDuringActiveSession:
             // A silent background check, download, or schedule probe is already in progress;
             // queue the manual check and wake up as soon as the cycle ends or `canCheckForUpdates`
             // returns to `true`.
@@ -460,7 +473,9 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
                 outcome: "info",
                 detail: "waiting_for_active_background_session"
             )
-            return .queuedDuringActiveSession
+            return disposition
+        case .dispatched: break
+        case .failed: return .failed
         }
 
         pendingDeferredCheckOnUnlock = false
@@ -491,7 +506,7 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
 
     private func observeCanCheckForUpdatesIfNeeded(for updater: SPUUpdater) {
         guard canCheckForUpdatesObservation == nil else { return }
-        canCheckForUpdatesObservation = updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, change in
+        canCheckForUpdatesObservation = updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, change in
             guard change.newValue == true else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.pendingManualCheckAfterActiveSession else { return }

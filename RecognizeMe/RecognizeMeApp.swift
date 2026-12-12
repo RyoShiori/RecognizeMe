@@ -493,43 +493,16 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func handleAuthenticatedIPCEnvelope(_ envelope: RecognizeMeIPCEnvelope) async -> RecognizeMeIPCServerReply {
-        let raw = envelope.command
-        let enabledFlag = envelope.extra["enabled"] == "1"
+        guard let cmd = RecognizeMeIPC.Command(received: envelope.command), let agent else { return .err }
         let rawUserID = envelope.extra["userID"]
-        let rawRole = envelope.extra["role"]
-        let source = CameraPermissionRequestSource(untrusted: envelope.extra["source"])
-        let deniedAction: CameraPermissionDeniedAction = (envelope.extra["openSettingsIfDenied"] == "1")
-            ? .openSystemSettings
-            : .openSetupWindow
-        return await handleIPCCommand(
-            raw,
-            enabledFlag: enabledFlag,
-            rawUserID: rawUserID,
-            rawRole: rawRole,
-            source: source,
-            deniedAction: deniedAction
-        )
-    }
-
-    private func handleIPCCommand(
-        _ raw: String,
-        enabledFlag: Bool,
-        rawUserID: String? = nil,
-        rawRole: String? = nil,
-        source: CameraPermissionRequestSource = .ipc,
-        deniedAction: CameraPermissionDeniedAction = .openSetupWindow
-    ) async -> RecognizeMeIPCServerReply {
-        // A settings host left open across an upgrade still receives the same password challenge.
-        let command = raw == "resetLockout" ? .resetLockout : RecognizeMeIPC.Command(rawValue: raw)
-        guard let cmd = command, let agent else { return .err }
         switch cmd {
         case .openSetup:
             openSetupWindowForCurrentReadiness()
 
         case .requestCameraAccess:
             handleRequestCameraAccess(
-                source: source,
-                deniedAction: deniedAction
+                source: CameraPermissionRequestSource(untrusted: envelope.extra["source"]),
+                deniedAction: envelope.extra["openSettingsIfDenied"] == "1" ? .openSystemSettings : .openSetupWindow
             )
 
         case .openPasscodeSetup:
@@ -537,7 +510,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         case .openReenroll:
             if let rawUserID, let uid = UUID(uuidString: rawUserID) {
-                let role = rawRole.flatMap(EnrolledFaceRole.init(rawValue:)) ?? .primary
+                let role = envelope.extra["role"].flatMap(EnrolledFaceRole.init(rawValue:)) ?? .primary
                 openTargetedEnrollmentWindow(target: .replace(userID: uid, role: role))
             } else {
                 openTargetedEnrollmentWindow(target: nil)
@@ -547,50 +520,42 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             openAddAlternateFaceWindow()
 
         case .deleteTemplate:
-            if let rawUserID, let uid = UUID(uuidString: rawUserID) {
-                Task { await agent.removeEnrolledTemplate(userID: uid) }
-            }
+            guard let rawUserID, let id = UUID(uuidString: rawUserID) else { return .err }
+            return await agent.removeEnrolledTemplate(userID: id) ? .ok : .err
 
         case .revokeExternalCameraApproval:
             return await agent.revokeExternalCameraApproval() ? .ok : .err
 
         case .rollbackEvolution:
-            if let rawUserID, let uid = UUID(uuidString: rawUserID) {
-                Task { await agent.rollbackEvolvedTemplateToOriginal(userID: uid) }
-            } else {
-                Task { await agent.rollbackAllEvolvedTemplatesToOriginal() }
-            }
+            let id = rawUserID.flatMap(UUID.init(uuidString:))
+            guard rawUserID == nil || id != nil else { return .err }
+            return await agent.resetDynamicObservations(for: id) ? .ok : .err
 
         case .clearEscrowSecret:
-            Task { await agent.clearEscrowedPasscode() }
+            return await agent.clearEscrowedPasscode() ? .ok : .err
 
         case .resetLockout:
             return await agent.resetLockout()
 
         case .setLoginItem:
-            agent.permissions.setLoginItemEnabled(enabledFlag)
-            Task { await agent.refreshReadinessState() }
+            guard let value = envelope.extra["enabled"], value == "1" || value == "0" else { return .err }
+            let saved = agent.permissions.setLoginItemEnabled(value == "1")
+            await agent.refreshReadinessState(forcePublish: true)
+            return saved ? .ok : .err
 
         case .refreshStatus:
             await agent.refreshReadinessState(forcePublish: true, retryUnavailable: true)
 
         case .checkForUpdates:
             guard let updater = sparkleUpdater else { return .err }
-            switch updater.checkForUpdatesFromUser() {
-            case .dispatched:
-                return .ok
-            case .queuedDuringActiveSession:
-                return .busy
-            case .deferredWhileLocked, .failed:
-                return .err
-            }
+            return updater.checkForUpdatesFromUser().reply
 
         case .exportDiagnosticLogs:
             presentDiagnosticExportSavePanel()
 
         case .prepareUninstall:
             setupWindow?.close()
-            await agent.prepareForUninstall()
+            guard await agent.prepareForUninstall() else { return .err }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.commandServer.stop()
                 NSApp.terminate(nil)
@@ -1268,19 +1233,10 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func runPrepareUninstallCLIAndExit() {
         terminateCompetingInstances()
         Task { @MainActor in
-            let perms = AgentSystemPermissions()
-            perms.setLoginItemEnabled(false)
-            let runtime = RecognitionPipelineRuntime()
-            let ids = await runtime.adjudicator.enrolledUserIDs()
-            for id in ids {
-                await runtime.adjudicator.removeEnrolledTemplate(userID: id)
-            }
-            await runtime.adjudicator.clearEscrowedSecret()
-            await runtime.adjudicator.clearPersistedLockoutState()
-            RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
-            try? FileManager.default.removeItem(at: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL)
-            fflush(stdout)
-            exit(0)
+            let prepared = await LockScreenUnlockAgent.prepareForUninstall(
+                permissions: AgentSystemPermissions(), adjudicator: UnlockAdjudicator()
+            )
+            exit(prepared ? 0 : 1)
         }
     }
 

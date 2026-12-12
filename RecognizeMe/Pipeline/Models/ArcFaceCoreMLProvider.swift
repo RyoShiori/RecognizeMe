@@ -96,7 +96,7 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
             throw FacePrintProviderError.predictionFailed("Missing output tensor '\(embeddingFeatureName)'.")
         }
 
-        let rawEmbedding = Self.readFloatArray(embArray)
+        let rawEmbedding = CoreMLMultiArrayBuffer.readFloatArray(embArray)
         guard rawEmbedding.count == FacePrintOutput.embeddingDimension else {
             throw FacePrintProviderError.invalidEmbeddingDimension(
                 expected: FacePrintOutput.embeddingDimension,
@@ -125,7 +125,4 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
         )
     }
 
-    static func readFloatArray(_ array: MLMultiArray) -> [Float] {
-        CoreMLMultiArrayBuffer.readFloatArray(array)
-    }
 }

@@ -46,7 +46,7 @@ private actor MockUnlockAdjudicator: UnlockAdjudicating {
     func counters() async -> AdjudicatorCounters { AdjudicatorCounters() }
     func enrolledUserIDs() async -> [UUID] { [] }
     func storeEscrowedSecret(_ secretData: Data, label: String) async throws {}
-    func clearEscrowedSecret() async {}
+    func clearEscrowedSecret() async -> Bool { true }
     func registerEnrolledTemplate(
         userID: UUID,
         samples: [EnrollmentFeatureSample],
@@ -54,7 +54,7 @@ private actor MockUnlockAdjudicator: UnlockAdjudicating {
         usedFewerAngles: Bool,
         faceRole: EnrolledFaceRole
     ) async throws -> UUID { userID }
-    func removeEnrolledTemplate(userID: UUID) async {}
+    func removeEnrolledTemplate(userID: UUID) async -> Bool { true }
     func beginAuthenticationOperation(operationID: UUID) async throws {}
     func submitProbeFrame(_ frame: AdjudicationProbeFrame) async throws -> AdjudicationFrameResponse {
         AdjudicationFrameResponse(
@@ -564,7 +564,7 @@ private struct UnlockGateVerificationRunner {
             )
             let secretString = "P@ssw0rd!9"
             try? testVault.storeSecret(Data(secretString.utf8), label: "RecognizeMe Ephemeral Test")
-            defer { testVault.clearSecret() }
+            defer { try? testVault.clearSecret() }
 
             guard testVault.hasSecret() else {
                 check("T9 Ephemeral Keychain Setup", false, "Could not store ephemeral test secret in Keychain")
@@ -984,6 +984,29 @@ private struct UnlockGateVerificationRunner {
             )
         }
 
+        do {
+            for side in [2, 3, 7] {
+                let pixels = (0..<(side * side)).map { UInt8(truncatingIfNeeded: $0 * 71) }
+                for dtype in [MLMultiArrayDataType.float32, .float16, .double, .int32] {
+                    for (row, col) in [(side, 1), (side + 3, 1), (1, side + 1)] {
+                        var storage = [UInt64](repeating: 0, count: side * (row + col))
+                        let exact = try storage.withUnsafeMutableBytes { bytes in
+                            let array = try MLMultiArray(dataPointer: bytes.baseAddress!, shape: [1, 1, NSNumber(value: side), NSNumber(value: side)],
+                                                         dataType: dtype, strides: [1, 1, NSNumber(value: row), NSNumber(value: col)], deallocator: nil)
+                            try CoreMLMultiArrayBuffer.fillGrayscaleInputArray(array, pixels: pixels, sideLength: side)
+                            let indexed = pixels.indices.map {
+                                array[[0, 0, NSNumber(value: $0 / side), NSNumber(value: $0 % side)]].floatValue
+                            }
+                            return indexed == pixels.map(Float.init) && CoreMLMultiArrayBuffer.readFloatArray(array) == indexed
+                        }
+                        check("Tensor \(side)x\(side) type=\(dtype.rawValue) strides=\(row),\(col)", exact)
+                    }
+                }
+            }
+        } catch {
+            check("Tensor layout fixtures", false, String(describing: error))
+        }
+
         // -------------------------------------------------------------------------
         // T14: BUG-01 / BUG-03 / BUG-04 Regression Suite
         // -------------------------------------------------------------------------
@@ -1027,7 +1050,7 @@ private struct UnlockGateVerificationRunner {
                 keychainBackend: InMemoryKeychainBackend()
             )
             try? eVault.storeSecret(Data("secret".utf8), label: "Test")
-            defer { eVault.clearSecret() }
+            defer { try? eVault.clearSecret() }
 
             let lutURL = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent()
@@ -3737,6 +3760,28 @@ private struct UnlockGateVerificationRunner {
                     "farTooFar=\(snapAfterFar.tooFar) firstFace=\(snapAfterFar.firstFace) fpFar=\(fpAfterFar) padFar=\(padAfterFar) noMatch=\(countersAfterFar.totalNoMatch) tinySkipped=\(tinyRes == nil && fpAfterTiny == 0) anyUnlock=\(unlockedAfterAnySwitch) midIgnored=\(midIgnored) closeUnlock=\(closeUnlocked)"
                 )
 
+                // Vary every supported distance preset and the span across its excluded interval.
+                for preset in UnlockDistancePreset.allCases {
+                    let fp = ScriptedFacePrintProvider(fallback: baseVec)
+                    let pad = CountingLiveAntiSpoofProvider()
+                    let session = AuthenticationSession(provider: fp, adjudicator: proxAdj,
+                        antiSpoofingEvaluator: AntiSpoofingEvaluator(modelProvider: pad, auditLogURL: proxAuditURL),
+                        minFaceSpanRatio: preset.minFaceSpanRatio)
+                    let before = await proxAdj.counters()
+                    var ignored = await session.start { _ in }
+                    for i in 1...24 {
+                        let span = max(60.0 / 720, preset.minFaceSpanRatio) * Double(i) / 25
+                        let reply = await session.submitFrame(frame720, timestamp: 100 + Double(i) / 8,
+                                                              precomputedObservation: makeObs(spanRatio: span),
+                                                              precomputedCaptureQuality: 0.85)
+                        ignored = ignored && reply == nil
+                    }
+                    await session.cancel()
+                    let after = await proxAdj.counters()
+                    check("Far-face sequences preserve the failure budget for \(preset.rawValue)",
+                          ignored && fp.callCount == 0 && pad.callCount == 0 && after.totalNoMatch == before.totalNoMatch)
+                }
+
                 // T30a: Stale partial quorum recycling (> 1.5 s gap drops stale imposter frame cleanly).
                 var imposterVec = [Float](repeating: 0, count: FacePrintOutput.embeddingDimension)
                 imposterVec[1] = 1.0
@@ -4299,6 +4344,9 @@ private struct UnlockGateVerificationRunner {
             let blocked: Bool
             do { try await adjudicator.beginAuthenticationOperation(operationID: UUID()); blocked = false }
             catch { blocked = true }
+            let deleted = await adjudicator.removeEnrolledTemplate(userID: userID)
+            let preserved = try Data(contentsOf: url) == Data([0])
+            check("An unreadable vault refuses a new deletion", !deleted && preserved)
             try original.write(to: url, options: .atomic)
             let stillCached = await adjudicator.syncState()
             await agent.refreshReadinessState(retryUnavailable: true)
@@ -4330,8 +4378,105 @@ private struct UnlockGateVerificationRunner {
             check("T34b vault fixture", false, String(describing: error))
         }
 
+        do {
+            // A failed reset must preserve the durable counter. A successful reset clears it.
+            for confirmed in [false, true] {
+                for migrationOK in [false, true] {
+                    for writeOK in [false, true] {
+                        backend.failDPUpsert = false
+                        try store.save(PersistedLockoutState(consecutiveFailures: 5, lockoutReason: .consecutiveFailures))
+                        passwordConfirmation = { confirmed }
+                        migration.withLock { $0 = migrationOK ? .alreadyCompleted : .failed(failedItemCount: 1) }
+                        backend.failDPUpsert = !writeOK
+                        let agent = makeAgent(timeout: 0)
+                        agent.start()
+                        await agent.waitForStartupReady()
+                        let reply = await agent.resetLockout()
+                        let success = confirmed && migrationOK && writeOK
+                        let state = try store.load()
+                        check("Reset confirmation=\(confirmed) migration=\(migrationOK) writable=\(writeOK)",
+                              (reply == .ok) == success && state?.consecutiveFailures == (success ? 0 : 5)
+                                  && (migrationOK || !agent.sessionMonitor.isMonitoring))
+                        agent.stop()
+                    }
+                }
+            }
+            backend.failDPUpsert = false
+            let url = templateVault.staticTemplateFileURL(for: userID)
+            let original = try Data(contentsOf: url)
+            defer { try? original.write(to: url, options: .atomic) }
+            for size in [0, 1, 12, original.count / 2, original.count - 1] {
+                try original.prefix(size).write(to: url, options: .atomic)
+                do {
+                    _ = try templateVault.loadAllUserRecords()
+                    check("Truncated vault must report failure for size \(size)", false)
+                } catch {
+                    check("Truncated vault reports its category for size \(size)", error.recordCount == 1
+                          && error.path == "Vault/template_*_static.enc")
+                }
+            }
+        } catch {
+            check("Generated recovery fixtures", false, String(describing: error))
+        }
+
+        do {
+            let manifest = dir.appendingPathComponent("fixture-manifest.json")
+            let calibrated = AntiSpoofModelManifest.defaultDeploymentThreshold
+            for port in ["log_cosine", "liveness_score"] {
+                for value in [calibrated.nextDown, calibrated, calibrated.nextUp] where port != "log_cosine" || value != calibrated {
+                    let json: [String: Any] = ["schemaVersion": 1, "modelName": "fixture", "modelVersion": "1",
+                        "artifact": "fixture", "sha256": "fixture", "deploymentThreshold": ["port": port, "threshold": value]]
+                    try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+                    var rejectedManifest = false
+                    do { _ = try AntiSpoofCoreMLProvider(manifestURL: manifest, auditLogURL: logURL) }
+                    catch AntiSpoofProviderError.manifestMissingOrInvalid { rejectedManifest = true }
+                    check("PAD port and threshold are pinned \(port) \(value)", rejectedManifest)
+                }
+            }
+        } catch {
+            check("PAD calibration fixture", false, String(describing: error))
+        }
+
         RecognizeMeJSONLLogger.flush()
         let events = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+        do {
+            for dpFault in [false, true] {
+                for legacyFault in [false, true] {
+                    let keys = InMemoryKeychainBackend()
+                    let vault = TemplateVault(vaultDirectoryURL: dir.appendingPathComponent(UUID().uuidString),
+                                              keyStore: KeychainEnrollmentKeyStore(backend: keys))
+                    let store = UnlockAdjudicator(templateVault: vault, escrowVault: EscrowSecretVault(keychainBackend: keys),
+                                                  calibrator: calibrator, persistLockoutState: false)
+                    let vector = [Float](repeating: 0.5, count: FacePrintOutput.embeddingDimension)
+                    let sample = EnrollmentFeatureSample(direction: .center, embedding: vector, rawQualityScore: 1,
+                                                         captureQuality: 1, detectionConfidence: 1)
+                    _ = try await store.registerEnrolledTemplate(userID: userID, samples: [sample],
+                                                                  providerID: "fixture", usedFewerAngles: true)
+                    try await store.storeEscrowedSecret(Data([1]))
+                    keys.failDPDelete = dpFault
+                    keys.failLegacyDelete = legacyFault
+                    let expected = !dpFault && !legacyFault
+                    let face = await store.removeEnrolledTemplate(userID: userID)
+                    let secret = await store.clearEscrowedSecret()
+                    keys.failDPDelete = false
+                    keys.failLegacyDelete = false
+                    let retryFace = await store.removeEnrolledTemplate(userID: userID)
+                    let retrySecret = await store.clearEscrowedSecret()
+                    let remaining = try vault.loadAllUserRecords()
+                    let items = keys.snapshot()
+                    check("Vault deletion and retry DP fault=\(dpFault) legacy fault=\(legacyFault)",
+                          face == expected && secret == expected && retryFace && retrySecret &&
+                          remaining.isEmpty && items.dpItems.isEmpty && items.legacyItems.isEmpty)
+                }
+            }
+        } catch {
+            check("Vault deletion fixtures", false, String(describing: error))
+        }
+        let listenerEvents = events.split(separator: "\n").compactMap { line in
+            try? JSONDecoder().decode(AgentTelemetryEvent.self, from: Data(line.utf8))
+        }.filter { $0.event == "listeners_ready" }
+        check("Listener readiness records a monotonic startup duration", !listenerEvents.isEmpty &&
+              listenerEvents.allSatisfy { ($0.startupToListenersMs ?? -1) >= 0 && $0.elapsedSinceLockMs == nil })
         check("T35 diagnostic events identify each failed recovery stage",
               ["lockout_engaged", "reset_attempted", "result=reset.password", "result=reset.startup",
                "result=reset.keychain", "lockout_write_failed", "vault_load_failed", "vault_load_recovered",
@@ -4342,6 +4487,19 @@ private struct UnlockGateVerificationRunner {
 @main
 struct VerifyUnlockGateMain {
     static func main() async {
+        if CommandLine.arguments.dropFirst().first == "--benchmark" {
+            guard CommandLine.arguments.count == 3 else {
+                fputs("Usage: --benchmark <Release RecognizeMe.app>\n", stderr)
+                exit(2)
+            }
+            do {
+                try await benchmarkPipeline(appURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+            } catch {
+                fputs("Benchmark failed: \(error)\n", stderr)
+                exit(1)
+            }
+            return
+        }
         var runner = UnlockGateVerificationRunner()
         let code = await runner.runAll()
         exit(code)

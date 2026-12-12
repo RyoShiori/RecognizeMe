@@ -304,6 +304,13 @@ private nonisolated func testT4IPCCommand() throws {
 
 @MainActor
 private func testT5ControllerDelegateAuditing(tempDir: URL) throws {
+    for locked in [false, true] {
+        for canCheck in [false, true] {
+            let outcome = SparkleManualCheckOutcome.disposition(locked: locked, canCheck: canCheck)
+            let expected: RecognizeMeIPCServerReply = locked ? .err : (canCheck ? .ok : .busy)
+            try check(outcome.reply == expected, "A manual check must defer, dispatch or queue and report the same result")
+        }
+    }
     let auditURL = tempDir.appendingPathComponent("update-audit-t5.jsonl")
     let isLocked = Mutex(true)
     var mirroredEvents: [(String, String)] = []

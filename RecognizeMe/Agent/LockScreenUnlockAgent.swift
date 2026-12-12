@@ -122,12 +122,14 @@ nonisolated struct AgentTelemetryEvent: Codable, Equatable, Sendable, Identifiab
     let event: String
     let detail: String
     let elapsedSinceLockMs: Double?
+    let startupToListenersMs: Double?
 
     init(
         phase: AgentUnlockPhase,
         event: String,
         detail: String,
-        elapsedSinceLockMs: Double? = nil
+        elapsedSinceLockMs: Double? = nil,
+        startupToListenersMs: Double? = nil
     ) {
         let now = Date()
         self.id = UUID()
@@ -138,6 +140,7 @@ nonisolated struct AgentTelemetryEvent: Codable, Equatable, Sendable, Identifiab
         self.event = event
         self.detail = detail
         self.elapsedSinceLockMs = elapsedSinceLockMs
+        self.startupToListenersMs = startupToListenersMs
     }
 }
 
@@ -327,6 +330,7 @@ final class LockScreenUnlockAgent {
 
     func start() {
         guard !isRunning else { return }
+        let startedAt = CACurrentMediaTime()
         isRunning = true
         lifecycleGeneration &+= 1
         startupPolicyState = .uninitialized
@@ -348,10 +352,10 @@ final class LockScreenUnlockAgent {
             detail: "spaceLevel=\(configuration.spaceAbsoluteLevel) activeSpace=\(activeSpaceID.map(String.init) ?? "nil") staleFound=\(staleCount) reclaimed=\(reclaimed) maxFailures=\(configuration.maxFailedAttempts) reauthTimeout=\(Int(configuration.reauthTimeoutSeconds))s"
         )
 
-        startPolicyInitialization()
+        startPolicyInitialization(startedAt: startedAt)
     }
 
-    private func startPolicyInitialization() {
+    private func startPolicyInitialization(startedAt: CFTimeInterval = CACurrentMediaTime()) {
         let generation = lifecycleGeneration
         // Apply runtime policy BEFORE enabling lock-screen / sleep-wake listeners so no unlock
         //    judgment can ever race against an uninitialized policy window. Explicit one-time
@@ -446,6 +450,8 @@ final class LockScreenUnlockAgent {
             // Start three-channel lock-screen / screensaver monitor strictly after policy is ready.
             self.previousLockPresented = false
             self.sessionMonitor.start()
+            self.recordEvent(event: "listeners_ready", detail: "policy_ready",
+                             startupToListenersMs: (CACurrentMediaTime() - startedAt) * 1000)
 
             // Startup TTL cleaner pass (plus daily periodic sweep below).
             _ = await self.pipelineRuntime.adjudicator.purgeExpiredDynamicObservations()
@@ -657,16 +663,30 @@ final class LockScreenUnlockAgent {
     ///   Step 1: Stop lock-screen agent & unregister `SMAppService.mainApp` Login Item.
     ///   Step 4 (app-owned Keychain items): Clear Keychain escrow + template vault keys cleanly
     ///           while `RecognizeMe.app` still holds Keychain ACL ownership.
-    func prepareForUninstall() async {
-        cancelActiveLockCycle(dismissIsland: false)
-        islandController.hideSilently()
-        permissions.setLoginItemEnabled(false)
-        await clearAllEnrolledTemplates()
-        await clearEscrowedPasscode()
-        await pipelineRuntime.adjudicator.clearPersistedLockoutState()
-        RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
-        try? FileManager.default.removeItem(at: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL)
+    func prepareForUninstall() async -> Bool {
         stop()
+        return await Self.prepareForUninstall(permissions: permissions, adjudicator: pipelineRuntime.adjudicator)
+    }
+
+    static func prepareForUninstall(permissions: AgentSystemPermissions, adjudicator: UnlockAdjudicator) async -> Bool {
+        let loginItemState = await Task.detached { AgentSystemPermissions.currentLoginItemState() }.value
+        if loginItemState == .enabled || loginItemState == .requiresApproval {
+            guard permissions.setLoginItemEnabled(false) else { return false }
+        }
+        for id in await adjudicator.enrolledUserIDs() {
+            guard await adjudicator.removeEnrolledTemplate(userID: id) else { return false }
+        }
+        guard await adjudicator.clearEscrowedSecret(), await adjudicator.clearPersistedLockoutState() else { return false }
+        do {
+            try RecognizeMeKeychainItemStore.purgeAllRecognizeMeServices()
+            do {
+                try FileManager.default.removeItem(at: RecognizeMeSharedPaths.keychainLegacyMigrationMarkerFileURL)
+            } catch CocoaError.fileNoSuchFile {}
+            return true
+        } catch {
+            Self.logger.error("Uninstall preparation failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     /// Records the finalized bundle version in-memory after one-shot install/upgrade finalization persists it.
@@ -842,30 +862,31 @@ final class LockScreenUnlockAgent {
         await refreshReadinessState()
     }
 
-    func clearEscrowedPasscode() async {
-        await pipelineRuntime.adjudicator.clearEscrowedSecret()
+    @discardableResult
+    func clearEscrowedPasscode() async -> Bool {
+        guard await pipelineRuntime.adjudicator.clearEscrowedSecret() else {
+            await refreshReadinessState(forcePublish: true)
+            return false
+        }
         recordEvent(event: "escrow_secret_cleared", detail: "keychain_deleted")
         await refreshReadinessState()
+        return true
     }
 
-    func removeEnrolledTemplate(userID: UUID) async {
-        guard startupPolicyState.isReady, vaultLoadFailure == nil else { return }
-        await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: userID)
+    func removeEnrolledTemplate(userID: UUID) async -> Bool {
+        guard startupPolicyState.isReady else { return false }
+        guard await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: userID) else {
+            await refreshReadinessState(forcePublish: true)
+            return false
+        }
         recordEvent(event: "template_removed", detail: "userID=\(userID.uuidString.prefix(8))")
-        if await pipelineRuntime.adjudicator.enrolledUserIDs().isEmpty {
-            await revokeExternalCameraApprovalAfterTemplateRemoval()
+        let remaining = await pipelineRuntime.adjudicator.readinessSummary()
+        var removed = remaining.vaultLoadFailure == nil
+        if removed && remaining.enrolledUserCount == 0 {
+            removed = await revokeExternalCameraApprovalAfterTemplateRemoval()
         }
         await refreshReadinessState(forcePublish: true)
-    }
-
-    func clearAllEnrolledTemplates() async {
-        let ids = await pipelineRuntime.adjudicator.enrolledUserIDs()
-        for id in ids {
-            await pipelineRuntime.adjudicator.removeEnrolledTemplate(userID: id)
-        }
-        await revokeExternalCameraApprovalAfterTemplateRemoval()
-        recordEvent(event: "templates_cleared", detail: "removedCount=\(ids.count)")
-        await refreshReadinessState(forcePublish: true)
+        return removed
     }
 
     private func performExternalCameraApprovalRevocation() async -> (revokedDetail: String, error: Error?) {
@@ -933,7 +954,8 @@ final class LockScreenUnlockAgent {
         return true
     }
 
-    private func revokeExternalCameraApprovalAfterTemplateRemoval() async {
+    @discardableResult
+    private func revokeExternalCameraApprovalAfterTemplateRemoval() async -> Bool {
         let (revokedDetail, revocationError) = await performExternalCameraApprovalRevocation()
         if let error = revocationError {
             recordEvent(
@@ -957,6 +979,7 @@ final class LockScreenUnlockAgent {
         } else {
             cameraFeed.stop()
         }
+        return revocationError == nil
     }
 
     func resetLockout() async -> RecognizeMeIPCServerReply {
@@ -993,21 +1016,22 @@ final class LockScreenUnlockAgent {
         return finish(.ok)
     }
 
-    /// One-click `resetDynamic`: wipes `confirmedDynamic` and `inferredDynamic` observations for a user,
-    /// strictly NEVER touching the read-only `static` enrollment template.
-    func rollbackEvolvedTemplateToOriginal(userID: UUID) async {
-        _ = try? await pipelineRuntime.adjudicator.resetDynamicObservations(userID: userID)
-        await refreshReadinessState(forcePublish: true)
-    }
-
-    /// One-click `resetDynamic`: wipes `confirmedDynamic` and `inferredDynamic` observations for all users,
-    /// strictly NEVER touching read-only `static` enrollment templates.
-    func rollbackAllEvolvedTemplatesToOriginal() async {
-        let userIDs = await pipelineRuntime.adjudicator.enrolledUserIDs()
-        for uid in userIDs {
-            _ = try? await pipelineRuntime.adjudicator.resetDynamicObservations(userID: uid)
+    func resetDynamicObservations(for userID: UUID?) async -> Bool {
+        guard startupPolicyState.isReady else { return false }
+        let summary = await pipelineRuntime.adjudicator.readinessSummary()
+        guard summary.vaultLoadFailure == nil else { return false }
+        let ids = userID.map { [$0] } ?? summary.evolutionStatuses.map(\.userID)
+        do {
+            for id in ids {
+                _ = try await pipelineRuntime.adjudicator.resetDynamicObservations(userID: id)
+            }
+        } catch {
+            recordEvent(event: "dynamic_reset_failed", detail: String(describing: error))
+            await refreshReadinessState(forcePublish: true)
+            return false
         }
         await refreshReadinessState(forcePublish: true)
+        return true
     }
 
     // MARK: - Lock-Screen / Screensaver Transition Handling
@@ -2827,14 +2851,16 @@ final class LockScreenUnlockAgent {
         event: String,
         detail: String,
         includeLockElapsed: Bool = false,
-        elapsedOverrideMs: Double? = nil
+        elapsedOverrideMs: Double? = nil,
+        startupToListenersMs: Double? = nil
     ) {
         let elapsed = elapsedOverrideMs ?? (includeLockElapsed ? elapsedMillisecondsSinceLock() : nil)
         let entry = AgentTelemetryEvent(
             phase: phase,
             event: event,
             detail: detail,
-            elapsedSinceLockMs: elapsed
+            elapsedSinceLockMs: elapsed,
+            startupToListenersMs: startupToListenersMs
         )
 
         let elapsedText = elapsed.map { String(format: " elapsedMs=%.1f", $0) } ?? ""

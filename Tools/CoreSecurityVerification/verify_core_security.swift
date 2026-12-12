@@ -161,6 +161,22 @@ private nonisolated final class MutableSessionLockBox: @unchecked Sendable {
 private func testS1bSessionMonitorNonImmediateGracePeriod() throws {
     // 1. Pure `evaluateSessionLocked` truth table.
     let t0: TimeInterval = 1_700_000_000.90
+    for rawLocked in [false, true] {
+        for confirmed in [false, true] {
+            for slack: Double in [0, 0.125, 1] {
+                for delta: Double in [-2, -0.001, 0, 0.001, 2, 300] {
+                    let deadline = t0 + delta
+                    let state = CGSessionLockState(rawScreenIsLocked: rawLocked, screenLockedTimeEpoch: deadline)
+                    let outcome = LockScreenSessionMonitor.evaluateSessionLock(state: state, nowEpoch: t0,
+                        confirmedLockUIShowing: { confirmed }, graceBoundarySlackSeconds: slack)
+                    let expectedLock = rawLocked && (confirmed || t0 >= deadline + slack)
+                    try check(outcome.isLocked == expectedLock, "Grace boundary mismatch")
+                    try check((outcome.graceLockTimeEpoch != nil) == (rawLocked && !expectedLock),
+                              "Grace cannot activate a lock presentation")
+                }
+            }
+        }
+    }
     try check(
         !LockScreenSessionMonitor.evaluateSessionLocked(
             state: .unlocked,
@@ -1248,6 +1264,30 @@ private func testS3EnrollmentCameraSelectionFlow() async throws {
 }
 
 private nonisolated func testS5ExternalCameraKeychainStoreAndIPC() async throws {
+    // Generate every combination of backend availability and delete faults.
+    for legacyOnly in [false, true] {
+        for dpFailure in [false, true] {
+            for legacyFailure in [false, true] {
+                let backend = InMemoryKeychainBackend()
+                backend.simulateMissingEntitlement = legacyOnly
+                backend.failDPDelete = dpFailure
+                backend.failLegacyDelete = legacyFailure
+                let store = RecognizeMeKeychainItemStore(service: "fixture", account: "test", backend: backend)
+                for dp in [false, true] where !dp || !legacyOnly {
+                    backend.seed(service: "fixture", account: "test", data: Data([1]), label: "fixture", dataProtection: dp)
+                }
+                let succeeded = (try? store.deleteIfPresent()) != nil
+                try check(succeeded == (!legacyFailure && (legacyOnly || !dpFailure)), "Delete acknowledged a partial result")
+                backend.failDPDelete = false
+                backend.failLegacyDelete = false
+                try store.deleteIfPresent()
+                try store.deleteIfPresent()
+                let remaining = backend.snapshot()
+                try check(remaining.dpItems.isEmpty && remaining.legacyItems.isEmpty, "Retry must remove both copies")
+            }
+        }
+    }
+
     // 1. Mock Keychain store CRUD, error propagation, and Data Protection fallback (ZERO real Keychain touches).
     let mockBackend = InMemoryKeychainBackend()
     let store = ExternalCameraApprovalStore(keychainBackend: mockBackend)

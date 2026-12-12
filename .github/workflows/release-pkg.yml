@@ -251,37 +251,25 @@ jobs:
           if [ -z "$LIVE_APPCAST_URL" ]; then
             LIVE_APPCAST_URL="$(
               gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
-                --jq '[.[] | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
-                2>/dev/null || true
+                --jq '[.[] | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""'
             )"
           fi
 
           MAX_PREV_BUILD="0"
           if [[ "$LIVE_APPCAST_URL" == https://github.com/* ]]; then
             PREV_XML="$RUNNER_TEMP/live-appcast.xml"
-            if curl --proto '=https' --tlsv1.2 --max-time 20 -fsSL "$LIVE_APPCAST_URL" -o "$PREV_XML" 2>/dev/null; then
-              MAX_PREV_BUILD="$(python3 - "$PREV_XML" <<'PY'
-          import re, sys, xml.etree.ElementTree as ET
-          from pathlib import Path
-          SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
-          raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
-          clean = re.sub(r"<!--\s*sparkle-signatures:.*?-->", "", raw, flags=re.DOTALL)
-          max_b = 0
-          try:
-              root = ET.fromstring(clean)
-              ch = root.find("channel")
-              if ch is not None:
-                  for item in ch.findall("item"):
-                      v = item.find(f"{{{SPARKLE_NS}}}version")
-                      if v is not None and v.text and v.text.strip().isdigit():
-                          max_b = max(max_b, int(v.text.strip()))
-          except Exception:
-              pass
-          print(max_b)
-          PY
-              )"
-              rm -f "$PREV_XML"
-            fi
+            curl --proto '=https' --tlsv1.2 --retry 2 --max-time 20 -fsSL "$LIVE_APPCAST_URL" -o "$PREV_XML"
+            MAX_PREV_BUILD="$(python3 - "$PREV_XML" <<'PYXML'
+          import sys, xml.etree.ElementTree as ET
+          key = "{http://www.andymatuschak.org/xml-namespaces/sparkle}version"
+          builds = []
+          for item in ET.parse(sys.argv[1]).findall("./channel/item"):
+              enc = item.find("enclosure")
+              builds.append(int(item.findtext(key) or (enc.get(key, "") if enc is not None else "")))
+          print(max(builds))
+          PYXML
+            )"
+            rm -f "$PREV_XML"
           fi
 
           NOW_BUILD="$(date -u +%Y%m%d%H%M)"
@@ -1179,8 +1167,7 @@ jobs:
           if [ -z "$PREV_APPCAST_URL" ]; then
             PREV_APPCAST_URL="$(
               gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
-                --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
-                2>/dev/null || true
+                --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""'
             )"
           fi
           if [ -n "$PREV_APPCAST_URL" ]; then

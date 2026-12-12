@@ -58,7 +58,7 @@ final class SettingsViewModel {
     private(set) var status: RecognizeMeAgentStatusSnapshot?
     private(set) var residentControlAccess: LockScreenControlAccess?
     private(set) var offlineVault: VaultOfflineSummary
-    private(set) var isAgentProcessAlive: Bool = RecognizeMeSettingsStore.isMainAppRunning()
+    private(set) var isAgentProcessAlive = false
     private(set) var enrolledFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var dynamicFaces: [EnrolledFaceSlotSnapshot] = []
     private(set) var antiSpoofModelManifest: AntiSpoofModelManifest?
@@ -117,6 +117,7 @@ final class SettingsViewModel {
             primaryBundle: resolvedBundle,
             lastReportedAppPath: initialStatus?.appBundlePath
         )
+        self.isAgentProcessAlive = initialStatus.map(isLiveResident) ?? false
         updateControlAccess(from: initialStatus)
         recomputeDerivedFaces()
     }
@@ -353,11 +354,11 @@ final class SettingsViewModel {
     }
 
     var cameraAuthorized: Bool {
-        status?.cameraAuthorized ?? false
+        isAgentProcessAlive && status?.cameraAuthorized == true
     }
 
     var accessibilityTrusted: Bool {
-        status?.accessibilityTrusted ?? false
+        isAgentProcessAlive && status?.accessibilityTrusted == true
     }
 
     var controlPermissionNotice: String? {
@@ -374,12 +375,12 @@ final class SettingsViewModel {
     }
 
     private func updateControlAccess(from snapshot: RecognizeMeAgentStatusSnapshot?) {
-        let access = snapshot.flatMap { isLiveResident($0) ? $0.protectionOverride : nil }
+        let access = isAgentProcessAlive ? snapshot?.protectionOverride : nil
         if residentControlAccess != access { residentControlAccess = access }
     }
 
     var loginItemState: String {
-        status?.loginItemState ?? "notRegistered"
+        isAgentProcessAlive ? (status?.loginItemState ?? "notRegistered") : "unknown"
     }
 
     var isLoginItemEnabled: Bool {
@@ -559,9 +560,11 @@ final class SettingsViewModel {
             guard let self else { return }
             let existingManifest = self.antiSpoofModelManifest
             let existingManifestAppPath = self.lastManifestAppPath
-            let alive = RecognizeMeSettingsStore.isMainAppRunning()
+            let loadedStatus = await Task.detached(priority: .utility) {
+                RecognizeMeSettingsStore.loadStatusSnapshot(from: statusURL)
+            }.value
+            let alive = loadedStatus.map(self.isLiveResident) ?? false
             let loaded = await Task.detached(priority: .utility) {
-                let loadedStatus = RecognizeMeSettingsStore.loadStatusSnapshot(from: statusURL)
                 let loadedSettings = RecognizeMeSettingsStore.loadSettings(from: settingsURL)
                 let hasAuthoritativeLiveFaces = alive
                     && loadedStatus != nil
@@ -614,7 +617,6 @@ final class SettingsViewModel {
                 self.status = loaded.status
                 facesInputChanged = true
             }
-            self.updateControlAccess(from: loaded.status)
             if let loadedOffline = loaded.offlineVault, self.offlineVault != loadedOffline {
                 self.offlineVault = loadedOffline
                 facesInputChanged = true
@@ -627,6 +629,7 @@ final class SettingsViewModel {
                 self.isAgentProcessAlive = alive
                 facesInputChanged = true
             }
+            self.updateControlAccess(from: loaded.status)
             if facesInputChanged {
                 self.recomputeDerivedFaces()
             }
@@ -949,8 +952,8 @@ final class SettingsViewModel {
         sendOrLaunchAgentCommand(
             .deleteTemplate,
             extra: ["userID": face.userID.uuidString],
-            runningBanner: runningMsg,
-            launchingBanner: L10n.string("pane.banner.faceTemplateRemoving")
+            pendingBanner: L10n.string("pane.banner.faceTemplateRemoving"),
+            successBanner: runningMsg
         )
     }
 
@@ -973,7 +976,7 @@ final class SettingsViewModel {
 
     /// A cold launch may need a moment to bind the socket. Only retry failures before delivery.
     private func sendToResidentAgent(
-        _ command: RecognizeMeIPC.Command, timeout: TimeInterval
+        _ command: RecognizeMeIPC.Command, extra: [String: String] = [:], timeout: TimeInterval
     ) async -> RecognizeMeIPCResult {
         let coldLaunch = !RecognizeMeSettingsStore.isMainAppRunning()
         if coldLaunch {
@@ -988,7 +991,7 @@ final class SettingsViewModel {
         for attempt in 0..<attempts {
             if attempt > 0 { try? await Task.sleep(for: .milliseconds(200)) }
             guard isActive, !Task.isCancelled else { return .connectionFailed }
-            let result = await RecognizeMeIPC.sendCommandAndWaitResult(command, timeoutSeconds: timeout)
+            let result = await RecognizeMeIPC.sendCommandAndWaitResult(command, extra: extra, timeoutSeconds: timeout)
             if !result.isRetryableConnectionFailure { return result }
         }
         return .connectionFailed
@@ -999,8 +1002,8 @@ final class SettingsViewModel {
         sendOrLaunchAgentCommand(
             .rollbackEvolution,
             extra: extra,
-            runningBanner: L10n.string("pane.banner.templateRestored"),
-            launchingBanner: L10n.string("pane.banner.templateRestoring")
+            pendingBanner: L10n.string("pane.banner.templateRestoring"),
+            successBanner: L10n.string("pane.banner.templateRestored")
         )
     }
 
@@ -1008,12 +1011,12 @@ final class SettingsViewModel {
         pendingConfirmation = nil
         sendOrLaunchAgentCommand(
             .clearEscrowSecret,
-            runningBanner: L10n.string("pane.banner.passwordRemoved")
+            successBanner: L10n.string("pane.banner.passwordRemoved")
         )
     }
 
     func resetLockout() {
-        performLockoutReset(using: sendToResidentAgent)
+        performLockoutReset { await self.sendToResidentAgent($0, timeout: $1) }
     }
 
     func performLockoutReset(using send: @escaping @MainActor (RecognizeMeIPC.Command, TimeInterval) async -> RecognizeMeIPCResult) {
@@ -1076,58 +1079,17 @@ final class SettingsViewModel {
     private func sendOrLaunchAgentCommand(
         _ command: RecognizeMeIPC.Command,
         extra: [String: String] = [:],
-        runningBanner: String? = nil,
-        launchingBanner: String? = nil
+        pendingBanner: String? = nil,
+        successBanner: String? = nil
     ) {
-        if RecognizeMeSettingsStore.isMainAppRunning() {
-            RecognizeMeIPC.postCommand(command, extra: extra)
-            if let runningBanner {
-                statusBannerMessage = runningBanner
-            }
-        } else {
-            RecognizeMeSettingsStore.launchMainApp(
-                arguments: ["--background"],
-                lastReportedPath: status?.appBundlePath
-            ) { [weak self] ok in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard ok else {
-                        if self.isActive {
-                            self.statusBannerMessage = L10n.string("pane.banner.appNotFound")
-                        }
-                        return
-                    }
-                    let task = Task { @MainActor [weak self] in
-                        // Retry briefly until the newly launched agent binds `agent.sock` (up to ~3 s).
-                        for attempt in 0..<15 {
-                            if attempt > 0 {
-                                try? await Task.sleep(for: .milliseconds(200))
-                            } else {
-                                try? await Task.sleep(for: .milliseconds(250))
-                            }
-                            guard !Task.isCancelled else { return }
-                            let delivered = await RecognizeMeIPC.sendCommandAndWait(
-                                command,
-                                extra: extra,
-                                timeoutSeconds: 0.6
-                            )
-                            if delivered {
-                                guard let self, self.isActive else { return }
-                                if let runningBanner {
-                                    self.statusBannerMessage = runningBanner
-                                }
-                                self.refreshNow()
-                                return
-                            }
-                        }
-                    }
-                    self.trackFollowUpTask(task)
-                }
-            }
-            if let launchingBanner {
-                statusBannerMessage = launchingBanner
-            }
+        statusBannerMessage = pendingBanner
+        let task = Task { @MainActor in
+            let reply = await sendToResidentAgent(command, extra: extra, timeout: 10)
+            guard isActive, !Task.isCancelled else { return }
+            statusBannerMessage = reply == .ok ? successBanner : L10n.string("pane.banner.resetUnconfirmed")
+            refreshNow()
         }
+        trackFollowUpTask(task)
     }
 
     private func trackFollowUpTask(_ task: Task<Void, Never>) {
@@ -1272,12 +1234,14 @@ final class SettingsViewModel {
             guard let self else { return }
             // Step 1: Instruct RecognizeMe.app to stop agent, unregister SMAppService login item,
             // and purge app-owned Keychain entries before bundle removal (even if the agent is stopped).
-            var preparedViaIPC = false
-            if RecognizeMeSettingsStore.isMainAppRunning() {
-                preparedViaIPC = await self.requestAppPrepareUninstallAndWait(timeoutSeconds: 2.5)
-            }
-            if !preparedViaIPC {
-                await Self.runHeadlessAppPrepareUninstall(timeoutSeconds: 4.0)
+            if RecognizeMeSettingsStore.isMainAppRunning()
+                || RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: RecognizeMeSharedPaths.installedAppURL) {
+                let result = await sendToResidentAgent(.prepareUninstall, timeout: 30)
+                guard result == .ok else {
+                    isPerformingUninstall = false
+                    statusBannerMessage = L10n.string("pane.banner.resetUnconfirmed")
+                    return
+                }
             }
 
             // Launch a detached self-cleaning bash runner so quitting System Settings or
@@ -1298,46 +1262,6 @@ final class SettingsViewModel {
                     "pane.banner.uninstallScriptFailed",
                     error.localizedDescription
                 )
-            }
-        }
-    }
-
-    private func requestAppPrepareUninstallAndWait(timeoutSeconds: TimeInterval) async -> Bool {
-        await RecognizeMeIPC.sendCommandAndWait(.prepareUninstall, timeoutSeconds: timeoutSeconds)
-    }
-
-    private static func runHeadlessAppPrepareUninstall(timeoutSeconds: TimeInterval) async {
-        let appURL = RecognizeMeSharedPaths.installedAppURL
-        let executableURL = appURL.appendingPathComponent("Contents/MacOS/RecognizeMe")
-        guard RecognizeMeSecureFileIO.isNonSymlinkDirectory(at: appURL),
-              RecognizeMeSecureFileIO.isNonSymlinkRegularFile(at: executableURL),
-              FileManager.default.isExecutableFile(atPath: executableURL.path) else {
-            return
-        }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = executableURL
-                proc.arguments = ["--prepare-uninstall"]
-                proc.standardInput = FileHandle.nullDevice
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                do {
-                    try proc.run()
-                    let deadlineMono = RecognizeMeMonotonicClock.continuousSeconds().map { $0 + timeoutSeconds }
-                    while proc.isRunning,
-                          let deadline = deadlineMono,
-                          let nowMono = RecognizeMeMonotonicClock.continuousSeconds(),
-                          nowMono < deadline {
-                        Thread.sleep(forTimeInterval: 0.05)
-                    }
-                    if proc.isRunning {
-                        proc.terminate()
-                    }
-                } catch {
-                    // Best-effort pre-cleanup; detached script still runs below.
-                }
-                continuation.resume()
             }
         }
     }

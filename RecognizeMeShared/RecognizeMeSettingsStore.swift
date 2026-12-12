@@ -571,6 +571,9 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         approvedExternalCamera = try c.decodeIfPresent(ExternalCameraApprovalSummary.self, forKey: .approvedExternalCamera)
         enrolledUserCount = try c.decodeIfPresent(Int.self, forKey: .enrolledUserCount) ?? 0
         enrolledFaces = try c.decodeIfPresent([EnrolledFaceSlotSnapshot].self, forKey: .enrolledFaces) ?? []
+        guard Set(enrolledFaces.map(\.userID)).count == enrolledFaces.count else {
+            throw DecodingError.dataCorruptedError(forKey: .enrolledFaces, in: c, debugDescription: "Duplicate face identifiers")
+        }
         hasEscrowedSecret = try c.decodeIfPresent(Bool.self, forKey: .hasEscrowedSecret) ?? false
         readinessState = try c.decodeIfPresent(String.self, forKey: .readinessState) ?? "noEnrolledTemplate"
         startupPolicyState = try c.decodeIfPresent(String.self, forKey: .startupPolicyState)
@@ -635,18 +638,31 @@ nonisolated enum RecognizeMeIPC {
         case openPasscodeSetup = "openPasscodeSetup"
         case openReenroll = "openReenroll"
         case openAddAlternateFace = "openAddAlternateFace"
-        case deleteTemplate = "deleteTemplate"
+        case deleteTemplate = "deleteTemplate.v2"
         case revokeExternalCameraApproval = "revokeExternalCameraApproval"
         /// Triggers `resetDynamic` (wipes `confirmedDynamic` + `inferredDynamic` without touching `static`).
-        case rollbackEvolution = "rollbackEvolution"
-        case clearEscrowSecret = "clearEscrowSecret"
+        case rollbackEvolution = "rollbackEvolution.v2"
+        case clearEscrowSecret = "clearEscrowSecret.v2"
         // Older agents acknowledge the legacy command before performing it.
         case resetLockout = "resetLockoutWithPassword"
-        case setLoginItem = "setLoginItem"
+        case setLoginItem = "setLoginItem.v2"
         case refreshStatus = "refreshStatus"
         case checkForUpdates = "checkForUpdates"
         case exportDiagnosticLogs = "exportDiagnosticLogs"
-        case prepareUninstall = "prepareUninstall"
+        case prepareUninstall = "prepareUninstall.v2"
+        /// An old resident rejects the v2 mutations instead of acknowledging them before execution.
+        /// A new resident can still serve a settings host that was open during an upgrade.
+        init?(received value: String) {
+            switch value {
+            case "deleteTemplate": self = .deleteTemplate
+            case "rollbackEvolution": self = .rollbackEvolution
+            case "clearEscrowSecret": self = .clearEscrowSecret
+            case "setLoginItem": self = .setLoginItem
+            case "resetLockout": self = .resetLockout
+            case "prepareUninstall": self = .prepareUninstall
+            default: self.init(rawValue: value)
+            }
+        }
     }
 
     static func postSettingsDidChange(object: String = RecognizeMeSharedPaths.appBundleIdentifier) {
@@ -856,8 +872,10 @@ nonisolated enum RecognizeMeSettingsStore {
 
         var earliestDateByUserID: [UUID: Date] = [:]
         var dynamicUserIDs = Set<UUID>()
-        for url in files {
-            guard let parsed = RecognizeMeVaultFileName.parse(url.lastPathComponent) else { continue }
+        for url in files where url.lastPathComponent.hasPrefix(RecognizeMeVaultFileName.prefix) && url.pathExtension == "enc" {
+            guard let parsed = RecognizeMeVaultFileName.parse(url.lastPathComponent) else {
+                return VaultOfflineSummary(enrolledUserCount: 0, hasDynamicFile: false, isUnavailable: true)
+            }
             let uid = parsed.userID
             if parsed.isDynamic {
                 dynamicUserIDs.insert(uid)
@@ -871,21 +889,12 @@ nonisolated enum RecognizeMeSettingsStore {
                 }
             }
         }
-        let enrolledSet = Set(earliestDateByUserID.keys)
-        let activeDynamicUserIDs = dynamicUserIDs.intersection(enrolledSet)
-        let orderedIDs = earliestDateByUserID.keys.sorted { lhs, rhs in
-            let lDate = earliestDateByUserID[lhs] ?? Date.distantFuture
-            let rDate = earliestDateByUserID[rhs] ?? Date.distantFuture
-            if lDate != rDate {
-                return lDate < rDate
-            }
-            return lhs.uuidString < rhs.uuidString
-        }
+        let orderedIDs = earliestDateByUserID.sorted { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key.uuidString < rhs.key.uuidString : lhs.value < rhs.value
+        }.map(\.key)
         return VaultOfflineSummary(
-            enrolledUserCount: orderedIDs.count,
-            hasDynamicFile: !activeDynamicUserIDs.isEmpty,
-            enrolledUserIDs: orderedIDs,
-            dynamicUserIDs: activeDynamicUserIDs
+            enrolledUserCount: orderedIDs.count, hasDynamicFile: !dynamicUserIDs.isEmpty, enrolledUserIDs: orderedIDs,
+            dynamicUserIDs: dynamicUserIDs, isUnavailable: !dynamicUserIDs.isSubset(of: earliestDateByUserID.keys)
         )
     }
 
@@ -934,16 +943,6 @@ nonisolated enum RecognizeMeSettingsStore {
             return nil
         }
         return installedURL
-    }
-
-    /// Opens `RecognizeMe.prefPane` inside macOS System Settings (`Settings.app`).
-    @MainActor
-    @discardableResult
-    static func openPrefPaneInSystemSettings() -> Bool {
-        if let paneURL = resolvePrefPaneBundleURL() {
-            return NSWorkspace.shared.open(paneURL)
-        }
-        return RecognizeMeSystemSettingsURLs.open(RecognizeMeSystemSettingsURLs.prefPane)
     }
 
     /// Opens the standalone `RecognizeMe Settings.app` if installed.

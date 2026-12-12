@@ -22,14 +22,29 @@ import Foundation
 import Synchronization
 
 nonisolated final class RecognitionPipelineRuntime: Sendable {
-    private struct CacheState: Sendable {
-        var provider: (any FacePrintModelProvider)?
-        var antiSpoofProvider: (any AntiSpoofingModelProvider)?
-        var aligner: FaceAligner?
+    /// Each resource has its own lock so the two networks can load in parallel. A failed
+    /// construction leaves the slot empty for the next request.
+    private final class LazyResource<Value: Sendable>: Sendable {
+        private let value = Mutex<Value?>(nil)
+
+        func get(_ create: () throws -> Value) rethrows -> Value {
+            try value.withLock { slot in
+                if let existing = slot { return existing }
+                let created = try create()
+                slot = created
+                return created
+            }
+        }
+    }
+
+    private struct Cache: Sendable {
+        let provider = LazyResource<any FacePrintModelProvider>()
+        let antiSpoofProvider = LazyResource<any AntiSpoofingModelProvider>()
+        let aligner = LazyResource<FaceAligner>()
     }
 
     let adjudicator: UnlockAdjudicator
-    private let cache = Mutex<CacheState>(CacheState())
+    private let cache = Mutex(Cache())
     private let bundle: Bundle
     private let computeUnits: MLComputeUnits
     private let antiSpoofAuditLogURL: URL
@@ -47,56 +62,20 @@ nonisolated final class RecognitionPipelineRuntime: Sendable {
     }
 
     func resolveProvider() throws -> any FacePrintModelProvider {
-        if let existing = cache.withLock({ $0.provider }) {
-            return existing
-        }
-
-        let created = try ArcFaceCoreMLProvider(
-            bundle: bundle,
-            computeUnits: computeUnits
-        )
-
-        return cache.withLock { state in
-            if let existing = state.provider {
-                return existing
-            }
-            state.provider = created
-            return created
+        try cache.withLock { $0.provider }.get {
+            try ArcFaceCoreMLProvider(bundle: bundle, computeUnits: computeUnits)
         }
     }
 
-    /// Lazily loads and caches the bundled `AntiSpoofLiveness` CoreML 3-port PAD model.
-    /// Fails closed (throwing and logging a JSONL audit event) if model or manifest cannot be loaded.
     func resolveAntiSpoofingProvider() throws -> any AntiSpoofingModelProvider {
-        if let existing = cache.withLock({ $0.antiSpoofProvider }) {
-            return existing
-        }
-
-        let created = try AntiSpoofCoreMLProvider(
-            bundle: bundle,
-            computeUnits: computeUnits,
-            auditLogURL: antiSpoofAuditLogURL
-        )
-
-        return cache.withLock { state in
-            if let existing = state.antiSpoofProvider {
-                return existing
-            }
-            state.antiSpoofProvider = created
-            return created
+        try cache.withLock { $0.antiSpoofProvider }.get {
+            try AntiSpoofCoreMLProvider(bundle: bundle, computeUnits: computeUnits,
+                                        auditLogURL: antiSpoofAuditLogURL)
         }
     }
 
-    /// Returns a shared `FaceAligner` instance across enrollment and authentication sessions.
     func resolveAligner() -> FaceAligner {
-        cache.withLock { state in
-            if let existing = state.aligner {
-                return existing
-            }
-            let created = FaceAligner()
-            state.aligner = created
-            return created
-        }
+        cache.withLock { $0.aligner }.get { FaceAligner() }
     }
 
     /// Concurrently preloads both CoreML models (ArcFace + AntiSpoof) off the caller's actor so
@@ -114,11 +93,8 @@ nonisolated final class RecognitionPipelineRuntime: Sendable {
     /// Releases cached CoreML models & shared `FaceAligner` when idle/unlocked so the resident daemon
     /// returns to minimal RSS (active sessions hold their own strong references until finished).
     func evictModels() {
-        cache.withLock { state in
-            state.provider = nil
-            state.antiSpoofProvider = nil
-            state.aligner = nil
-        }
+        // A load already in flight finishes into its old slot and cannot refill the new cache.
+        cache.withLock { $0 = Cache() }
     }
 
     /// Creates an `EnrollmentSession` bound to the active FacePrint provider and Adjudicator.

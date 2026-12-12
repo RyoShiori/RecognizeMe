@@ -284,7 +284,7 @@ PKG_LENGTH="$(stat -f '%z' "$PKG_PATH")"
 mkdir -p "$(dirname "$OUTPUT_PATH")"
 STAGED_XML="$TEMP_DIR/appcast.xml"
 
-python3 - \
+PYTHONPATH="$(cd "$(dirname "$0")" && pwd)" python3 -B - \
     "$STAGED_XML" \
     "$DOWNLOAD_URL" \
     "$BUILD_VERSION" \
@@ -303,6 +303,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from sparkle_history import SPARKLE_NS, item_value, previous_items
 
 (
     output_xml,
@@ -320,7 +321,6 @@ from pathlib import Path
 ) = sys.argv[1:]
 
 max_items = max(1, int(max_items_raw))
-SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 DC_NS = "http://purl.org/dc/elements/1.1/"
 
 
@@ -446,62 +446,41 @@ new_item_rendered = "\n".join(new_item_lines)
 prev_stable_items: list[str] = []
 prev_beta_items: list[str] = []
 
-if previous_appcast_path and Path(previous_appcast_path).is_file():
-    prev_raw = Path(previous_appcast_path).read_text(encoding="utf-8")
-    # Strip any prior trailing Sparkle signature comment before parsing.
-    prev_clean = re.sub(r"<!--\s*sparkle-signatures:.*?-->", "", prev_raw, flags=re.DOTALL)
-    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", prev_clean, flags=re.IGNORECASE):
-        print("WARNING: Ignoring previous appcast containing disallowed XML DOCTYPE/ENTITY.", file=sys.stderr)
-        prev_clean = ""
-    try:
-        ET.register_namespace("sparkle", SPARKLE_NS)
-        ET.register_namespace("dc", DC_NS)
-        root = ET.fromstring(prev_clean) if prev_clean.strip() else None
-        channel = root.find("channel") if root is not None else None
-        if channel is not None:
-            # Retried releases must be idempotent: any historical item that shares THIS
-            # build's sparkle:version (or the same channel + shortVersionString) is
-            # superseded by the item generated below, so its old enclosure never survives.
-            seen_versions = {build_version}
-            seen_channel_short = {(release_channel, short_version)}
-            for item in channel.findall("item"):
-                ver_el = item.find(f"{{{SPARKLE_NS}}}version")
-                short_el = item.find(f"{{{SPARKLE_NS}}}shortVersionString")
-                enc_el = item.find("enclosure")
-                prev_ver = (
-                    (ver_el.text.strip() if ver_el is not None and ver_el.text else "")
-                    or (enc_el.attrib.get(f"{{{SPARKLE_NS}}}version", "").strip() if enc_el is not None else "")
-                )
-                prev_short = (
-                    (short_el.text.strip() if short_el is not None and short_el.text else "")
-                    or (enc_el.attrib.get(f"{{{SPARKLE_NS}}}shortVersionString", "").strip() if enc_el is not None else "")
-                )
-                chan_el = item.find(f"{{{SPARKLE_NS}}}channel")
-                prev_chan = chan_el.text.strip() if chan_el is not None and chan_el.text else ""
-                prev_chan_key = prev_chan or "stable"
+if previous_appcast_path:
+    ET.register_namespace("sparkle", SPARKLE_NS)
+    ET.register_namespace("dc", DC_NS)
+    # Retried releases must be idempotent: any historical item that shares THIS build's
+    # sparkle:version (or the same channel + shortVersionString) is superseded by the item
+    # generated below, so its old enclosure never survives.
+    seen_versions = {build_version}
+    seen_channel_short = {(release_channel, short_version)}
+    for item in previous_items(previous_appcast_path):
+        prev_ver = item_value(item, "version")
+        prev_short = item_value(item, "shortVersionString")
+        chan_el = item.find(f"{{{SPARKLE_NS}}}channel")
+        prev_chan = chan_el.text.strip() if chan_el is not None and chan_el.text else ""
+        prev_chan_key = prev_chan or "stable"
 
-                # Same sparkle:version => this generation wins; never carry the previous
-                # attempt's enclosure/signature forward.
-                if not prev_ver or prev_ver == build_version or prev_ver in seen_versions:
-                    continue
-                if prev_short and (prev_chan_key, prev_short) in seen_channel_short:
-                    continue
-                seen_versions.add(prev_ver)
-                if prev_short:
-                    seen_channel_short.add((prev_chan_key, prev_short))
+        # Same sparkle:version => this generation wins; never carry the previous
+        # attempt's enclosure/signature forward.
+        if not prev_ver or prev_ver == build_version or prev_ver in seen_versions:
+            continue
+        if prev_short and (prev_chan_key, prev_short) in seen_channel_short:
+            continue
+        seen_versions.add(prev_ver)
+        if prev_short:
+            seen_channel_short.add((prev_chan_key, prev_short))
 
-                item_xml = ET.tostring(item, encoding="unicode").strip()
-                # Remove redundant namespace re-declarations produced by ElementTree.
-                item_xml = re.sub(r'\s+xmlns:sparkle="[^"]+"', "", item_xml)
-                item_xml = re.sub(r'\s+xmlns:dc="[^"]+"', "", item_xml)
-                indented = "\n".join("    " + ln if ln.strip() else ln for ln in item_xml.splitlines())
+        item_xml = ET.tostring(item, encoding="unicode").strip()
+        # Remove redundant namespace re-declarations produced by ElementTree.
+        item_xml = re.sub(r'\s+xmlns:sparkle="[^"]+"', "", item_xml)
+        item_xml = re.sub(r'\s+xmlns:dc="[^"]+"', "", item_xml)
+        indented = "\n".join("    " + ln if ln.strip() else ln for ln in item_xml.splitlines())
 
-                if prev_chan == "beta":
-                    prev_beta_items.append(indented)
-                elif not prev_chan:
-                    prev_stable_items.append(indented)
-    except ET.ParseError as exc:
-        print(f"WARNING: Ignoring unparseable previous appcast ({exc}).", file=sys.stderr)
+        if prev_chan == "beta":
+            prev_beta_items.append(indented)
+        elif not prev_chan:
+            prev_stable_items.append(indented)
 
 # Dual-channel retention policy:
 #   - Always keep the newly released item first.

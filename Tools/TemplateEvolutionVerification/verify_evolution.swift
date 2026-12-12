@@ -309,7 +309,7 @@ private nonisolated enum TemplateEvolutionVerificationRunner {
             account: "escrow",
             keychainBackend: mockKeychain
         )
-        defer { escrowVault.clearSecret() }
+        defer { try? escrowVault.clearSecret() }
         do {
             try escrowVault.storeSecret(Data("test-passcode-v2".utf8), label: "Test Escrow")
         } catch {

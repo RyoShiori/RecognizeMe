@@ -256,22 +256,6 @@ nonisolated struct RingPresentation: Equatable, Sendable, VectorArithmetic {
         }
     }
 
-    func fillProgress(for segment: RingSegment) -> Double {
-        switch segment {
-        case .top: return fillTop
-        case .right: return fillRight
-        case .bottom: return fillBottom
-        case .left: return fillLeft
-        }
-    }
-
-    /// Clamped interpolation helper used for deterministic frame verification.
-    static func interpolated(from lhs: RingPresentation, to rhs: RingPresentation, t: Double) -> RingPresentation {
-        var delta = rhs - lhs
-        delta.scale(by: t)
-        return lhs + delta
-    }
-
     // MARK: - VectorArithmetic
 
     static func + (lhs: RingPresentation, rhs: RingPresentation) -> RingPresentation {

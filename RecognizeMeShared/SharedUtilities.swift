@@ -321,7 +321,7 @@ nonisolated final class SystemRecognizeMeKeychainBackend: RecognizeMeKeychainBac
         return (errSecSuccess, entries)
     }
 
-    func purgeService(_ service: String, dataProtection: Bool) {
+    func purgeService(_ service: String, dataProtection: Bool) throws {
         if dataProtection && !shouldTryDataProtectionKeychain {
             return
         }
@@ -333,14 +333,11 @@ nonisolated final class SystemRecognizeMeKeychainBackend: RecognizeMeKeychainBac
         if dataProtection {
             query[kSecUseDataProtectionKeychain as String] = kCFBooleanTrue as Any
         }
-        for _ in 0..<32 {
+        while true {
             let status = SecItemDelete(query as CFDictionary)
-            if dataProtection {
-                recordDataProtectionProbeStatus(status)
-            }
-            if status != errSecSuccess {
-                break
-            }
+            if dataProtection { recordDataProtectionProbeStatus(status) }
+            if status == errSecItemNotFound || (dataProtection && status == errSecMissingEntitlement) { return }
+            guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
         }
     }
 }
@@ -380,12 +377,12 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
 
     /// Purges all items across every `RecognizeMe` Keychain service namespace from both the Data Protection
     /// Keychain and the legacy file-based Keychain (must execute inside `RecognizeMe.app` for ACL ownership).
-    static func purgeAllRecognizeMeServices() {
+    static func purgeAllRecognizeMeServices() throws {
         let system = SystemRecognizeMeKeychainBackend.shared
         let stores: [Bool] = system.shouldTryDataProtectionKeychain ? [true, false] : [false]
         for svc in allRecognizeMeServices {
             for dataProtection in stores {
-                system.purgeService(svc, dataProtection: dataProtection)
+                try system.purgeService(svc, dataProtection: dataProtection)
             }
         }
     }
@@ -440,17 +437,20 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
     func delete() -> OSStatus {
         let dpStatus = backend.delete(service: service, account: account, dataProtection: true)
         let legacyStatus = backend.delete(service: service, account: account, dataProtection: false)
-        // Never allow a legacy cleanup success to mask a real Data Protection Keychain delete failure.
-        let dpHardFailure = dpStatus != errSecSuccess
-            && dpStatus != errSecItemNotFound
-            && dpStatus != errSecMissingEntitlement
-        if dpHardFailure {
+        if dpStatus != errSecSuccess && dpStatus != errSecItemNotFound && dpStatus != errSecMissingEntitlement {
             return dpStatus
         }
-        if dpStatus == errSecSuccess || legacyStatus == errSecSuccess {
-            return errSecSuccess
+        if legacyStatus != errSecSuccess && legacyStatus != errSecItemNotFound {
+            return legacyStatus
         }
-        return dpStatus == errSecMissingEntitlement ? legacyStatus : dpStatus
+        return dpStatus == errSecSuccess || legacyStatus == errSecSuccess ? errSecSuccess : errSecItemNotFound
+    }
+
+    func deleteIfPresent() throws {
+        let status = delete()
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
     }
 }
 
@@ -858,29 +858,30 @@ nonisolated enum RecognizeMeSecureFileIO {
     }
 
     /// Overwrites a single file's bytes with zeros, flushes to storage, and unlinks it.
-    static func securelyDeleteFile(at fileURL: URL) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: fileURL.path) else { return }
-        if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 0 {
-            let chunkSize = min(size, 64 * 1024)
-            let zeros = Data(count: chunkSize)
-            if let handle = try? FileHandle(forWritingTo: fileURL) {
-                try? handle.seek(toOffset: 0)
-                var remaining = size
-                while remaining > 0 {
-                    let toWrite = min(remaining, chunkSize)
-                    if toWrite == chunkSize {
-                        try? handle.write(contentsOf: zeros)
-                    } else {
-                        try? handle.write(contentsOf: zeros.prefix(toWrite))
-                    }
-                    remaining -= toWrite
-                }
-                try? handle.synchronize()
-                try? handle.close()
-            }
+    static func securelyDeleteFile(at fileURL: URL) throws {
+        let fd = open(fileURL.path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try? fm.removeItem(at: fileURL)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EFTYPE) }
+        if info.st_size > 0 {
+            let zeros = Data(count: Int(min(info.st_size, 64 * 1024)))
+            var remaining = info.st_size
+            while remaining > 0 {
+                let count = min(Int64(zeros.count), remaining)
+                try handle.write(contentsOf: zeros.prefix(Int(count)))
+                remaining -= count
+            }
+            try handle.synchronize()
+        }
+        try handle.close()
+        guard unlink(fileURL.path) == 0 || errno == ENOENT else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }
 
@@ -902,19 +903,6 @@ nonisolated enum RecognizeMeJSONLLogger {
         }
     }
 
-    /// Encodes `entries` and appends them asynchronously as newline-delimited JSON lines on the utility queue.
-    static func appendBatchAsync<T: Encodable & Sendable>(
-        _ entries: [T],
-        to fileURL: URL,
-        maxFileBytes: Int = 512 * 1024,
-        sortedKeys: Bool = false
-    ) {
-        guard !entries.isEmpty else { return }
-        ioQueue.async {
-            appendBatchSync(entries, to: fileURL, maxFileBytes: maxFileBytes, sortedKeys: sortedKeys)
-        }
-    }
-
     /// Blocks until all previously enqueued asynchronous JSONL writes have completed.
     static func flush() {
         ioQueue.sync {}
@@ -927,28 +915,12 @@ nonisolated enum RecognizeMeJSONLLogger {
         maxFileBytes: Int = 512 * 1024,
         sortedKeys: Bool = false
     ) {
-        appendBatchSync([entry], to: fileURL, maxFileBytes: maxFileBytes, sortedKeys: sortedKeys)
-    }
-
-    /// Synchronous batched JSONL append writing multiple records in a single file open/write.
-    static func appendBatchSync<T: Encodable>(
-        _ entries: [T],
-        to fileURL: URL,
-        maxFileBytes: Int = 512 * 1024,
-        sortedKeys: Bool = false
-    ) {
-        guard !entries.isEmpty else { return }
         let encoder = JSONEncoder()
         if sortedKeys {
             encoder.outputFormatting = [.sortedKeys]
         }
-        var batchData = Data()
-        for entry in entries {
-            guard let lineData = try? encoder.encode(entry) else { continue }
-            batchData.append(lineData)
-            batchData.append(0x0A) // '\n'
-        }
-        guard !batchData.isEmpty else { return }
+        guard var lineData = try? encoder.encode(entry) else { return }
+        lineData.append(0x0A)
 
         let fm = FileManager.default
         try? RecognizeMeSecureFileIO.ensurePrivateDirectory(at: fileURL.deletingLastPathComponent())
@@ -961,11 +933,11 @@ nonisolated enum RecognizeMeJSONLLogger {
             }
             if let handle = try? FileHandle(forWritingTo: fileURL) {
                 _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: batchData)
+                try? handle.write(contentsOf: lineData)
                 try? handle.close()
             }
         } else {
-            try? RecognizeMeSecureFileIO.writePrivateAtomic(batchData, to: fileURL)
+            try? RecognizeMeSecureFileIO.writePrivateAtomic(lineData, to: fileURL)
         }
     }
 

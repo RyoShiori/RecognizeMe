@@ -361,7 +361,7 @@ struct AntiSpoofVerificationMain {
         )
         try? await adjudicator.storeEscrowedSecret(Data("test-pass".utf8))
         defer {
-            escrowVault.clearSecret()
+            try? escrowVault.clearSecret()
         }
         let enrolledUserID = UUID()
         let enrollSamples = (0..<6).map { i -> EnrollmentFeatureSample in

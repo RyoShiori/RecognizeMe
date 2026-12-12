@@ -132,24 +132,6 @@ nonisolated final class FaceCropExtractor {
 
     // MARK: - 1. Cropped Face Sample Extraction
 
-    /// Crops the detected face from `pixelBuffer` in `.upMirrored` coordinates (matching both Vision
-    /// `VNFaceObservation.boundingBox` and the mirrored Notch preview), expands by `marginRatio`,
-    /// downscales if needed to `maxDimension`, and renders a standalone `CGImage`.
-    func extractCrop(
-        from pixelBuffer: CVPixelBuffer,
-        faceBoundingBox: CGRect,
-        marginRatio: Double,
-        maxDimension: Int
-    ) -> CGImage? {
-        extractCropWithLandmarks(
-            from: pixelBuffer,
-            faceBoundingBox: faceBoundingBox,
-            landmarkFace: nil,
-            marginRatio: marginRatio,
-            maxDimension: maxDimension
-        )?.image
-    }
-
     /// Extracts the cropped face `CGImage` AND projects the already-detected full-frame 5-point landmarks
     /// into the crop's top-left pixel coordinates so enrollment skips 25–45 redundant Vision landmark passes.
     func extractCropWithLandmarks(

@@ -165,36 +165,6 @@ nonisolated final class IdentityMatcher: Sendable {
         }
     }
 
-    /// Processes a single captured face frame:
-    ///   1. Stage-1 face proximity & confidence pre-filter (short-circuits far faces before Stage-2 Vision / CoreML)
-    ///   2. Vision 5-point similarity alignment -> `GrayscaleFaceCrop`
-    ///   3. Native Swift `FacePrintModelProvider.extractFacePrint` -> 512-d L2-norm + raw confidence
-    ///   4. Anti-spoofing / multi-frame temporal consistency ingestion
-    ///   5. Submits raw `FacePrint` across `UnlockAdjudicating` -> receives discrete tier + raw quality
-    func processProbeImage(
-        _ image: CGImage,
-        timestamp: TimeInterval,
-        poseDirection: FacePoseDirection? = nil,
-        precomputedObservation: VNFaceObservation? = nil,
-        precomputedCaptureQuality: Double? = nil,
-        precomputedFaceCount: Int = 1,
-        cameraSource: CameraSourceKind = .builtIn
-    ) async throws -> MatcherFrameStepOutcome? {
-        let detailed = try await processProbeImageDetailed(
-            image,
-            timestamp: timestamp,
-            poseDirection: poseDirection,
-            precomputedObservation: precomputedObservation,
-            precomputedCaptureQuality: precomputedCaptureQuality,
-            precomputedFaceCount: precomputedFaceCount,
-            cameraSource: cameraSource
-        )
-        if case .evaluated(let step) = detailed {
-            return step
-        }
-        return nil
-    }
-
     func processProbeImageDetailed(
         _ image: CGImage,
         timestamp: TimeInterval,

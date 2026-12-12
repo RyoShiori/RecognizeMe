@@ -360,9 +360,10 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
         }
 
         let tau = loadedManifest.deploymentThreshold.threshold
-        guard tau.isFinite, tau > 0.0, tau < 1.0 else {
+        guard tau == AntiSpoofModelManifest.defaultDeploymentThreshold,
+              loadedManifest.deploymentThreshold.port == Self.logCosineFeatureName else {
             let err = AntiSpoofProviderError.manifestMissingOrInvalid(
-                "Invalid deploymentThreshold.threshold=\(tau) in manifest.json."
+                "Expected log_cosine at the calibrated deployment threshold in manifest.json."
             )
             AntiSpoofAuditLog.record(
                 event: "pad_model_load_failed",
