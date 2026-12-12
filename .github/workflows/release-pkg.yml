@@ -1224,8 +1224,26 @@ jobs:
           APPCAST_LOG="$SIGNING_TMP/appcast-gen.log"
           bash Packaging/generate_sparkle_appcast.sh "${APPCAST_ARGS[@]}" | tee "$APPCAST_LOG"
 
-          ED_SIG="$(awk -F= '/SPARKLE_ED_SIGNATURE=/ {print $2; exit}' "$APPCAST_LOG" | tr -d '[:space:]')"
-          PKG_LEN="$(awk -F= '/PKG_LENGTH=/ {print $2; exit}' "$APPCAST_LOG" | tr -d '[:space:]')"
+          # Read the generator's machine-readable results from its stdout log.
+          # NOTE: never split on '=' (e.g. awk -F=): base64 Ed25519 signatures end in
+          # '==' padding, and truncating it makes the verifier reject a valid feed.
+          read_appcast_field() {
+            awk -v key="$1" '{
+              i = index($0, key "=")
+              if (i > 0) { print substr($0, i + length(key) + 1); exit }
+            }' "$2" | tr -d '[:space:]'
+          }
+          ED_SIG="$(read_appcast_field SPARKLE_ED_SIGNATURE "$APPCAST_LOG")"
+          PKG_LEN="$(read_appcast_field PKG_LENGTH "$APPCAST_LOG")"
+
+          if [ -z "$PKG_LEN" ] || ! [[ "$PKG_LEN" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not read a numeric PKG_LENGTH from $APPCAST_LOG."
+            exit 1
+          fi
+          if ! [[ "$ED_SIG" =~ ^[A-Za-z0-9+/]{86}==$ ]]; then
+            echo "::error::Could not read a complete base64 Ed25519 signature from $APPCAST_LOG (expected 88 characters ending in '==')."
+            exit 1
+          fi
 
           # 3. Strict pre-publish appcast verification gate (stops release BEFORE touching GitHub!).
           VERIFY_ARGS=(

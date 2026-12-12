@@ -293,7 +293,84 @@ python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
     --sign-update "$SIGN_UPDATE" \
     ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
 
-# Step 7e: Negative gate tests -> verifier MUST reject missing channel tag, lower stable build, and 1-byte tamper!
+# Step 7e: Retry after a failed publish -> a historical item with the SAME sparkle:version
+# must be superseded by this generation (new enclosure), never kept with its stale enclosure.
+STALE_VERSION="202612110100"
+PKG_STABLE_3="$WORK_DIR/RecognizeMe-1.6.0-retry.pkg"
+printf 'mock-signed-pkg-v1.6.0-retry\n' > "$PKG_STABLE_3"
+STALE_FEED="$WORK_DIR/appcast-4-stale-same-version.xml"
+python3 - "$APPCAST_4" "$STALE_FEED" "$STALE_VERSION" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+src, dst, version = sys.argv[1:]
+ns = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+ET.register_namespace("sparkle", ns)
+ET.register_namespace("dc", "http://purl.org/dc/elements/1.1/")
+root = ET.parse(src).getroot()
+channel = root.find("channel")
+stale = ET.Element("item")
+ET.SubElement(stale, "title").text = "RecognizeMe 1.6.0"
+ET.SubElement(stale, f"{{{ns}}}version").text = version
+ET.SubElement(stale, f"{{{ns}}}shortVersionString").text = "1.6.0-beta.3"
+ET.SubElement(stale, f"{{{ns}}}minimumSystemVersion").text = "15.0"
+ET.SubElement(stale, f"{{{ns}}}channel").text = "beta"
+enclosure = ET.SubElement(stale, "enclosure")
+enclosure.set("url", "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0-beta.3/RecognizeMe-1.6.0-beta.3-stale.pkg")
+enclosure.set("length", "111")
+enclosure.set("type", "application/octet-stream")
+enclosure.set(f"{{{ns}}}installationType", "package")
+enclosure.set(f"{{{ns}}}edSignature", "STALE" * 16 + "AAAAAA==")
+channel.insert(0, stale)
+ET.ElementTree(root).write(dst, encoding="utf-8", xml_declaration=True)
+PY
+
+RETRY_APPCAST="$WORK_DIR/appcast-5-retry-same-version.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_3" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.6.0/RecognizeMe-1.6.0-retry.pkg" \
+    --version "$STALE_VERSION" \
+    --short-version "1.6.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --previous-appcast "$STALE_FEED" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$RETRY_APPCAST"
+
+RETRY_LEN="$(stat -f '%z' "$PKG_STABLE_3")"
+RETRY_SIG="$("$SIGN_UPDATE" ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} -p "$PKG_STABLE_3" | tr -d '[:space:]')"
+python3 - "$RETRY_APPCAST" "$STALE_VERSION" "$RETRY_LEN" "$RETRY_SIG" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+appcast, version, expected_len, expected_sig = sys.argv[1:]
+ns = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+root = ET.parse(appcast).getroot()
+items = root.findall("./channel/item")
+same = [item for item in items if (item.findtext(f"{{{ns}}}version") or "").strip() == version]
+assert len(same) == 1, f"expected exactly one item for build {version}, found {len(same)}"
+enclosure = same[0].find("enclosure")
+assert enclosure is not None, "target item has no enclosure"
+assert enclosure.get("length") == expected_len, f"stale enclosure length survived: {enclosure.get('length')!r}"
+assert enclosure.get(f"{{{ns}}}edSignature") == expected_sig, "stale enclosure signature survived"
+assert (same[0].findtext(f"{{{ns}}}shortVersionString") or "").strip() == "1.6.0"
+assert "1.6.0-beta.3" not in ET.tostring(root, encoding="unicode"), "historical item with the same build survived"
+assert "111" not in [e.get("length") for e in root.findall(".//enclosure")], "stale 111-byte enclosure survived"
+print(f"retry override OK: build {version} carries the new {expected_len}-byte enclosure")
+PY
+
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$RETRY_APPCAST" \
+    --expected-version "$STALE_VERSION" \
+    --expected-short-version "1.6.0" \
+    --expected-channel stable \
+    --require-both-channels \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+# Step 7f: Negative gate tests -> verifier MUST reject missing channel tag, lower stable build, and 1-byte tamper!
 BAD_NO_BETA_CHANNEL="$WORK_DIR/bad-no-beta-channel.xml"
 sed 's|<sparkle:channel>beta</sparkle:channel>||' "$APPCAST_3" > "$BAD_NO_BETA_CHANNEL"
 if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \

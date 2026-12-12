@@ -459,6 +459,9 @@ if previous_appcast_path and Path(previous_appcast_path).is_file():
         root = ET.fromstring(prev_clean) if prev_clean.strip() else None
         channel = root.find("channel") if root is not None else None
         if channel is not None:
+            # Retried releases must be idempotent: any historical item that shares THIS
+            # build's sparkle:version (or the same channel + shortVersionString) is
+            # superseded by the item generated below, so its old enclosure never survives.
             seen_versions = {build_version}
             seen_channel_short = {(release_channel, short_version)}
             for item in channel.findall("item"):
@@ -477,7 +480,9 @@ if previous_appcast_path and Path(previous_appcast_path).is_file():
                 prev_chan = chan_el.text.strip() if chan_el is not None and chan_el.text else ""
                 prev_chan_key = prev_chan or "stable"
 
-                if not prev_ver or prev_ver in seen_versions:
+                # Same sparkle:version => this generation wins; never carry the previous
+                # attempt's enclosure/signature forward.
+                if not prev_ver or prev_ver == build_version or prev_ver in seen_versions:
                     continue
                 if prev_short and (prev_chan_key, prev_short) in seen_channel_short:
                     continue
@@ -531,6 +536,47 @@ feed_xml = "\n".join([
     "</rss>",
     "",
 ])
+
+# Fail closed on the "current generation wins" contract: the feed must contain
+# exactly one item per sparkle:version, and the item for this build must carry
+# THIS run's enclosure rather than a stale one retained from a previous attempt.
+try:
+    feed_root = ET.fromstring(feed_xml)
+except ET.ParseError as exc:
+    raise SystemExit(f"ERROR: generated appcast is not well-formed XML: {exc}")
+
+feed_items = feed_root.findall("./channel/item")
+feed_versions = [
+    (item.findtext(f"{{{SPARKLE_NS}}}version") or "").strip() for item in feed_items
+]
+duplicates = sorted({v for v in feed_versions if feed_versions.count(v) > 1})
+if duplicates:
+    raise SystemExit(
+        f"ERROR: generated appcast contains duplicate sparkle:version entries: {duplicates}"
+    )
+
+target_items = [
+    item
+    for item in feed_items
+    if (item.findtext(f"{{{SPARKLE_NS}}}version") or "").strip() == build_version
+]
+if len(target_items) != 1:
+    raise SystemExit(
+        f"ERROR: generated appcast must contain exactly one item for build {build_version} "
+        f"(found {len(target_items)})."
+    )
+
+target_enclosure = target_items[0].find("enclosure")
+if (
+    target_enclosure is None
+    or target_enclosure.get("length", "") != str(pkg_length)
+    or target_enclosure.get(f"{{{SPARKLE_NS}}}edSignature", "") != pkg_sig
+):
+    raise SystemExit(
+        f"ERROR: the item for build {build_version} does not carry this run's enclosure; "
+        "refusing to publish a stale enclosure."
+    )
+
 Path(output_xml).write_text(feed_xml, encoding="utf-8")
 PY
 
