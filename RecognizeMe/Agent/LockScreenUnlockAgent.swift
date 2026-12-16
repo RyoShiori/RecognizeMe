@@ -61,6 +61,16 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     var lockAppearSettleSeconds: TimeInterval = 0.12
     /// Continuous face-free duration required after manual lock before a returning face unlocks (Trigger A).
     var absenceThresholdSeconds: TimeInterval = LockScreenUnlockGateDefaults.absenceThresholdSeconds
+    /// Enables Ambient Light Sensor (ALS CIE XYZ) presence sensing to keep the camera OFF when nobody
+    /// is in front of the Mac and replace continuous-camera idle timeouts with continuous ALS availability.
+    var enableALSPresenceSensing: Bool = true
+    /// Polling cadence for read-only hardware ALS presence checks (default `0.10 s` = 10 Hz).
+    var alsPollIntervalSeconds: TimeInterval = 0.10
+    /// Bounded camera verification window (seconds) without seeing an in-range face before parking the
+    /// camera back into continuous ALS standby (never yields permanently to passcode while ALS is active).
+    var alsNoFaceCameraParkSeconds: TimeInterval = 4.0
+    /// Physics thresholds & dwell durations for the deterministic ALS presence state machine.
+    var alsPresenceConfiguration: ALSPresenceConfiguration = ALSPresenceConfiguration()
     /// Path for safe non-secret JSONL telemetry logs.
     var eventLogURL: URL = LockScreenUnlockAgentConfiguration.defaultEventLogURL()
 
@@ -76,6 +86,7 @@ nonisolated enum AgentUnlockPhase: String, Codable, Equatable, Sendable {
     case standbyUnlocked
     case preflightRejected
     case observingUnlockGate
+    case sensingPresence
     case authenticating
     case injectingPassword
     case unlockedRetracting
@@ -258,6 +269,14 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var cancelSystemEdgeLightObservation: (@MainActor () -> Void)?
     @ObservationIgnored private var intentInputDetector = LockScreenHIDIntentDetector()
     @ObservationIgnored private var intentInputMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var alsPresenceStateMachine = ALSPresenceStateMachine()
+    @ObservationIgnored private var alsPresenceMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var noFaceCameraParkTask: Task<Void, Never>?
+    @ObservationIgnored private var isSensingALSPresence: Bool = false
+    @ObservationIgnored private var isUsingALSPresenceForCurrentCycle: Bool = false
+    @ObservationIgnored private var currentAttemptStartMediaTime: CFTimeInterval = -.infinity
+    @ObservationIgnored private var emittedAuthFramesInCurrentAttempt: Int = 0
+    @ObservationIgnored private var lastCloseFaceSeenMediaTime: CFTimeInterval = -.infinity
     @ObservationIgnored private var isObservingUnlockGate: Bool = false
     @ObservationIgnored private var observationGeneration: UInt64 = 0
     @ObservationIgnored private var isDisplayAsleep: Bool = false
@@ -686,7 +705,7 @@ final class LockScreenUnlockAgent {
             recordEvent(event: "agent_enabled_by_settings", detail: "lock_monitoring_resumed")
         }
 
-        if clean.agentEnabled && isScreenLocked && (isObservingUnlockGate || isScanningActive) && !isHandlingAttemptOutcome {
+        if clean.agentEnabled && isScreenLocked && (isObservingUnlockGate || isScanningActive || isSensingALSPresence) && !isHandlingAttemptOutcome {
             let activeCycleID = lockCycleID
             if let remaining = await pipelineRuntime.adjudicator.reauthWindowRemainingSeconds() {
                 if isCycleActive(activeCycleID) {
@@ -710,12 +729,19 @@ final class LockScreenUnlockAgent {
         }
 
         if clean.agentEnabled && !clean.delayUnlockAfterLock && unlockGate.isObserving {
-            if case .opened(let trigger) = unlockGate.openBecauseDisabledInSettings(), isObservingUnlockGate {
-                openUnlockGateAndStartAuthentication(
-                    cycleID: lockCycleID,
-                    trigger: trigger,
-                    initialFrame: nil
-                )
+            if case .opened(let trigger) = unlockGate.openBecauseDisabledInSettings() {
+                if isSensingALSPresence {
+                    wakeCameraFromALSStandby(
+                        cycleID: lockCycleID,
+                        triggerSummary: trigger.telemetrySummary
+                    )
+                } else if isObservingUnlockGate {
+                    openUnlockGateAndStartAuthentication(
+                        cycleID: lockCycleID,
+                        trigger: trigger,
+                        initialFrame: nil
+                    )
+                }
             }
         }
 
@@ -1008,7 +1034,7 @@ final class LockScreenUnlockAgent {
         }
 
         externalCameraApprovalRecord = nil
-        if isScreenLocked && (isObservingUnlockGate || isScanningActive) {
+        if isScreenLocked && (isObservingUnlockGate || isScanningActive || isSensingALSPresence) {
             if activeIdentity?.source == .external {
                 failClosedYield(
                     cycleID: lockCycleID,
@@ -1053,7 +1079,7 @@ final class LockScreenUnlockAgent {
                 detail: "reason=no_enrolled_templates \(revokedDetail)"
             )
         }
-        if isScreenLocked && (isObservingUnlockGate || isScanningActive) {
+        if isScreenLocked && (isObservingUnlockGate || isScanningActive || isSensingALSPresence) {
             failClosedYield(
                 cycleID: lockCycleID,
                 phase: .yieldedToPasscode,
@@ -1136,7 +1162,7 @@ final class LockScreenUnlockAgent {
             if sessionMonitor.rawSessionLockState.rawScreenIsLocked || isScreenLocked || previousLockPresented {
                 sawLockBeforeOrDuringOffConsole = true
             }
-            if wasOnConsole || isScreenLocked || previousLockPresented || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate {
+            if wasOnConsole || isScreenLocked || previousLockPresented || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate || isSensingALSPresence {
                 handleSessionResignedConsole()
             }
             return
@@ -1201,7 +1227,7 @@ final class LockScreenUnlockAgent {
             previousLockPresented = false
             pausedForScreenSaver = false
             handleScreenUnlocked()
-        } else if shouldPresent && snapshot.isScreenSaverActive && (cameraFeed.isRunning || isScanningActive || isObservingUnlockGate) {
+        } else if shouldPresent && snapshot.isScreenSaverActive && (cameraFeed.isRunning || isScanningActive || isObservingUnlockGate || isSensingALSPresence) {
             // If screensaver takes over while observing or scanning, pause camera until screensaver ends / wakes
             // while keeping the Notch lock visible.
             pausedForScreenSaver = true
@@ -1221,25 +1247,33 @@ final class LockScreenUnlockAgent {
         } else if shouldPresent {
             if !snapshot.isSessionLocked {
                 // `CGSSessionScreenIsLocked` just became `false` while `loginwindow` is still dismissing
-                // the Lock UI to enter the desktop: shut off the camera, Edge Light, & watchdogs immediately
+                // the Lock UI to enter the desktop: shut off the camera, Edge Light, ALS monitor, & watchdogs immediately
                 // while keeping the Notch lock visible until the desktop actually appears (`!shouldPresent`).
                 handleEdgeLightUnlockSucceeded()
                 attemptTimeoutTask?.cancel()
                 attemptTimeoutTask = nil
+                alsPresenceMonitorTask?.cancel()
+                alsPresenceMonitorTask = nil
+                noFaceCameraParkTask?.cancel()
+                noFaceCameraParkTask = nil
                 reauthTimeoutTask?.cancel()
                 reauthTimeoutTask = nil
                 postInjectionWatchdogTask?.cancel()
                 postInjectionWatchdogTask = nil
                 isScanningActive = false
                 isObservingUnlockGate = false
+                isSensingALSPresence = false
                 cameraFeed.stop()
             }
             if snapshot.isLockUIShown {
                 if lockUIShownMediaTime == nil {
                     lockUIShownMediaTime = CACurrentMediaTime()
                 }
-                if isObservingUnlockGate, !intentInputDetector.armed, let lockStart = lockSessionStartMediaTime {
-                    armIntentInputDetectorNow(lockMediaTime: lockStart)
+                if (isObservingUnlockGate || isSensingALSPresence), !intentInputDetector.armed, let lockStart = lockSessionStartMediaTime {
+                    armIntentInputDetectorNow(
+                        lockMediaTime: lockStart,
+                        enablePointerWakeAfterStillness: isSensingALSPresence
+                    )
                 }
             } else {
                 lockUIShownMediaTime = nil
@@ -1248,7 +1282,7 @@ final class LockScreenUnlockAgent {
     }
 
     private func handleSessionResignedConsole() {
-        let hadActiveCycle = previousLockPresented || isScreenLocked || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate
+        let hadActiveCycle = previousLockPresented || isScreenLocked || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate || isSensingALSPresence
         isScreenLocked = false
         previousLockPresented = false
         pausedForScreenSaver = false
@@ -1369,6 +1403,11 @@ final class LockScreenUnlockAgent {
         displayPausedForSleep = false
         pausedForScreenSaver = false
         isObservingUnlockGate = false
+        isSensingALSPresence = false
+        isUsingALSPresenceForCurrentCycle = false
+        currentAttemptStartMediaTime = -.infinity
+        emittedAuthFramesInCurrentAttempt = 0
+        lastCloseFaceSeenMediaTime = -.infinity
         isScanningActive = false
         isHandlingAttemptOutcome = false
         isFrameInFlight = false
@@ -1566,10 +1605,39 @@ final class LockScreenUnlockAgent {
                 self.scheduleReauthTimeoutWatchdog(cycleID: cycleID, remainingSeconds: remainingReauth)
             }
 
-            // 3. Enforce unlock release gate:
-            //    - Wake passthrough (sleep/display/screensaver wake): open immediately -> start scanning.
-            //    - Strict manual lock: enter observation period until continuous absence >= 1.5 s followed
-            //      by face arrival (Trigger A), or explicit user key press / mouse click (Trigger B).
+            // 3. Enforce unlock release gate & ALS human presence sensing:
+            //    - When ALS CIE XYZ hardware is available & enabled:
+            //        * Strict manual lock enters zero-camera ALS presence standby + HID wake (no idle timeout!).
+            //        * Wake passthrough / gateDisabled starts verification immediately with ALS departure
+            //          shutoff & bounded no-face park back to continuous ALS standby (no idle timeout!).
+            //    - When ALS is unavailable or disabled: falls back cleanly to camera observation + legacy timeout.
+            let initialALSReading = self.configuration.enableALSPresenceSensing ? self.pollHardwareALSReading() : nil
+            if let initialALSReading {
+                var alsConfig = self.configuration.alsPresenceConfiguration
+                alsConfig.absenceThresholdSeconds = self.configuration.absenceThresholdSeconds
+                self.alsPresenceStateMachine = ALSPresenceStateMachine(configuration: alsConfig)
+                let hidAtLock = self.hidInputReader.readSnapshot()
+                let userPresentAtLock = (trigger != "startup_already_locked")
+                    && (hidAtLock.minInteractionAgeSeconds < 5.0)
+                self.alsPresenceStateMachine.beginCycle(
+                    timestamp: now,
+                    initialReading: initialALSReading,
+                    entryMode: effectiveGateEntryMode,
+                    userPresentAtLockOnset: userPresentAtLock
+                )
+                self.isUsingALSPresenceForCurrentCycle = self.alsPresenceStateMachine.isConfidentMode
+            } else {
+                self.isUsingALSPresenceForCurrentCycle = false
+                if self.configuration.enableALSPresenceSensing {
+                    let reason = self.resolvedAmbientLightSensor().unavailableReason?.rawValue ?? "unavailable"
+                    self.recordEvent(
+                        event: "als_presence_unavailable_fallback",
+                        detail: "reason=\(reason) -> camera_and_idle_timeout_fallback",
+                        includeLockElapsed: true
+                    )
+                }
+            }
+
             if let openTrigger = self.unlockGate.activeTrigger {
                 self.recordEvent(
                     event: "unlock_gate_opened",
@@ -1577,8 +1645,408 @@ final class LockScreenUnlockAgent {
                     includeLockElapsed: true
                 )
                 await self.startAuthenticationAttempt(cycleID: cycleID, attemptNumber: 1, preserveCarouselVisual: false)
+            } else if self.isUsingALSPresenceForCurrentCycle {
+                self.startALSPresenceStandby(
+                    cycleID: cycleID,
+                    lockMediaTime: now,
+                    isInitialPostLockGate: true
+                )
             } else {
                 self.startUnlockGateObservation(cycleID: cycleID, lockMediaTime: now)
+            }
+        }
+    }
+
+    // MARK: - ALS Continuous Human Presence Standby & Departure Shutoff
+
+    private func startALSPresenceStandby(
+        cycleID: UUID,
+        lockMediaTime: CFTimeInterval,
+        isInitialPostLockGate: Bool
+    ) {
+        guard isCycleActive(cycleID), isUsingALSPresenceForCurrentCycle else { return }
+
+        alsPresenceMonitorTask?.cancel()
+        alsPresenceMonitorTask = nil
+        noFaceCameraParkTask?.cancel()
+        noFaceCameraParkTask = nil
+        attemptTimeoutTask?.cancel()
+        attemptTimeoutTask = nil
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+
+        isScanningActive = false
+        isHandlingAttemptOutcome = false
+        isFrameInFlight = false
+        isObservingUnlockGate = isInitialPostLockGate
+        isSensingALSPresence = true
+        phase = .sensingPresence
+
+        // Presence monitoring NEVER opens the camera.
+        if cameraFeed.isRunning {
+            cameraFeed.stop()
+        }
+        if islandController.isVisibleOnLockScreen && islandController.state != .idle && islandController.state != .yielded {
+            islandController.transition(to: .idle)
+        }
+
+        let currentLux = alsPresenceStateMachine.lastSample?.lux
+        let luxSummary = currentLux.map { String(format: "%.2f", $0) } ?? "nil"
+        recordEvent(
+            event: "als_presence_standby_entered",
+            detail: "initialGate=\(isInitialPostLockGate) baselineLux=\(luxSummary) continuousAvailable=true cameraOff=true",
+            includeLockElapsed: true
+        )
+
+        intentInputDetector.reset()
+        let pointerAlreadyStill = !isInitialPostLockGate
+        if lockUIShownMediaTime != nil || LockScreenSessionMonitor.queryLockUIIsShowing() || !isInitialPostLockGate {
+            armIntentInputDetectorNow(
+                lockMediaTime: lockMediaTime,
+                enablePointerWakeAfterStillness: true,
+                pointerAlreadyStill: pointerAlreadyStill
+            )
+        }
+
+        let hidTickInterval = LockScreenUnlockGateDefaults.inputPollIntervalSeconds // 50 ms
+        let alsInterval = max(0.05, configuration.alsPollIntervalSeconds)
+        let alsEveryNTicks = max(1, Int((alsInterval / hidTickInterval).rounded()))
+
+        alsPresenceMonitorTask = Task { @MainActor [weak self] in
+            var tickCount: UInt64 = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(hidTickInterval))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isCycleActive(cycleID),
+                      self.isSensingALSPresence else {
+                    return
+                }
+                tickCount &+= 1
+
+                // 1. Device interaction wake (keyboard, clicks, settled trackpad/mouse movement & scroll).
+                if !self.intentInputDetector.armed {
+                    let crossProfileFallbackReady = (CACurrentMediaTime() - lockMediaTime) >= 0.40
+                        && !self.sessionMonitor.snapshot.isScreenSaverActive
+                        && !LockScreenSessionMonitor.isSystemScreenSaverRunning()
+                        && self.sessionMonitor.isCurrentlyOnConsole
+                    if self.lockUIShownMediaTime != nil || LockScreenSessionMonitor.queryLockUIIsShowing() || crossProfileFallbackReady {
+                        self.armIntentInputDetectorNow(
+                            lockMediaTime: lockMediaTime,
+                            enablePointerWakeAfterStillness: true,
+                            pointerAlreadyStill: pointerAlreadyStill
+                        )
+                    }
+                } else {
+                    let hidSnap = self.hidInputReader.readSnapshot()
+                    if let detected = self.intentInputDetector.poll(snapshot: hidSnap) {
+                        _ = self.unlockGate.recordWakeIntentInput(
+                            kind: detected.kind,
+                            eventMediaTime: detected.eventMediaTime
+                        )
+                        let now = CACurrentMediaTime()
+                        self.alsPresenceStateMachine.markPresentFromHIDWake(
+                            reading: self.pollHardwareALSReading(),
+                            timestamp: now
+                        )
+                        self.recordEvent(
+                            event: "als_presence_hid_wake",
+                            detail: "kind=\(detected.kind.rawValue)",
+                            includeLockElapsed: true
+                        )
+                        self.wakeCameraFromALSStandby(
+                            cycleID: cycleID,
+                            triggerSummary: "user_intent_input(kind=\(detected.kind.rawValue))"
+                        )
+                        return
+                    }
+                }
+
+                // 2. Read-only 10 Hz ALS CIE XYZ human presence state machine.
+                if tickCount % UInt64(alsEveryNTicks) == 0 {
+                    let now = CACurrentMediaTime()
+                    let hidSnap = self.hidInputReader.readSnapshot()
+                    let recentHID = hidSnap.minInteractionAgeSeconds < 1.5
+                    let event: ALSPresenceEvent
+                    if let reading = self.pollHardwareALSReading() {
+                        event = self.alsPresenceStateMachine.ingest(
+                            reading: reading,
+                            timestamp: now,
+                            recentHIDActivity: recentHID
+                        )
+                    } else {
+                        let reason = self.resolvedAmbientLightSensor().unavailableReason?.rawValue ?? "event_read_failed"
+                        event = self.alsPresenceStateMachine.ingestReadFailure(reason: reason, timestamp: now)
+                    }
+
+                    switch event {
+                    case .none, .sustainedPresence, .departureConfirmed:
+                        break
+
+                    case .postLockDepartureConfirmed(let emptyLux, let elapsedAbsence):
+                        self.recordEvent(
+                            event: "als_presence_post_lock_absent",
+                            detail: String(format: "emptyBaselineLux=%.2f absenceSec=%.2f cameraOff=true", emptyLux, elapsedAbsence),
+                            includeLockElapsed: true
+                        )
+
+                    case .passByRejected(let durationSec, let peakRelDelta):
+                        self.recordEvent(
+                            event: "als_presence_pass_by_ignored",
+                            detail: String(format: "durationSec=%.2f peakRelDeltaY=%.3f cameraOff=true", durationSec, peakRelDelta),
+                            includeLockElapsed: true
+                        )
+
+                    case .ambientLightingReanchored(let kind, let prevLux, let newLux):
+                        self.recordEvent(
+                            event: "als_presence_ambient_reanchored",
+                            detail: String(format: "kind=%@ prevLux=%.2f newLux=%.2f cameraOff=true", kind.rawValue, prevLux, newLux),
+                            includeLockElapsed: true
+                        )
+
+                    case .sitDownConfirmed(let baseLux, let curLux, let relDelta, let chrShift, let interruptedSec):
+                        _ = self.unlockGate.openForALSPresence(resumedAfterInterruptionSeconds: interruptedSec)
+                        let interruptText = interruptedSec.map { String(format: "%.2f", $0) } ?? "none"
+                        self.recordEvent(
+                            event: "als_presence_sit_down_wake",
+                            detail: String(
+                                format: "baseLux=%.2f curLux=%.2f relDeltaY=%.3f chrShift=%.4f interruptedSec=%@",
+                                baseLux,
+                                curLux,
+                                relDelta,
+                                chrShift,
+                                interruptText
+                            ),
+                            includeLockElapsed: true
+                        )
+                        self.wakeCameraFromALSStandby(
+                            cycleID: cycleID,
+                            triggerSummary: self.unlockGate.activeTrigger?.telemetrySummary ?? "als_presence"
+                        )
+                        return
+
+                    case .degradedToUncertain(let reason), .degradedToUnavailable(let reason):
+                        self.fallbackFromALSPresenceToLegacy(cycleID: cycleID, reason: reason)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func wakeCameraFromALSStandby(
+        cycleID: UUID,
+        triggerSummary: String
+    ) {
+        guard isCycleActive(cycleID), isSensingALSPresence else { return }
+
+        isSensingALSPresence = false
+        isObservingUnlockGate = false
+        observationGeneration &+= 1
+        alsPresenceMonitorTask?.cancel()
+        alsPresenceMonitorTask = nil
+        intentInputMonitorTask?.cancel()
+        intentInputMonitorTask = nil
+        intentInputDetector.reset()
+        attemptTimeoutTask?.cancel()
+        attemptTimeoutTask = nil
+
+        recordEvent(
+            event: "unlock_gate_opened",
+            detail: triggerSummary,
+            includeLockElapsed: true
+        )
+
+        let nextAttempt = failedAttemptsInCurrentLock + 1
+        activeAttemptTask?.cancel()
+        activeAttemptTask = Task { @MainActor [weak self] in
+            await self?.startAuthenticationAttempt(
+                cycleID: cycleID,
+                attemptNumber: nextAttempt,
+                preserveCarouselVisual: false,
+                initialFrame: nil
+            )
+        }
+    }
+
+    private func parkCameraToALSStandby(cycleID: UUID, reason: String) {
+        guard isCycleActive(cycleID), isUsingALSPresenceForCurrentCycle, !isHandlingAttemptOutcome else { return }
+        guard let lockStart = lockSessionStartMediaTime else { return }
+
+        alsPresenceMonitorTask?.cancel()
+        alsPresenceMonitorTask = nil
+        noFaceCameraParkTask?.cancel()
+        noFaceCameraParkTask = nil
+        attemptTimeoutTask?.cancel()
+        attemptTimeoutTask = nil
+        cameraRetryTask?.cancel()
+        cameraRetryTask = nil
+        activeAttemptTask?.cancel()
+        activeAttemptTask = nil
+
+        isScanningActive = false
+        isFrameInFlight = false
+        pendingCameraSourceAuditAttempt = nil
+        pendingAuthAttemptStartAudit = nil
+        stopEdgeLightForSessionEnd(immediate: false)
+        cameraFeed.stop()
+
+        let activeSession = authSession
+        authSession = nil
+        if let activeSession {
+            Task { await activeSession.cancel() }
+        }
+
+        recordEvent(
+            event: "als_camera_parked_to_standby",
+            detail: "reason=\(reason) failedAttemptsPreserved=\(failedAttemptsInCurrentLock)/\(configuration.maxFailedAttempts)",
+            includeLockElapsed: true
+        )
+
+        startALSPresenceStandby(
+            cycleID: cycleID,
+            lockMediaTime: lockStart,
+            isInitialPostLockGate: false
+        )
+    }
+
+    private func startActiveScanALSPresenceMonitor(cycleID: UUID) {
+        guard isCycleActive(cycleID), isUsingALSPresenceForCurrentCycle else { return }
+
+        alsPresenceMonitorTask?.cancel()
+        let pollInterval = max(0.05, configuration.alsPollIntervalSeconds)
+        alsPresenceMonitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pollInterval))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isCycleActive(cycleID),
+                      self.isScanningActive,
+                      self.isUsingALSPresenceForCurrentCycle,
+                      !self.isHandlingAttemptOutcome else {
+                    return
+                }
+
+                let now = CACurrentMediaTime()
+                let hidSnap = self.hidInputReader.readSnapshot()
+                let recentHID = hidSnap.minInteractionAgeSeconds < 1.5
+                let event: ALSPresenceEvent
+                if let reading = self.pollHardwareALSReading() {
+                    event = self.alsPresenceStateMachine.ingest(
+                        reading: reading,
+                        timestamp: now,
+                        recentHIDActivity: recentHID
+                    )
+                } else {
+                    let reason = self.resolvedAmbientLightSensor().unavailableReason?.rawValue ?? "event_read_failed"
+                    event = self.alsPresenceStateMachine.ingestReadFailure(reason: reason, timestamp: now)
+                }
+
+                switch event {
+                case .departureConfirmed(let occupiedLux, let restoredLux, let dwell):
+                    let sinceLastFace = now - self.lastCloseFaceSeenMediaTime
+                    if !self.isEdgeLightActive && sinceLastFace >= 0.90 {
+                        let summary = String(
+                            format: "als_departure(occupiedLux=%.2f,restoredLux=%.2f,dwellSec=%.2f)",
+                            occupiedLux,
+                            restoredLux,
+                            dwell
+                        )
+                        self.parkCameraToALSStandby(cycleID: cycleID, reason: summary)
+                        return
+                    }
+
+                case .degradedToUncertain(let reason), .degradedToUnavailable(let reason):
+                    self.isUsingALSPresenceForCurrentCycle = false
+                    self.recordEvent(
+                        event: "als_presence_fallback_engaged",
+                        detail: "phase=scanning reason=\(reason) -> legacy_idle_timeout",
+                        includeLockElapsed: true
+                    )
+                    self.noFaceCameraParkTask?.cancel()
+                    self.noFaceCameraParkTask = nil
+                    self.scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+                    return
+
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func scheduleNoFaceCameraParkWatchdog(cycleID: UUID) {
+        noFaceCameraParkTask?.cancel()
+        guard isUsingALSPresenceForCurrentCycle else { return }
+
+        let parkWindow = max(0.25, configuration.alsNoFaceCameraParkSeconds)
+        noFaceCameraParkTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      self.isCycleActive(cycleID),
+                      self.isScanningActive,
+                      self.isUsingALSPresenceForCurrentCycle,
+                      !self.isHandlingAttemptOutcome else {
+                    return
+                }
+
+                let now = CACurrentMediaTime()
+                let anchor = max(self.currentAttemptStartMediaTime, self.lastCloseFaceSeenMediaTime)
+                let remaining = (anchor + parkWindow) - now
+                if remaining > 0.02 {
+                    try? await Task.sleep(for: .seconds(remaining))
+                    continue
+                }
+
+                // Wait briefly if ISP warmup has not delivered any frame yet and total elapsed < 2.5 s.
+                let totalElapsed = now - self.currentAttemptStartMediaTime
+                if self.emittedAuthFramesInCurrentAttempt == 0 && totalElapsed < max(parkWindow, 2.5) {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    continue
+                }
+
+                // No in-range face observed across the verification window -> re-anchor ALS empty baseline & turn camera OFF.
+                self.alsPresenceStateMachine.reanchorAbsentAfterNoFaceCameraCheck(
+                    reading: self.pollHardwareALSReading(),
+                    timestamp: CACurrentMediaTime()
+                )
+                self.parkCameraToALSStandby(
+                    cycleID: cycleID,
+                    reason: String(format: "no_face_verification_window(%.2fs)", parkWindow)
+                )
+                return
+            }
+        }
+    }
+
+    private func fallbackFromALSPresenceToLegacy(cycleID: UUID, reason: String) {
+        guard isCycleActive(cycleID) else { return }
+
+        isUsingALSPresenceForCurrentCycle = false
+        isSensingALSPresence = false
+        alsPresenceMonitorTask?.cancel()
+        alsPresenceMonitorTask = nil
+        noFaceCameraParkTask?.cancel()
+        noFaceCameraParkTask = nil
+
+        recordEvent(
+            event: "als_presence_fallback_engaged",
+            detail: "reason=\(reason) -> legacy_camera_and_idle_timeout",
+            includeLockElapsed: true
+        )
+
+        let lockStart = lockSessionStartMediaTime ?? CACurrentMediaTime()
+        if unlockGate.isObserving {
+            startUnlockGateObservation(cycleID: cycleID, lockMediaTime: lockStart)
+        } else {
+            let nextAttempt = failedAttemptsInCurrentLock + 1
+            activeAttemptTask?.cancel()
+            activeAttemptTask = Task { @MainActor [weak self] in
+                await self?.startAuthenticationAttempt(
+                    cycleID: cycleID,
+                    attemptNumber: nextAttempt,
+                    preserveCarouselVisual: false
+                )
             }
         }
     }
@@ -1633,7 +2101,11 @@ final class LockScreenUnlockAgent {
         )
     }
 
-    private func armIntentInputDetectorNow(lockMediaTime: CFTimeInterval) {
+    private func armIntentInputDetectorNow(
+        lockMediaTime: CFTimeInterval,
+        enablePointerWakeAfterStillness: Bool = false,
+        pointerAlreadyStill: Bool = false
+    ) {
         guard !intentInputDetector.armed else { return }
         if lockUIShownMediaTime == nil {
             lockUIShownMediaTime = CACurrentMediaTime()
@@ -1643,7 +2115,17 @@ final class LockScreenUnlockAgent {
             baseline.mediaTime,
             lockMediaTime + LockScreenUnlockGateDefaults.postLockInputGraceSeconds
         )
-        intentInputDetector.arm(baseline: baseline, minimumEventMediaTime: minimumEventTime)
+        let minimumPointerTime = max(
+            minimumEventTime,
+            lockMediaTime + 0.80
+        )
+        intentInputDetector.arm(
+            baseline: baseline,
+            minimumEventMediaTime: minimumEventTime,
+            enablePointerWakeAfterStillness: enablePointerWakeAfterStillness,
+            minimumPointerEventMediaTime: minimumPointerTime,
+            pointerAlreadyStill: pointerAlreadyStill
+        )
     }
 
     private func startIntentInputMonitor(cycleID: UUID, lockMediaTime: CFTimeInterval) {
@@ -1743,6 +2225,9 @@ final class LockScreenUnlockAgent {
         isHandlingAttemptOutcome = false
         isFrameInFlight = false
         isScanningActive = true
+        currentAttemptStartMediaTime = CACurrentMediaTime()
+        emittedAuthFramesInCurrentAttempt = 0
+        lastCloseFaceSeenMediaTime = -.infinity
         if !preserveCarouselVisual {
             phase = .authenticating
             islandController.transition(to: .authenticating)
@@ -1817,9 +2302,19 @@ final class LockScreenUnlockAgent {
             pendingCameraSourceAuditAttempt = attemptNumber
         }
 
-        // Start generous unattended-screen idle ceiling (resets whenever a face is seen;
-        // NEVER shakes or interrupts normal scanning with a short 4 s failure timeout).
-        scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+        if isUsingALSPresenceForCurrentCycle {
+            // ALS continuous availability mode: never schedule terminal `unattended_idle_yield`;
+            // instead, monitor ALS departure (~1.1 s) and bounded no-face verification window
+            // so the camera parks cleanly back into zero-camera ALS standby when nobody is present.
+            attemptTimeoutTask?.cancel()
+            attemptTimeoutTask = nil
+            startActiveScanALSPresenceMonitor(cycleID: cycleID)
+            scheduleNoFaceCameraParkWatchdog(cycleID: cycleID)
+        } else {
+            // Non-ALS / uncertain-ALS fallback: generous unattended-screen idle ceiling
+            // (resets whenever a face is seen; NEVER shakes or interrupts normal scanning).
+            scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+        }
 
         // Keep lock-screen camera feed continuously open across retries (zero stop/start flicker).
         cameraFeed.setRasterizeCGImage(true)
@@ -1945,7 +2440,7 @@ final class LockScreenUnlockAgent {
                 }
                 return
             }
-            guard (self.isScanningActive || self.isObservingUnlockGate), !self.isHandlingAttemptOutcome else { return }
+            guard (self.isScanningActive || self.isObservingUnlockGate || self.isSensingALSPresence), !self.isHandlingAttemptOutcome else { return }
             self.readinessState = latestReadiness
             self.publishStatusSnapshot()
             self.failClosedYield(
@@ -2144,6 +2639,7 @@ final class LockScreenUnlockAgent {
         }
 
         let frameCameraSource = frame.cameraSource
+        emittedAuthFramesInCurrentAttempt += 1
         isFrameInFlight = true
         cameraFeed.setConsumerBusy(true)
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -2221,7 +2717,10 @@ final class LockScreenUnlockAgent {
 
         switch result {
         case .progress(.firstFaceDetected):
-            scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+            lastCloseFaceSeenMediaTime = CACurrentMediaTime()
+            if !isUsingALSPresenceForCurrentCycle {
+                scheduleUnattendedIdleWatchdog(cycleID: cycleID)
+            }
             // Face is in view and authentication is actively processing:
             // Respect Reticles (`view 1`) `0.75 s` minimum. Only enter Spinner (`view 2`)
             // in parallel if matching is still waiting past `0.75 s` (fast matches skip Spinner).
@@ -2282,6 +2781,10 @@ final class LockScreenUnlockAgent {
             handleEdgeLightUnlockSucceeded()
             attemptTimeoutTask?.cancel()
             attemptTimeoutTask = nil
+            alsPresenceMonitorTask?.cancel()
+            alsPresenceMonitorTask = nil
+            noFaceCameraParkTask?.cancel()
+            noFaceCameraParkTask = nil
             reauthTimeoutTask?.cancel()
             reauthTimeoutTask = nil
             cameraFeed.stop()
@@ -2303,6 +2806,10 @@ final class LockScreenUnlockAgent {
             isScanningActive = false
             attemptTimeoutTask?.cancel()
             attemptTimeoutTask = nil
+            alsPresenceMonitorTask?.cancel()
+            alsPresenceMonitorTask = nil
+            noFaceCameraParkTask?.cancel()
+            noFaceCameraParkTask = nil
             authSession = nil
             cameraFeed.setConsumerBusy(true)
 
@@ -2681,10 +3188,20 @@ final class LockScreenUnlockAgent {
     private func teardownLockCycleTasksAndCapture(immediateEdgeLightStop: Bool) {
         lockCycleID = UUID()
         isObservingUnlockGate = false
+        isSensingALSPresence = false
+        isUsingALSPresenceForCurrentCycle = false
         observationGeneration &+= 1
         intentInputMonitorTask?.cancel()
         intentInputMonitorTask = nil
         intentInputDetector.reset()
+        alsPresenceMonitorTask?.cancel()
+        alsPresenceMonitorTask = nil
+        noFaceCameraParkTask?.cancel()
+        noFaceCameraParkTask = nil
+        alsPresenceStateMachine.reset()
+        currentAttemptStartMediaTime = -.infinity
+        emittedAuthFramesInCurrentAttempt = 0
+        lastCloseFaceSeenMediaTime = -.infinity
         unlockGate.reset()
         isScanningActive = false
         isFrameInFlight = false
@@ -2838,7 +3355,7 @@ final class LockScreenUnlockAgent {
             if sessionMonitor.rawSessionLockState.rawScreenIsLocked || isScreenLocked || previousLockPresented {
                 sawLockBeforeOrDuringOffConsole = true
             }
-            if previousOnConsole || isScreenLocked || previousLockPresented || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate {
+            if previousOnConsole || isScreenLocked || previousLockPresented || cameraFeed.isRunning || isScanningActive || isObservingUnlockGate || isSensingALSPresence {
                 previousOnConsole = false
                 isConsoleSessionActive = false
                 handleSessionResignedConsole()
@@ -2894,6 +3411,7 @@ final class LockScreenUnlockAgent {
         // Belt-and-suspenders recovery: if a rapid profile switch coalesced resign+becomeActive so
         // `sessionMonitor.snapshot` remained locked without emitting a change, restart Face Unlock.
         let hasActiveCycle = isObservingUnlockGate
+            || isSensingALSPresence
             || isScanningActive
             || activeAttemptTask != nil
             || phase == .injectingPassword
@@ -3001,10 +3519,20 @@ final class LockScreenUnlockAgent {
                 alreadyLockedOnWake: true,
                 gateEntryMode: .wakePassthrough
             )
-        } else if unlockGate.isObserving {
-            // Wake notification arrived slightly after `com.apple.screenIsLocked`: promote immediately.
+        } else if unlockGate.isObserving || isSensingALSPresence {
+            // Wake notification arrived slightly after lock or while parked in ALS standby: promote immediately.
             lastSleepWakeMediaTime = nil
-            if case .opened(let trigger) = unlockGate.promoteForWakeFromSleep() {
+            if isSensingALSPresence {
+                _ = unlockGate.refreshForWakeFromSleep()
+                alsPresenceStateMachine.markPresentFromHIDWake(
+                    reading: pollHardwareALSReading(),
+                    timestamp: CACurrentMediaTime()
+                )
+                wakeCameraFromALSStandby(
+                    cycleID: lockCycleID,
+                    triggerSummary: LockScreenUnlockGateTrigger.wakeFromSleep.telemetrySummary
+                )
+            } else if case .opened(let trigger) = unlockGate.promoteForWakeFromSleep() {
                 if isObservingUnlockGate {
                     openUnlockGateAndStartAuthentication(
                         cycleID: lockCycleID,
@@ -3036,16 +3564,30 @@ final class LockScreenUnlockAgent {
         return created
     }
 
-    private func pollHardwareALSLux() -> Double? {
+    private func pollHardwareALSReading() -> ALSReading? {
         #if DEBUG
         if let rawForced = ProcessInfo.processInfo.environment["RECOGNIZEME_FORCE_LOW_LIGHT_LUX"],
            let forced = Double(rawForced),
            forced.isFinite,
            forced >= 0.0 {
-            return forced
+            return ALSReading(
+                lux: forced,
+                levelLux: Int64(forced.rounded()),
+                cieYLux: forced,
+                timestampTicks: 0,
+                serviceClass: "ForcedDebugALS",
+                clientTypeName: "DebugEnv",
+                isBuiltIn: true,
+                cieX: forced * 0.95047,
+                cieZ: forced * 1.08883
+            )
         }
         #endif
-        return resolvedAmbientLightSensor().readCurrentLux()?.lux
+        return resolvedAmbientLightSensor().readCurrentLux()
+    }
+
+    private func pollHardwareALSLux() -> Double? {
+        pollHardwareALSReading()?.lux
     }
 
     private func prepareEdgeLightForNewLockCycle() {
@@ -3141,6 +3683,7 @@ final class LockScreenUnlockAgent {
         if isEdgeLightActive || islandController.edgeLightController.isVisible {
             islandController.dismissEdgeLight(animated: false)
             isEdgeLightActive = false
+            alsPresenceStateMachine.setSelfIlluminationActive(false, timestamp: CACurrentMediaTime())
         }
     }
 
@@ -3153,6 +3696,7 @@ final class LockScreenUnlockAgent {
             if case .turnOff(let reason, _) = transition {
                 islandController.dismissEdgeLight(animated: false)
                 isEdgeLightActive = false
+                alsPresenceStateMachine.setSelfIlluminationActive(false, timestamp: CACurrentMediaTime())
                 recordEvent(
                     event: "edge_light_extinguished",
                     detail: "reason=\(reason.rawValue) immediate=true",
@@ -3161,6 +3705,7 @@ final class LockScreenUnlockAgent {
             } else if isEdgeLightActive || islandController.edgeLightController.isVisible {
                 islandController.dismissEdgeLight(animated: false)
                 isEdgeLightActive = false
+                alsPresenceStateMachine.setSelfIlluminationActive(false, timestamp: CACurrentMediaTime())
             }
         } else {
             applyEdgeLightTransition(transition)
@@ -3179,6 +3724,7 @@ final class LockScreenUnlockAgent {
                 animated: true
             )
             isEdgeLightActive = (diag != nil)
+            alsPresenceStateMachine.setSelfIlluminationActive(isEdgeLightActive, timestamp: CACurrentMediaTime())
             let luxText = filteredLux.map { String(format: "%.2f", $0) } ?? "nil"
             let savedBrightText = diag?.savedPreBoostBrightness.map { String(format: "%.2f", $0) } ?? "nil"
             recordEvent(
@@ -3206,6 +3752,7 @@ final class LockScreenUnlockAgent {
         case .turnOff(let reason, let immediate):
             islandController.dismissEdgeLight(animated: !immediate)
             isEdgeLightActive = false
+            alsPresenceStateMachine.setSelfIlluminationActive(false, timestamp: CACurrentMediaTime())
             recordEvent(
                 event: "edge_light_extinguished",
                 detail: "reason=\(reason.rawValue) immediate=\(immediate)",

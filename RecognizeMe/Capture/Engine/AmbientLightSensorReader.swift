@@ -51,8 +51,16 @@ nonisolated struct ALSReading: Equatable, Sendable {
     let lux: Double
     /// Integer `kIOHIDEventFieldAmbientLightSensorLevel` (`0x0C0000`) reported by the driver (`lx`).
     let levelLux: Int64
-    /// Floating-point `kIOHIDEventFieldAmbientLightColorComponent1` (`0x0C0008`, CIE Y in `lx`) when `ColorSpace == 1`.
+    /// Floating-point `kIOHIDEventFieldAmbientLightColorComponent0` (`0x0C0007`, CIE 1931 X) when `ColorSpace == 1`.
+    let cieX: Double?
+    /// Floating-point `kIOHIDEventFieldAmbientLightColorComponent1` (`0x0C0008`, CIE 1931 Y in `lx`) when `ColorSpace == 1`.
     let cieYLux: Double?
+    /// Floating-point `kIOHIDEventFieldAmbientLightColorComponent2` (`0x0C0009`, CIE 1931 Z) when `ColorSpace == 1`.
+    let cieZ: Double?
+    /// Driver-reported Correlated Color Temperature in Kelvin (`0x0C000A`) when finite and positive.
+    let colorTemperatureKelvin: Double?
+    /// Optional 4-channel raw spectral sensor counts (`0x0C0001...0x0C0004`, e.g., `AppleSPUVD6286`).
+    let rawChannels: SIMD4<Int64>?
     /// Mach absolute timestamp ticks reported on the HID event (`IOHIDEventGetTimeStamp`).
     let timestampTicks: UInt64
     /// Matched IOKit driver class / descriptor (e.g., `"AppleSPUVD6286"`).
@@ -69,15 +77,56 @@ nonisolated struct ALSReading: Equatable, Sendable {
         timestampTicks: UInt64,
         serviceClass: String,
         clientTypeName: String,
-        isBuiltIn: Bool = false
+        isBuiltIn: Bool = false,
+        cieX: Double? = nil,
+        cieZ: Double? = nil,
+        colorTemperatureKelvin: Double? = nil,
+        rawChannels: SIMD4<Int64>? = nil
     ) {
         self.lux = lux
         self.levelLux = levelLux
+        self.cieX = cieX
         self.cieYLux = cieYLux
+        self.cieZ = cieZ
+        self.colorTemperatureKelvin = colorTemperatureKelvin
+        self.rawChannels = rawChannels
         self.timestampTicks = timestampTicks
         self.serviceClass = serviceClass
         self.clientTypeName = clientTypeName
         self.isBuiltIn = isBuiltIn
+    }
+
+    /// `true` when all three finite non-negative CIE 1931 XYZ tristimulus components are present.
+    var hasTristimulusXYZ: Bool {
+        guard let x = cieX, let y = cieYLux, let z = cieZ else { return false }
+        return x.isFinite && y.isFinite && z.isFinite && x >= 0.0 && y >= 0.0 && z >= 0.0
+    }
+
+    /// Sum `X + Y + Z` of CIE 1931 tristimulus components when available.
+    var tristimulusSum: Double? {
+        guard let x = cieX, let y = cieYLux, let z = cieZ,
+              x.isFinite, y.isFinite, z.isFinite, x >= 0.0, y >= 0.0, z >= 0.0 else {
+            return nil
+        }
+        return x + y + z
+    }
+
+    /// CIE 1931 `(x, y, z)` chromaticity coordinates strictly when `X + Y + Z >= 0.05` (above dark-current noise floor).
+    var chromaticity: (x: Double, y: Double, z: Double)? {
+        guard let x = cieX, let y = cieYLux, let z = cieZ,
+              let sum = tristimulusSum, sum >= 0.05 else {
+            return nil
+        }
+        return (x / sum, y / sum, z / sum)
+    }
+
+    /// Ratio `Z / max(Y, 0.05)` capturing blue-band screen backscatter enrichment when `(Y + Z) >= 0.05`.
+    var blueRatioZOverY: Double? {
+        guard let y = cieYLux, let z = cieZ,
+              y.isFinite, z.isFinite, y >= 0.0, z >= 0.0, (y + z) >= 0.05 else {
+            return nil
+        }
+        return z / max(y, 0.05)
     }
 }
 
@@ -88,9 +137,38 @@ nonisolated struct ALSServiceDiagnostic: Codable, Equatable, Sendable {
     let isBuiltIn: Bool
     let clientTypeName: String
     let levelLux: Int64?
+    let cieX: Double?
     let cieYLux: Double?
+    let cieZ: Double?
+    let colorTemperatureKelvin: Double?
     let resolvedLux: Double?
     let timestampTicks: UInt64?
+
+    init(
+        ioClass: String,
+        product: String?,
+        isBuiltIn: Bool,
+        clientTypeName: String,
+        levelLux: Int64?,
+        cieYLux: Double?,
+        resolvedLux: Double?,
+        timestampTicks: UInt64?,
+        cieX: Double? = nil,
+        cieZ: Double? = nil,
+        colorTemperatureKelvin: Double? = nil
+    ) {
+        self.ioClass = ioClass
+        self.product = product
+        self.isBuiltIn = isBuiltIn
+        self.clientTypeName = clientTypeName
+        self.levelLux = levelLux
+        self.cieX = cieX
+        self.cieYLux = cieYLux
+        self.cieZ = cieZ
+        self.colorTemperatureKelvin = colorTemperatureKelvin
+        self.resolvedLux = resolvedLux
+        self.timestampTicks = timestampTicks
+    }
 }
 
 /// Strictly read-only snapshot of all ambient light sensors and laptop lid state for diagnostics.
@@ -159,8 +237,15 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         static let eventTypeAmbientLightSensor: Int64 = 12
         static let fieldBase: UInt32 = 12 << 16  // 0x000C0000
         static let fieldLevel: UInt32 = fieldBase | 0
+        static let fieldChannel0: UInt32 = fieldBase | 1
+        static let fieldChannel1: UInt32 = fieldBase | 2
+        static let fieldChannel2: UInt32 = fieldBase | 3
+        static let fieldChannel3: UInt32 = fieldBase | 4
         static let fieldColorSpace: UInt32 = fieldBase | 6
+        static let fieldColorComponent0: UInt32 = fieldBase | 7 // CIE X when ColorSpace == 1
         static let fieldColorComponent1: UInt32 = fieldBase | 8 // CIE Y (photopic lux) when ColorSpace == 1
+        static let fieldColorComponent2: UInt32 = fieldBase | 9 // CIE Z when ColorSpace == 1
+        static let fieldColorTemperature: UInt32 = fieldBase | 10 // Correlated Color Temperature (K)
         static let colorSpaceXYZ: Int64 = 1
 
         // IOHIDEventSystemClient type values:
@@ -458,7 +543,10 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
                     levelLux: reading?.levelLux,
                     cieYLux: reading?.cieYLux,
                     resolvedLux: reading?.lux,
-                    timestampTicks: reading?.timestampTicks
+                    timestampTicks: reading?.timestampTicks,
+                    cieX: reading?.cieX,
+                    cieZ: reading?.cieZ,
+                    colorTemperatureKelvin: reading?.colorTemperatureKelvin
                 ))
             }
             if currentCollected.contains(where: { $0.resolvedLux != nil }) {
@@ -613,13 +701,32 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
         }
 
         let colorSpace = syms.getInt(eventPtr, HIDConstants.fieldColorSpace)
+        let cieX: Double?
         let cieY: Double?
+        let cieZ: Double?
         if colorSpace == HIDConstants.colorSpaceXYZ {
+            let xVal = syms.getFloat(eventPtr, HIDConstants.fieldColorComponent0)
             let yVal = syms.getFloat(eventPtr, HIDConstants.fieldColorComponent1)
+            let zVal = syms.getFloat(eventPtr, HIDConstants.fieldColorComponent2)
+            cieX = (xVal.isFinite && xVal >= 0.0) ? xVal : nil
             cieY = (yVal.isFinite && yVal >= 0.0) ? yVal : nil
+            cieZ = (zVal.isFinite && zVal >= 0.0) ? zVal : nil
         } else {
+            cieX = nil
             cieY = nil
+            cieZ = nil
         }
+
+        let rawCCT = syms.getFloat(eventPtr, HIDConstants.fieldColorTemperature)
+        let cctKelvin: Double? = (rawCCT.isFinite && rawCCT >= 500.0 && rawCCT <= 50_000.0) ? rawCCT : nil
+
+        let ch0 = syms.getInt(eventPtr, HIDConstants.fieldChannel0)
+        let ch1 = syms.getInt(eventPtr, HIDConstants.fieldChannel1)
+        let ch2 = syms.getInt(eventPtr, HIDConstants.fieldChannel2)
+        let ch3 = syms.getInt(eventPtr, HIDConstants.fieldChannel3)
+        let channels: SIMD4<Int64>? = (ch0 >= 0 && ch1 >= 0 && ch2 >= 0 && ch3 >= 0 && (ch0 | ch1 | ch2 | ch3) > 0)
+            ? SIMD4<Int64>(ch0, ch1, ch2, ch3)
+            : nil
 
         // Prefer continuous CIE Y lux when consistent with integer `Level` for smooth fractional resolution.
         let levelDouble = Double(level)
@@ -642,7 +749,11 @@ nonisolated final class IOHIDAmbientLightSensorReader: AmbientLightSensorProvidi
             timestampTicks: timestamp,
             serviceClass: s.matchedServiceClass,
             clientTypeName: s.activeClientTypeName,
-            isBuiltIn: s.matchedServiceIsBuiltIn
+            isBuiltIn: s.matchedServiceIsBuiltIn,
+            cieX: cieX,
+            cieZ: cieZ,
+            colorTemperatureKelvin: cctKelvin,
+            rawChannels: channels
         )
     }
 

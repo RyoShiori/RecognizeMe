@@ -68,6 +68,7 @@ nonisolated enum LockScreenUserIntentInputKind: String, Equatable, Sendable {
     case leftMouseDown
     case rightMouseDown
     case otherMouseDown
+    case pointerActivity
 
     /// Only `.keyDown` can possibly deposit a character into `loginwindow`'s focused `NSSecureTextField`.
     var mayHaveInsertedCharacterIntoPasswordField: Bool {
@@ -78,8 +79,10 @@ nonisolated enum LockScreenUserIntentInputKind: String, Equatable, Sendable {
 nonisolated enum LockScreenUnlockGateTrigger: Equatable, Sendable {
     /// Trigger A: Observed continuous post-lock absence >= threshold, then face appeared.
     case arrivalAfterAbsence(absenceDurationSeconds: TimeInterval)
-    /// Trigger B: User pressed any key or clicked mouse after lock UI was presented.
+    /// Trigger B: User pressed any key, clicked mouse, or intentionally interacted with trackpad/mouse.
     case userIntentInput(kind: LockScreenUserIntentInputKind, eventMediaTime: CFTimeInterval)
+    /// Trigger ALS: Ambient Light Sensor detected human sit-down arrival in front of the device.
+    case alsPresence(resumedAfterInterruptionSeconds: TimeInterval?)
     /// Sleep/display wake or screensaver dismissal into lock screen (wake action itself is explicit intent).
     case wakeFromSleep
     /// Delayed-unlock gate disabled by user in System Settings.
@@ -91,6 +94,11 @@ nonisolated enum LockScreenUnlockGateTrigger: Equatable, Sendable {
             return String(format: "arrival_after_absence(absenceSec=%.2f)", absenceSec)
         case .userIntentInput(let kind, _):
             return "user_intent_input(kind=\(kind.rawValue))"
+        case .alsPresence(let interruptedSec):
+            if let sec = interruptedSec {
+                return String(format: "als_presence(interruptedSec=%.2f)", sec)
+            }
+            return "als_presence"
         case .wakeFromSleep:
             return "wake_from_sleep"
         case .gateDisabled:
@@ -293,6 +301,20 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
         }
     }
 
+    /// Refreshes trigger to `.wakeFromSleep` when waking from parked ALS standby so any prior
+    /// parked `.keyDown` timestamp does not leak into `LockScreenPasswordInjector`.
+    @discardableResult
+    mutating func refreshForWakeFromSleep() -> LockScreenUnlockGateTransition {
+        switch state {
+        case .observingAbsence, .absenceSatisfied, .allowed:
+            let trigger = LockScreenUnlockGateTrigger.wakeFromSleep
+            state = .allowed(trigger)
+            return .opened(trigger)
+        case .inactive:
+            return .unchanged
+        }
+    }
+
     /// Opens an active observation cycle immediately if the user disables the delayed-unlock setting.
     @discardableResult
     mutating func openBecauseDisabledInSettings() -> LockScreenUnlockGateTransition {
@@ -303,6 +325,52 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
             return .opened(trigger)
         case .allowed:
             return .ignoredAlreadyAllowed
+        case .inactive:
+            return .unchanged
+        }
+    }
+
+    /// Opens an active observation cycle (or refreshes trigger to hands-free ALS wake after camera parking)
+    /// when ALS confirms human sit-down arrival in front of the device.
+    @discardableResult
+    mutating func openForALSPresence(
+        resumedAfterInterruptionSeconds: TimeInterval? = nil
+    ) -> LockScreenUnlockGateTransition {
+        let trigger = LockScreenUnlockGateTrigger.alsPresence(
+            resumedAfterInterruptionSeconds: resumedAfterInterruptionSeconds
+        )
+        switch state {
+        case .observingAbsence, .absenceSatisfied:
+            state = .allowed(trigger)
+            return .opened(trigger)
+        case .allowed:
+            // Refresh trigger so a prior parked keyDown timestamp does not leak into a hands-free ALS wake.
+            state = .allowed(trigger)
+            return .opened(trigger)
+        case .inactive:
+            return .unchanged
+        }
+    }
+
+    /// Records a device-interaction wake from either post-lock observation or parked ALS standby.
+    /// Ensures a `.keyDown` wake (e.g., pressing Spacebar after camera parked) always updates
+    /// `intentTriggerKeyDownMediaTime` for `LockScreenPasswordInjector`'s single-character cleanup.
+    @discardableResult
+    mutating func recordWakeIntentInput(
+        kind: LockScreenUserIntentInputKind,
+        eventMediaTime: CFTimeInterval
+    ) -> LockScreenUnlockGateTransition {
+        guard let lockTime, eventMediaTime >= lockTime else {
+            return .unchanged
+        }
+        switch state {
+        case .observingAbsence, .absenceSatisfied, .allowed:
+            let trigger = LockScreenUnlockGateTrigger.userIntentInput(
+                kind: kind,
+                eventMediaTime: eventMediaTime
+            )
+            state = .allowed(trigger)
+            return .opened(trigger)
         case .inactive:
             return .unchanged
         }
@@ -319,6 +387,41 @@ nonisolated struct LockScreenHIDInputSnapshot: Equatable, Sendable {
     let secondsSinceRightMouseDown: CFTimeInterval
     let secondsSinceOtherMouseDown: CFTimeInterval
     let activeModifierFlags: CGEventFlags
+    /// Minimum age across pointer motion, drag, and scroll wheel events (`.infinity` when omitted in legacy tests).
+    let secondsSincePointerActivity: CFTimeInterval
+
+    init(
+        mediaTime: CFTimeInterval,
+        secondsSinceKeyDown: CFTimeInterval,
+        secondsSinceFlagsChanged: CFTimeInterval,
+        secondsSinceLeftMouseDown: CFTimeInterval,
+        secondsSinceRightMouseDown: CFTimeInterval,
+        secondsSinceOtherMouseDown: CFTimeInterval,
+        activeModifierFlags: CGEventFlags,
+        secondsSincePointerActivity: CFTimeInterval = .infinity
+    ) {
+        self.mediaTime = mediaTime
+        self.secondsSinceKeyDown = secondsSinceKeyDown
+        self.secondsSinceFlagsChanged = secondsSinceFlagsChanged
+        self.secondsSinceLeftMouseDown = secondsSinceLeftMouseDown
+        self.secondsSinceRightMouseDown = secondsSinceRightMouseDown
+        self.secondsSinceOtherMouseDown = secondsSinceOtherMouseDown
+        self.activeModifierFlags = activeModifierFlags
+        self.secondsSincePointerActivity = secondsSincePointerActivity
+    }
+
+    /// Minimum finite non-negative age across all interactive HID channels (keyboard, mouse buttons, trackpad/pointer).
+    var minInteractionAgeSeconds: CFTimeInterval {
+        let candidates = [
+            secondsSinceKeyDown,
+            secondsSinceFlagsChanged,
+            secondsSinceLeftMouseDown,
+            secondsSinceRightMouseDown,
+            secondsSinceOtherMouseDown,
+            secondsSincePointerActivity,
+        ].filter { $0.isFinite && $0 >= 0.0 }
+        return candidates.min() ?? .infinity
+    }
 }
 
 nonisolated struct LockScreenDetectedIntentInput: Equatable, Sendable {
@@ -342,8 +445,17 @@ nonisolated struct SystemLockScreenHIDInputReader: LockScreenHIDInputReading {
         let leftMouse = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
         let rightMouse = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDown)
         let otherMouse = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .otherMouseDown)
+        let mouseMoved = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        let leftDragged = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDragged)
+        let rightDragged = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDragged)
+        let otherDragged = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .otherMouseDragged)
+        let scrollWheel = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .scrollWheel)
         let flags = CGEventSource.flagsState(.hidSystemState)
         let now = CACurrentMediaTime()
+
+        let pointerAges = [mouseMoved, leftDragged, rightDragged, otherDragged, scrollWheel]
+            .filter { $0.isFinite && $0 >= 0.0 }
+        let pointerAge = pointerAges.min() ?? .infinity
 
         return LockScreenHIDInputSnapshot(
             mediaTime: now,
@@ -352,7 +464,8 @@ nonisolated struct SystemLockScreenHIDInputReader: LockScreenHIDInputReading {
             secondsSinceLeftMouseDown: leftMouse,
             secondsSinceRightMouseDown: rightMouse,
             secondsSinceOtherMouseDown: otherMouse,
-            activeModifierFlags: flags
+            activeModifierFlags: flags,
+            secondsSincePointerActivity: pointerAge
         )
     }
 }
@@ -371,6 +484,7 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
     ]
 
     private let jitterToleranceSeconds: TimeInterval
+    private let requiredPointerStillnessSeconds: TimeInterval
     private var isArmed: Bool = false
     private var minimumEventMediaTime: CFTimeInterval = 0
     private var baselineKeyDownEventTime: CFTimeInterval = -.infinity
@@ -378,12 +492,20 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
     private var baselineLeftMouseDownEventTime: CFTimeInterval = -.infinity
     private var baselineRightMouseDownEventTime: CFTimeInterval = -.infinity
     private var baselineOtherMouseDownEventTime: CFTimeInterval = -.infinity
+    private var enablePointerWakeAfterStillness: Bool = false
+    private var minimumPointerEventMediaTime: CFTimeInterval = 0
+    private var baselinePointerActivityEventTime: CFTimeInterval = -.infinity
+    private var isPointerWakeArmed: Bool = false
     private var lastMomentaryModifiers: CGEventFlags = []
     private var lastCapsLockEnabled: Bool = false
     private var awaitingInitialModifierRelease: Bool = false
 
-    init(jitterToleranceSeconds: TimeInterval = LockScreenUnlockGateDefaults.inputTimestampJitterToleranceSeconds) {
+    init(
+        jitterToleranceSeconds: TimeInterval = LockScreenUnlockGateDefaults.inputTimestampJitterToleranceSeconds,
+        requiredPointerStillnessSeconds: TimeInterval = 0.45
+    ) {
         self.jitterToleranceSeconds = max(0.0, jitterToleranceSeconds)
+        self.requiredPointerStillnessSeconds = max(0.0, requiredPointerStillnessSeconds)
     }
 
     var armed: Bool { isArmed }
@@ -396,6 +518,10 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
         baselineLeftMouseDownEventTime = -.infinity
         baselineRightMouseDownEventTime = -.infinity
         baselineOtherMouseDownEventTime = -.infinity
+        enablePointerWakeAfterStillness = false
+        minimumPointerEventMediaTime = 0
+        baselinePointerActivityEventTime = -.infinity
+        isPointerWakeArmed = false
         lastMomentaryModifiers = []
         lastCapsLockEnabled = false
         awaitingInitialModifierRelease = false
@@ -403,9 +529,14 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
 
     /// Captures the post-lock HID baseline. Events timestamped before `minimumEventMediaTime`
     /// or before the baseline event time (+ jitter tolerance) are ignored.
+    /// When `enablePointerWakeAfterStillness` is `true`, trackpad/mouse movement & scroll also wake
+    /// recognition strictly after `minimumPointerEventMediaTime` and observed pointer stillness.
     mutating func arm(
         baseline: LockScreenHIDInputSnapshot,
-        minimumEventMediaTime: CFTimeInterval
+        minimumEventMediaTime: CFTimeInterval,
+        enablePointerWakeAfterStillness: Bool = false,
+        minimumPointerEventMediaTime: CFTimeInterval? = nil,
+        pointerAlreadyStill: Bool = false
     ) {
         self.isArmed = true
         self.minimumEventMediaTime = max(baseline.mediaTime, minimumEventMediaTime)
@@ -428,6 +559,20 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
         self.baselineOtherMouseDownEventTime = Self.estimatedEventTime(
             mediaTime: baseline.mediaTime,
             secondsSince: baseline.secondsSinceOtherMouseDown
+        )
+        self.enablePointerWakeAfterStillness = enablePointerWakeAfterStillness
+        self.minimumPointerEventMediaTime = max(
+            self.minimumEventMediaTime,
+            minimumPointerEventMediaTime ?? self.minimumEventMediaTime
+        )
+        self.baselinePointerActivityEventTime = Self.estimatedEventTime(
+            mediaTime: baseline.mediaTime,
+            secondsSince: baseline.secondsSincePointerActivity
+        )
+        self.isPointerWakeArmed = enablePointerWakeAfterStillness && (
+            pointerAlreadyStill
+                || (baseline.mediaTime >= self.minimumPointerEventMediaTime
+                    && baseline.secondsSincePointerActivity >= requiredPointerStillnessSeconds)
         )
         let momentary = baseline.activeModifierFlags.intersection(Self.momentaryModifierMask)
         self.lastMomentaryModifiers = momentary
@@ -516,6 +661,30 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
 
         lastMomentaryModifiers = currentMomentary
         lastCapsLockEnabled = currentCapsLock
+
+        // 4. Optional settled trackpad/mouse movement & scroll wake (enabled strictly in ALS standby
+        //    after post-lock grace + observed stillness, preventing Hot Corner deceleration false wakes).
+        if enablePointerWakeAfterStillness {
+            let pointerEventTime = Self.estimatedEventTime(
+                mediaTime: snapshot.mediaTime,
+                secondsSince: snapshot.secondsSincePointerActivity
+            )
+            if !isPointerWakeArmed {
+                if pointerEventTime.isFinite && pointerEventTime > baselinePointerActivityEventTime {
+                    baselinePointerActivityEventTime = pointerEventTime
+                }
+                if snapshot.mediaTime >= minimumPointerEventMediaTime
+                    && snapshot.secondsSincePointerActivity >= requiredPointerStillnessSeconds {
+                    isPointerWakeArmed = true
+                }
+            } else if pointerEventTime.isFinite
+                && pointerEventTime >= minimumPointerEventMediaTime
+                && pointerEventTime > (baselinePointerActivityEventTime + jitterToleranceSeconds) {
+                baselinePointerActivityEventTime = pointerEventTime
+                return LockScreenDetectedIntentInput(kind: .pointerActivity, eventMediaTime: pointerEventTime)
+            }
+        }
+
         return nil
     }
 
