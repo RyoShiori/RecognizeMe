@@ -288,6 +288,7 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var activeCycleAllowsTransientRecovery: Bool = false
     @ObservationIgnored private var transientCameraRetryCount: Int = 0
     @ObservationIgnored private var cameraRetryTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var consoleSpaceSettleTask: Task<Void, Never>? = nil
     @ObservationIgnored private var readinessRefreshTask: Task<Void, Never>? = nil
     @ObservationIgnored private var pendingReadinessFollowUp: Bool = false
     @ObservationIgnored private var pendingForcePublish: Bool = false
@@ -574,6 +575,8 @@ final class LockScreenUnlockAgent {
         modelPrewarmTask = nil
         modelEvictionTask?.cancel()
         modelEvictionTask = nil
+        consoleSpaceSettleTask?.cancel()
+        consoleSpaceSettleTask = nil
         isDisplayAsleep = false
         displayPausedForSleep = false
         lastSleepWakeMediaTime = nil
@@ -1256,6 +1259,8 @@ final class LockScreenUnlockAgent {
 
         // Finish any in-flight brightness restore synchronously before physical display ownership moves.
         islandController.edgeLightController.finishPendingBrightnessRestoreSynchronously()
+        consoleSpaceSettleTask?.cancel()
+        consoleSpaceSettleTask = nil
         cancelActiveLockCycle(dismissIsland: false)
         modelPrewarmTask?.cancel()
         modelPrewarmTask = nil
@@ -1284,6 +1289,7 @@ final class LockScreenUnlockAgent {
         if configuration.startIslandController {
             islandController.refreshForConsoleActivation()
             activeSpaceID = islandController.spaceManager.activeSpaceID
+            scheduleConsoleSpaceSettleRefresh()
         }
 
         let shouldPresent = snapshot.shouldPresentLockIsland
@@ -1430,7 +1436,9 @@ final class LockScreenUnlockAgent {
                     }
                 }
             }
-            let needsStorageRetry = self.vaultLoadFailure != nil || self.readinessState == .lockedOut(reason: .system)
+            let needsStorageRetry = self.vaultLoadFailure != nil
+                || self.readinessState == .noEscrowedSecret
+                || self.readinessState == .lockedOut(reason: .system)
             if needsStorageRetry {
                 let summary = await self.pipelineRuntime.adjudicator.readinessSummary(retryUnavailable: true)
                 guard self.isCycleActive(cycleID) else { return }
@@ -2806,7 +2814,24 @@ final class LockScreenUnlockAgent {
         hasInstalledWorkspaceObservers = true
     }
 
-    private func handleWorkspaceSessionResignedActive() {
+    private func scheduleConsoleSpaceSettleRefresh() {
+        consoleSpaceSettleTask?.cancel()
+        consoleSpaceSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isRunning,
+                  self.sessionMonitor.isCurrentlyOnConsole,
+                  self.configuration.startIslandController else {
+                return
+            }
+            self.consoleSpaceSettleTask = nil
+            self.islandController.refreshForConsoleActivation()
+            self.activeSpaceID = self.islandController.spaceManager.activeSpaceID
+        }
+    }
+
+    func handleWorkspaceSessionResignedActive() {
         guard isRunning, startupPolicyState.isReady else { return }
         sessionMonitor.recalibrateNow()
         if !sessionMonitor.isCurrentlyOnConsole {
@@ -2821,11 +2846,50 @@ final class LockScreenUnlockAgent {
         }
     }
 
-    private func handleWorkspaceSessionBecameActive() {
+    func handleWorkspaceSessionBecameActive() {
         guard isRunning, startupPolicyState.isReady else { return }
         sessionMonitor.recalibrateForWake()
         guard sessionMonitor.snapshot.isOnConsole, sessionMonitor.isCurrentlyOnConsole else { return }
-        guard sessionMonitor.snapshot.shouldPresentLockIsland else { return }
+
+        if !sessionMonitor.snapshot.shouldPresentLockIsland {
+            // Returning directly to an unlocked desktop (e.g., Menu Bar Fast User Switching authenticated
+            // before console handover, including coalesced resign+becomeActive transitions): re-validate
+            // the CGS lock-screen space for the next lock, clear stale display-sleep state, reset any
+            // lockout accumulated prior to off-console manual unlock, and retry transient storage misses.
+            isDisplayAsleep = false
+            displayPausedForSleep = false
+            pausedForScreenSaver = false
+            lastSleepWakeMediaTime = nil
+            if configuration.startIslandController {
+                islandController.refreshForConsoleActivation()
+                activeSpaceID = islandController.spaceManager.activeSpaceID
+                scheduleConsoleSpaceSettleRefresh()
+            }
+            previousOnConsole = true
+            isConsoleSessionActive = true
+            previousLockPresented = false
+            isScreenLocked = false
+            let shouldResetManualAuth = sawLockBeforeOrDuringOffConsole
+            sawLockBeforeOrDuringOffConsole = false
+            let needsReadinessRefresh = shouldResetManualAuth
+                || vaultLoadFailure != nil
+                || readinessState == .noEscrowedSecret
+                || readinessState == .lockedOut(reason: .system)
+            if needsReadinessRefresh {
+                recordEvent(
+                    event: "workspace_session_became_active_unlocked_recovery",
+                    detail: "manualAuthReset=\(shouldResetManualAuth) readiness=\(readinessState)"
+                )
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning else { return }
+                    if shouldResetManualAuth {
+                        _ = await self.pipelineRuntime.adjudicator.resetLockoutAfterPasscodeAuth()
+                    }
+                    await self.refreshReadinessState(forcePublish: true, retryUnavailable: true)
+                }
+            }
+            return
+        }
 
         // Belt-and-suspenders recovery: if a rapid profile switch coalesced resign+becomeActive so
         // `sessionMonitor.snapshot` remained locked without emitting a change, restart Face Unlock.
@@ -2839,6 +2903,7 @@ final class LockScreenUnlockAgent {
         if configuration.startIslandController {
             islandController.refreshForConsoleActivation()
             activeSpaceID = islandController.spaceManager.activeSpaceID
+            scheduleConsoleSpaceSettleRefresh()
         }
         sawLockBeforeOrDuringOffConsole = false
         previousLockPresented = true
@@ -2904,7 +2969,7 @@ final class LockScreenUnlockAgent {
         }
 
         lastSleepWakeMediaTime = CACurrentMediaTime()
-        if vaultLoadFailure != nil || readinessState == .lockedOut(reason: .system) {
+        if vaultLoadFailure != nil || readinessState == .noEscrowedSecret || readinessState == .lockedOut(reason: .system) {
             Task { await refreshReadinessState(retryUnavailable: true) }
         }
         sessionMonitor.recalibrateForWake()

@@ -694,6 +694,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
     private let postDeleteSettleNanoseconds: UInt64
     private let screenSaverWakeTimeoutMilliseconds: Double
     private let modifierReleaseTimeoutMilliseconds: Double
+    private let focusSettleTimeoutMilliseconds: Double
     private let maxReceiptAgeSeconds: TimeInterval
     private let monotonicNowProvider: @Sendable () -> TimeInterval?
 
@@ -719,6 +720,7 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         postDeleteSettleMilliseconds: Double = 35.0,
         screenSaverWakeTimeoutMilliseconds: Double = 1_200.0,
         modifierReleaseTimeoutMilliseconds: Double = 600.0,
+        focusSettleTimeoutMilliseconds: Double = 360.0,
         maxReceiptAgeSeconds: TimeInterval = 5.0,
         monotonicNowProvider: @escaping @Sendable () -> TimeInterval? = { RecognizeMeMonotonicClock.continuousSeconds() }
     ) {
@@ -734,13 +736,17 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         self.postDeleteSettleNanoseconds = UInt64(max(0.0, postDeleteSettleMilliseconds) * 1_000_000.0)
         self.screenSaverWakeTimeoutMilliseconds = max(100.0, screenSaverWakeTimeoutMilliseconds)
         self.modifierReleaseTimeoutMilliseconds = max(50.0, modifierReleaseTimeoutMilliseconds)
+        self.focusSettleTimeoutMilliseconds = max(0.0, focusSettleTimeoutMilliseconds)
         self.maxReceiptAgeSeconds = max(0.5, maxReceiptAgeSeconds)
         self.monotonicNowProvider = monotonicNowProvider
     }
 
     /// Pre-checks Accessibility permission & password field focus without touching Keychain.
-    /// When `allowPendingLockUI` is `true` and an idle ScreenSaver is active (`isLockUIShowing == false`),
-    /// confirms AX trust and locked session while deferring focused-element verification until after wake.
+    /// When `allowPendingLockUI` is `true` and either an idle ScreenSaver is active (`isLockUIShowing == false`)
+    /// or `loginwindow` has not yet transferred AX focus onto its `AXSecureTextField` (`.noFocusedElement`,
+    /// e.g. immediately after Fast User Switching or global `notifyd` clobbering), confirms AX trust and locked
+    /// session while deferring final `AXSecureTextField` focus verification to `redeemAndInject`'s bounded settle loop.
+    /// Untrusted focus targets, self-PID focus, and `.userAlreadyTyping` still abort immediately.
     func preflightFocusCheck(
         allowPendingLockUI: Bool = false,
         maxAllowedExistingCharacters: Int = 0
@@ -754,10 +760,17 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
             }
             return .focusedSecureField(ownerPID: 0)
         }
-        return focusChecker.verifyPasswordFieldFocus(
+        let result = focusChecker.verifyPasswordFieldFocus(
             requireEmptyField: true,
             maxAllowedExistingCharacters: maxAllowedExistingCharacters
         )
+        if allowPendingLockUI,
+           case .notFocused(.noFocusedElement, _) = result,
+           focusChecker.permitsLockScreenControl(),
+           focusChecker.isSessionLocked() {
+            return .focusedSecureField(ownerPID: 0)
+        }
+        return result
     }
 
     /// Verifies the single-use `UnlockAuthorizationReceipt` against `adjudicator`, ensures the Lock UI
@@ -911,12 +924,52 @@ nonisolated final class LockScreenPasswordInjector: Sendable {
         let lockUIPrepMs = (CACurrentMediaTime() - prepStart) * 1_000.0
 
         // 4c. Confirm Accessibility trust, focused empty password box, and zero manual typing BEFORE touching Keychain!
+        //     During Fast User Switching or global `notifyd` clobbering, `loginwindow` may briefly report
+        //     `.noFocusedElement` while handing focus onto its `AXSecureTextField`; wait boundedly without
+        //     ever relaxing trusted-owner, empty-field, or manual-typing invariants.
         let maxAllowedExistingCharacters = (intentTriggerKeyDownAt != nil || isWakePassthrough) ? 1 : 0
-        let verifiedOwnerPID: pid_t
-        switch focusChecker.verifyPasswordFieldFocus(
+        var focusCheckResult = focusChecker.verifyPasswordFieldFocus(
             requireEmptyField: true,
             maxAllowedExistingCharacters: maxAllowedExistingCharacters
-        ) {
+        )
+        if case .notFocused(.noFocusedElement, _) = focusCheckResult,
+           focusSettleTimeoutMilliseconds > 0 {
+            let settleStart = CACurrentMediaTime()
+            let settleDeadline = settleStart + (focusSettleTimeoutMilliseconds / 1_000.0)
+            let wakeNudgeAt = settleStart + (focusSettleTimeoutMilliseconds * 0.5 / 1_000.0)
+            var sentWakeShift = wokeScreenSaver
+
+            while CACurrentMediaTime() < settleDeadline {
+                guard focusChecker.permitsLockScreenControl() else {
+                    return .aborted(.accessibilityNotTrusted)
+                }
+                guard focusChecker.isSessionLocked() else {
+                    return .aborted(.sessionNotLocked)
+                }
+                if !sentWakeShift && CACurrentMediaTime() >= wakeNudgeAt {
+                    sentWakeShift = true
+                    _ = eventPoster.postScreenSaverWakeShift()
+                }
+                Self.sleepNanoseconds(Self.pollIntervalNanoseconds)
+                focusChecker.clearCachedFocus()
+                focusCheckResult = focusChecker.verifyPasswordFieldFocus(
+                    requireEmptyField: true,
+                    maxAllowedExistingCharacters: maxAllowedExistingCharacters
+                )
+                switch focusCheckResult {
+                case .focusedSecureField:
+                    break
+                case .notFocused(.noFocusedElement, _):
+                    continue
+                case .notFocused:
+                    break
+                }
+                break
+            }
+        }
+
+        let verifiedOwnerPID: pid_t
+        switch focusCheckResult {
         case .focusedSecureField(let pid):
             verifiedOwnerPID = pid
         case .notFocused(.accessibilityNotTrusted, _):

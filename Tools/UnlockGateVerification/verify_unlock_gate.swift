@@ -5679,6 +5679,311 @@ private struct UnlockGateVerificationRunner {
             check("T39d Cross-Profile injector fixture", false, String(describing: error))
         }
 
+        // ---------------------------------------------------------------------
+        // T39e (Issue #20): Off-Console Display Sleep Reset, Coalesced Menu Bar FUS Unlocked Return,
+        //       Transient noEscrowedSecret Self-Healing & Subsequent Face Unlock Recovery
+        // ---------------------------------------------------------------------
+        do {
+            let fix = try await makeEnrolledFixture(tag: "t39e")
+            let logURL = dir.appendingPathComponent("t39e-events.jsonl")
+            let sessionBox = MultiProfileSessionBox()
+            sessionBox.state = .unlocked
+            let displayAsleepFlag = Mutex<Bool>(false)
+
+            let monitor = LockScreenSessionMonitor(
+                lockDebounce: 0.01,
+                unlockDebounce: 0.01,
+                deferInitialQuery: true,
+                sessionLockStateProvider: { sessionBox.state },
+                lockUIShowingProvider: { sessionBox.uiConfirmed },
+                confirmedLockUIShowingProvider: { sessionBox.uiConfirmed },
+                screenSaverRunningProvider: { false },
+                wallClockEpochProvider: { sessionBox.nowEpoch },
+                displayAsleepProvider: { displayAsleepFlag.withLock { $0 } }
+            )
+            let mockCamera = ScriptedLockCameraFeed()
+            let mockFocus = MockPasswordFocusChecker()
+            let poster = RecordingKeystrokePoster()
+            let injector = LockScreenPasswordInjector(
+                escrowVault: fix.escrow,
+                focusChecker: mockFocus,
+                eventPoster: poster,
+                interCharacterDelayMilliseconds: 0.0,
+                preReturnDelayMilliseconds: 0.0,
+                postWakeSettleMilliseconds: 0.0,
+                initialLockUISettleMilliseconds: 0.0,
+                revealPasswordFieldBeforeTyping: false,
+                revealFieldSettleMilliseconds: 0.0,
+                postDeleteSettleMilliseconds: 0.0
+            )
+            let agent = LockScreenUnlockAgent(
+                configuration: LockScreenUnlockAgentConfiguration(
+                    attachToCGSSpace: false,
+                    startIslandController: false,
+                    publishSystemStatusSnapshots: false,
+                    muteAudio: true,
+                    lockAppearSettleSeconds: 0.01,
+                    eventLogURL: logURL
+                ),
+                initialSettings: RecognizeMeSettings(delayUnlockAfterLock: false, reauthTimeoutSeconds: 0.0),
+                preserveConfigurationLimits: true,
+                pipelineRuntime: RecognitionPipelineRuntime(adjudicator: fix.adjudicator),
+                externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: InMemoryKeychainBackend()),
+                permissions: AgentSystemPermissions(
+                    cameraAuthorizationProvider: { .authorized },
+                    controlAccessProvider: { grantedControl },
+                    loginItemStateProvider: { .enabled }
+                ),
+                passwordInjector: injector,
+                cameraFeed: mockCamera,
+                sessionMonitor: monitor,
+                legacyKeychainMigrationHandler: { .alreadyCompleted },
+                authenticationSessionFactory: { minSpan in
+                    let inner = AuthenticationSession(
+                        provider: T39FacePrintProvider(baseVec: enrolledVec),
+                        adjudicator: fix.adjudicator,
+                        antiSpoofingEvaluator: AntiSpoofingEvaluator(
+                            modelProvider: T39LiveAntiSpoofProvider(),
+                            auditLogURL: fix.padAuditURL
+                        ),
+                        minFaceSpanRatio: minSpan,
+                        minDetectionConfidence: FaceProximityGeometry.defaultMinDetectionConfidence
+                    )
+                    return ScriptedAgentAuthSession(inner: inner, observation: VNFaceObservation(boundingBox: closeRect))
+                }
+            )
+            defer {
+                agent.stop()
+                agent.islandController.stop()
+            }
+
+            agent.start()
+            await agent.waitForStartupReady()
+            let initialReady = (agent.readinessState == .ready(enrolledUserCount: 1))
+
+            // 1. Switch to Profile 2 (off-console, Profile 1 locked in background) and display sleeps while off-console.
+            //    Also simulate transient Keychain escrow miss during off-console handover.
+            sessionBox.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: sessionBox.nowEpoch, isOnConsole: false)
+            agent.handleWorkspaceSessionResignedActive()
+            displayAsleepFlag.withLock { $0 = true }
+            monitor.markDisplayAsleepForSleepNotification()
+            let displayMarkedAsleep = monitor.isDisplayAsleep
+
+            // Profile 2 is active and does NOT have RecognizeMe: Profile 1 camera must NEVER start and failure counters stay 0.
+            let cameraNeverStartedOffConsole = (!mockCamera.isRunning && mockCamera.startCount == 0)
+            let countersBeforeReturn = await fix.adjudicator.counters()
+
+            // Simulate transient escrow unavailability (`readinessSummary` observes `hasSecret() == false` -> `.noEscrowedSecret`);
+            // `UnlockAdjudicator` must NOT permanently cache `false`, so once Keychain unlocks again `syncState()` self-heals!
+            try fix.escrow.clearSecret()
+            await agent.refreshReadinessState(forcePublish: false, retryUnavailable: true)
+            let transientNoEscrow = (agent.readinessState == .noEscrowedSecret)
+            try fix.escrow.storeSecret(Data(expectedPasscode.utf8), label: "T39e Recovered Escrow")
+            let healedOnSyncState = (await fix.adjudicator.syncState() == .ready(enrolledUserCount: 1))
+
+            // 2. Display is now awake when console ownership returns via `kCGNotifyGUIConsoleSessionChanged` (`isWake: false`)
+            //    to an already-locked session -> `monitor.isDisplayAsleep` MUST clear and calibration timer MUST resume!
+            displayAsleepFlag.withLock { $0 = false }
+            sessionBox.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: sessionBox.nowEpoch, isOnConsole: true)
+            sessionBox.uiConfirmed = true
+            monitor.handleConsoleSessionTransition(isWake: false)
+            let displayAsleepClearedOnConsoleNotify = !monitor.isDisplayAsleep && monitor.isLockedTimerRunning
+
+            // 3. Return directly to an unlocked Profile 1 desktop via Menu Bar Fast User Switching (coalesced resign+becomeActive):
+            //    `handleWorkspaceSessionBecameActive()` must clear stale state, recover readiness to `.ready`, and
+            //    NOT leave the agent stuck in `.noEscrowedSecret` or stale off-console state!
+            sessionBox.state = .unlocked
+            sessionBox.uiConfirmed = false
+            monitor.recalibrateNow()
+            agent.handleWorkspaceSessionBecameActive()
+            for _ in 0..<40 {
+                if agent.readinessState == .ready(enrolledUserCount: 1) { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let recoveredReadyAfterUnlockedFUS = (agent.readinessState == .ready(enrolledUserCount: 1))
+
+            // 4. Subsequent normal lock on Profile 1 must start camera and complete Face Unlock cleanly!
+            sessionBox.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: sessionBox.nowEpoch, isOnConsole: true)
+            sessionBox.uiConfirmed = true
+            monitor.recalibrateNow()
+            for _ in 0..<40 {
+                if mockCamera.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let camStartedOnNextLock = mockCamera.isRunning
+            for idx in 0..<40 {
+                if poster.submittedPassword != nil { break }
+                _ = mockCamera.emitFrame(testFrame, index: idx)
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let unlockedOnNextLock = (poster.submittedPassword == expectedPasscode)
+            let countersAfterReturn = await fix.adjudicator.counters()
+            let noBurnedFailures = (countersBeforeReturn.totalNoMatch == 0 && countersAfterReturn.totalNoMatch == 0)
+
+            check(
+                "T39e Issue #20 Off-Console Sleep Reset, Coalesced Unlocked FUS Return, Transient Escrow Recovery & Subsequent Unlock",
+                initialReady
+                    && displayMarkedAsleep
+                    && cameraNeverStartedOffConsole
+                    && transientNoEscrow
+                    && healedOnSyncState
+                    && displayAsleepClearedOnConsoleNotify
+                    && recoveredReadyAfterUnlockedFUS
+                    && camStartedOnNextLock
+                    && unlockedOnNextLock
+                    && noBurnedFailures,
+                "init=\(initialReady) asleep=\(displayMarkedAsleep) offCam=\(cameraNeverStartedOffConsole) transientNoEscrow=\(transientNoEscrow) healedSync=\(healedOnSyncState) sleepCleared=\(displayAsleepClearedOnConsoleNotify) unlockedFUS=\(recoveredReadyAfterUnlockedFUS) nextCam=\(camStartedOnNextLock) unlocked=\(unlockedOnNextLock) noBurn=\(noBurnedFailures)"
+            )
+        } catch {
+            check("T39e Issue #20 FUS recovery fixture", false, String(describing: error))
+        }
+
+        // ---------------------------------------------------------------------
+        // T39f (Issue #20): FUS / Global `notifyd` Focus-Handoff Bounded Settle & Fail-Closed Guards
+        // ---------------------------------------------------------------------
+        do {
+            let focusBackend = InMemoryKeychainBackend()
+            let focusEscrow = EscrowSecretVault(
+                service: "ryo.RecognizeMe.test.issue20.focus",
+                account: "escrow.v1",
+                keychainBackend: focusBackend
+            )
+            try focusEscrow.storeSecret(Data("FocusSettlePass!".utf8), label: "T39f")
+            let mockAdj = MockUnlockAdjudicator()
+
+            // 1. Focus lands on `loginwindow` after 3 polls (~45 ms) while `isLockUIShowing == true` -> succeeds!
+            let delayedPolls = Mutex<Int>(0)
+            let delayedChecker = SystemPasswordFocusChecker(
+                requireLockedSession: true,
+                allowSelfProcessForTesting: false,
+                permitsControlProvider: { true },
+                isSessionLockedProvider: { true },
+                isLockUIShowingProvider: { true },
+                isScreenSaverRunningProvider: { false },
+                interactiveModifiersProvider: { [] },
+                secondsSinceHardwareKeyDownProvider: { 10.0 },
+                focusedSecureFieldOverrideForTesting: {
+                    let n = delayedPolls.withLock { $0 += 1; return $0 }
+                    return n <= 3
+                        ? .notFocused(.noFocusedElement, detail: "fus_focus_handoff")
+                        : .focusedSecureField(ownerPID: 428)
+                }
+            )
+            let delayedPoster = RecordingKeystrokePoster()
+            let delayedInjector = LockScreenPasswordInjector(
+                escrowVault: focusEscrow,
+                focusChecker: delayedChecker,
+                eventPoster: delayedPoster,
+                interCharacterDelayMilliseconds: 0.0,
+                preReturnDelayMilliseconds: 0.0,
+                postWakeSettleMilliseconds: 0.0,
+                initialLockUISettleMilliseconds: 0.0,
+                revealPasswordFieldBeforeTyping: false,
+                revealFieldSettleMilliseconds: 0.0,
+                postDeleteSettleMilliseconds: 0.0,
+                focusSettleTimeoutMilliseconds: 250.0
+            )
+            let preflightAllowedDelayed = delayedInjector.preflightFocusCheck(allowPendingLockUI: true).isReadyForInjection
+            let opDelayed = UUID()
+            let receiptDelayed = UnlockAuthorizationReceipt(
+                receiptID: UUID(),
+                operationID: opDelayed,
+                userID: testUserID,
+                issuedAt: Date(),
+                issuedAtMonotonicSeconds: RecognizeMeMonotonicClock.continuousSeconds(),
+                escrowKeyTag: focusEscrow.escrowKeyTag
+            )
+            await mockAdj.recordUnlocked(receiptDelayed)
+            let delayedOutcome = await delayedInjector.redeemAndInject(receipt: receiptDelayed, adjudicator: mockAdj)
+            let delayedInjected: Bool = {
+                if case .injected = delayedOutcome { return delayedPoster.submittedPassword == "FocusSettlePass!" }
+                return false
+            }()
+
+            // 2. Persistent `.noFocusedElement` past timeout MUST fail closed with ZERO Keychain reads & ZERO typed chars!
+            let stuckChecker = SystemPasswordFocusChecker(
+                requireLockedSession: true,
+                allowSelfProcessForTesting: false,
+                permitsControlProvider: { true },
+                isSessionLockedProvider: { true },
+                isLockUIShowingProvider: { true },
+                isScreenSaverRunningProvider: { false },
+                interactiveModifiersProvider: { [] },
+                secondsSinceHardwareKeyDownProvider: { 10.0 },
+                focusedSecureFieldOverrideForTesting: { .notFocused(.noFocusedElement, detail: "never_focused") }
+            )
+            let stuckPoster = RecordingKeystrokePoster()
+            let stuckInjector = LockScreenPasswordInjector(
+                escrowVault: focusEscrow,
+                focusChecker: stuckChecker,
+                eventPoster: stuckPoster,
+                interCharacterDelayMilliseconds: 0.0,
+                preReturnDelayMilliseconds: 0.0,
+                postWakeSettleMilliseconds: 0.0,
+                initialLockUISettleMilliseconds: 0.0,
+                revealPasswordFieldBeforeTyping: false,
+                revealFieldSettleMilliseconds: 0.0,
+                postDeleteSettleMilliseconds: 0.0,
+                focusSettleTimeoutMilliseconds: 60.0
+            )
+            let readsBeforeStuck = focusBackend.totalReadOps
+            let opStuck = UUID()
+            let receiptStuck = UnlockAuthorizationReceipt(
+                receiptID: UUID(),
+                operationID: opStuck,
+                userID: testUserID,
+                issuedAt: Date(),
+                issuedAtMonotonicSeconds: RecognizeMeMonotonicClock.continuousSeconds(),
+                escrowKeyTag: focusEscrow.escrowKeyTag
+            )
+            await mockAdj.recordUnlocked(receiptStuck)
+            let stuckOutcome = await stuckInjector.redeemAndInject(receipt: receiptStuck, adjudicator: mockAdj)
+            let stuckAbortedCleanly = (stuckOutcome == .aborted(.focusLostBeforeInjection)
+                && focusBackend.totalReadOps == readsBeforeStuck
+                && stuckPoster.submittedPassword == nil)
+
+            // 3. Untrusted focused element or `.userAlreadyTyping` MUST STILL abort immediately at preflight (zero deferral)!
+            let untrustedChecker = SystemPasswordFocusChecker(
+                requireLockedSession: true,
+                allowSelfProcessForTesting: false,
+                permitsControlProvider: { true },
+                isSessionLockedProvider: { true },
+                isLockUIShowingProvider: { true },
+                isScreenSaverRunningProvider: { false },
+                interactiveModifiersProvider: { [] },
+                secondsSinceHardwareKeyDownProvider: { 10.0 },
+                focusedSecureFieldOverrideForTesting: { .notFocused(.focusedElementNotSecureTextField, detail: "untrusted_pid") }
+            )
+            let untrustedInjector = LockScreenPasswordInjector(escrowVault: focusEscrow, focusChecker: untrustedChecker, eventPoster: RecordingKeystrokePoster())
+            let untrustedRejectedImmediately = !untrustedInjector.preflightFocusCheck(allowPendingLockUI: true).isReadyForInjection
+
+            let typingChecker = SystemPasswordFocusChecker(
+                requireLockedSession: true,
+                allowSelfProcessForTesting: false,
+                permitsControlProvider: { true },
+                isSessionLockedProvider: { true },
+                isLockUIShowingProvider: { true },
+                isScreenSaverRunningProvider: { false },
+                interactiveModifiersProvider: { [] },
+                secondsSinceHardwareKeyDownProvider: { 10.0 },
+                focusedSecureFieldOverrideForTesting: { .notFocused(.userAlreadyTyping, detail: "manual_chars") }
+            )
+            let typingInjector = LockScreenPasswordInjector(escrowVault: focusEscrow, focusChecker: typingChecker, eventPoster: RecordingKeystrokePoster())
+            let typingRejectedImmediately = !typingInjector.preflightFocusCheck(allowPendingLockUI: true).isReadyForInjection
+
+            check(
+                "T39f Issue #20 FUS Focus-Handoff Bounded Settle & Untrusted/Typing Fail-Closed Guards",
+                preflightAllowedDelayed
+                    && delayedInjected
+                    && stuckAbortedCleanly
+                    && untrustedRejectedImmediately
+                    && typingRejectedImmediately,
+                "preflight=\(preflightAllowedDelayed) delayedInjected=\(delayedInjected) stuckFailClosed=\(stuckAbortedCleanly) untrustedRejected=\(untrustedRejectedImmediately) typingRejected=\(typingRejectedImmediately)"
+            )
+        } catch {
+            check("T39f Issue #20 focus settle fixture", false, String(describing: error))
+        }
+
         // T40 (Issue #21): Island presentation failure reason codes (geometry / cgs_space / panel),
         // PROLED XDR Center HUD + compact cutout geometry, diagnostic export, and zero CGS space leaks.
         do {

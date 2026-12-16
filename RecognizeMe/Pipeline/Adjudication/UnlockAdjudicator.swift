@@ -893,11 +893,13 @@ actor UnlockAdjudicator: UnlockAdjudicating {
     // MARK: - UnlockAdjudicating: State, Escrow & Template Lifecycle
 
     private func cachedHasEscrowedSecret(forceRefresh: Bool = false) -> Bool {
-        if !forceRefresh, let cached = hasEscrowedSecretCached {
-            return cached
+        if !forceRefresh, hasEscrowedSecretCached == true {
+            return true
         }
         let exists = escrowVault.hasSecret()
-        hasEscrowedSecretCached = exists
+        // Only cache `true` so steady-state readiness checks avoid redundant Keychain IPC while
+        // transient off-console/wake Keychain lock states (`false`) never stick permanently.
+        hasEscrowedSecretCached = exists ? true : nil
         return exists
     }
 

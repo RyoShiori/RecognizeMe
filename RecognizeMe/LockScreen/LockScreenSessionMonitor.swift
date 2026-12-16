@@ -112,12 +112,13 @@ final class LockScreenSessionMonitor {
     private let confirmedLockUIShowingProvider: @Sendable () -> Bool
     private let screenSaverRunningProvider: @Sendable () -> Bool
     private let wallClockEpochProvider: @Sendable () -> TimeInterval
+    private let displayAsleepProvider: @Sendable () -> Bool
 
     private(set) var snapshot: LockScreenSessionSnapshot
     var onChange: Handler?
 
     private(set) var isMonitoring = false
-    private var isDisplayAsleep = false
+    private(set) var isDisplayAsleep = false
     nonisolated(unsafe) private var distributedObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var notifyPushTokens: [Int32] = []
@@ -126,7 +127,7 @@ final class LockScreenSessionMonitor {
     nonisolated(unsafe) private var consoleSettleRecalibrateWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var graceExpiryWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var calibrationTimer: Timer?
-    private var isLockedTimerRunning = false
+    private(set) var isLockedTimerRunning = false
     /// Monotonic timestamp when `CGSSessionScreenIsLocked` first flipped to `false` while waiting for
     /// `loginwindow` to tear down the Lock UI (`screenLockUIIsShowing -> 0`).
     private var sessionUnlockedSinceMediaTime: CFTimeInterval?
@@ -169,7 +170,8 @@ final class LockScreenSessionMonitor {
         lockUIShowingProvider: (@Sendable () -> Bool)? = nil,
         confirmedLockUIShowingProvider: (@Sendable () -> Bool)? = nil,
         screenSaverRunningProvider: @escaping @Sendable () -> Bool = { LockScreenSessionMonitor.isSystemScreenSaverRunning() },
-        wallClockEpochProvider: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }
+        wallClockEpochProvider: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
+        displayAsleepProvider: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
     ) {
         self.lockDebounceInterval = lockDebounce
         self.unlockDebounceInterval = unlockDebounce
@@ -192,6 +194,7 @@ final class LockScreenSessionMonitor {
         self.confirmedLockUIShowingProvider = resolvedConfirmedUIProvider
         self.screenSaverRunningProvider = screenSaverRunningProvider
         self.wallClockEpochProvider = wallClockEpochProvider
+        self.displayAsleepProvider = displayAsleepProvider
 
         let initialLocked: Bool
         let initialUIShown: Bool
@@ -566,7 +569,7 @@ final class LockScreenSessionMonitor {
                     guard let self else { return }
                     if name == NSWorkspace.didWakeNotification,
                        self.isDisplayAsleep,
-                       CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+                       self.displayAsleepProvider() {
                         // Ignore Dark Wake while display remains powered off.
                         return
                     }
@@ -761,7 +764,14 @@ final class LockScreenSessionMonitor {
         )
     }
 
-    private func handleConsoleSessionTransition(isWake: Bool) {
+    /// Marks the monitor display-asleep state (invoked by `NSWorkspace` sleep notifications and unit tests).
+    func markDisplayAsleepForSleepNotification() {
+        isDisplayAsleep = true
+        cancelGraceExpiryTimer()
+        updateCalibrationTimerCadence(isLocked: snapshot.shouldPresentLockIsland)
+    }
+
+    func handleConsoleSessionTransition(isWake: Bool) {
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
         followUpRecalibrateWorkItem?.cancel()
@@ -772,6 +782,11 @@ final class LockScreenSessionMonitor {
         if isWake {
             recalibrateForWake()
         } else {
+            // If display slept while another user owned the console and is now awake on return,
+            // clear `isDisplayAsleep` so locked calibration and grace-expiry timers resume cleanly.
+            if isDisplayAsleep && !displayAsleepProvider() {
+                isDisplayAsleep = false
+            }
             recalibrateNow()
             updateCalibrationTimerCadence(isLocked: snapshot.shouldPresentLockIsland)
         }
@@ -785,7 +800,11 @@ final class LockScreenSessionMonitor {
                 if isWake {
                     self.recalibrateForWake()
                 } else {
+                    if self.isDisplayAsleep && !self.displayAsleepProvider() {
+                        self.isDisplayAsleep = false
+                    }
                     self.recalibrateNow()
+                    self.updateCalibrationTimerCadence(isLocked: self.snapshot.shouldPresentLockIsland)
                 }
             }
         }
