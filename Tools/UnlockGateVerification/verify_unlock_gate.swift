@@ -2567,6 +2567,252 @@ private struct UnlockGateVerificationRunner {
                 )
             }
 
+            // T22b (Issue #22): Unprofiled macOS 27.3 Keychain unification, poisoned v1 marker cleanup,
+            // agent cold-start & signed-in wake recovery, and dual-store vs single-store lookup diagnostics.
+            do {
+                let issue22Dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("recognizeme-issue22-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: issue22Dir) }
+                try? FileManager.default.createDirectory(at: issue22Dir, withIntermediateDirectories: true)
+
+                // 1. Entitlement inspection must classify unprofiled Developer ID entitlements (`app-sandbox=false`,
+                //    `device.camera=true`) as NOT DP-entitled, and recognize `com.apple.application-identifier` /
+                //    `application-identifier` / non-empty `keychain-access-groups` as DP-entitled.
+                let bareDevIDEntitlements: [String: Any] = [
+                    "com.apple.security.app-sandbox": false,
+                    "com.apple.security.device.camera": true,
+                ]
+                let bareEntitled = SystemRecognizeMeKeychainBackend.hasDataProtectionKeychainEntitlement {
+                    bareDevIDEntitlements[$0]
+                }
+                let appIDEntitled = SystemRecognizeMeKeychainBackend.hasDataProtectionKeychainEntitlement {
+                    $0 == "com.apple.application-identifier" ? "963SN9ZCQ5.ryo.RecognizeMe" : nil
+                }
+                let accessGroupEntitled = SystemRecognizeMeKeychainBackend.hasDataProtectionKeychainEntitlement {
+                    $0 == "keychain-access-groups" ? ["963SN9ZCQ5.ryo.RecognizeMe"] : nil
+                }
+                let emptyGroupEntitled = SystemRecognizeMeKeychainBackend.hasDataProtectionKeychainEntitlement {
+                    $0 == "keychain-access-groups" ? ["   "] : nil
+                }
+
+                // 2. SystemRecognizeMeKeychainBackend initialized without DP entitlement must immediately
+                //    short-circuit DP reads/exists to `errSecMissingEntitlement` (zero DP IPC) and never poison
+                //    `cachedDataProtectionSupport` to `true` on `-25300` (`errSecItemNotFound`).
+                let unentitledSystemBackend = SystemRecognizeMeKeychainBackend(hasDataProtectionEntitlement: false)
+                let unentitledShortCircuitsDP = !unentitledSystemBackend.shouldTryDataProtectionKeychain
+                    && !unentitledSystemBackend.isDataProtectionAvailableOnProcess
+                    && unentitledSystemBackend.loadData(service: "test.svc", account: "test.acct", dataProtection: true).status == errSecMissingEntitlement
+                    && unentitledSystemBackend.exists(service: "test.svc", account: "test.acct", dataProtection: true) == errSecMissingEntitlement
+
+                let entitledProbeBackend = SystemRecognizeMeKeychainBackend(hasDataProtectionEntitlement: true)
+                entitledProbeBackend.recordDataProtectionProbeStatus(errSecItemNotFound)
+                // `-25300` must NOT permanently lock DP support to `true`; a subsequent `-34018` still disables DP.
+                let notFoundDidNotDisable = entitledProbeBackend.shouldTryDataProtectionKeychain
+                entitledProbeBackend.recordDataProtectionProbeStatus(errSecMissingEntitlement)
+                let missingEntDisablesAfterNotFound = !entitledProbeBackend.shouldTryDataProtectionKeychain
+
+                // 3. Legacy-only login Keychain enrollment + poisoned v1 migration marker + agent cold start + wake.
+                let unprofiledBackend = InMemoryKeychainBackend()
+                unprofiledBackend.simulateUnentitledProcess = true
+
+                let vaultDir22 = issue22Dir.appendingPathComponent("Vault", isDirectory: true)
+                let markerURL22 = issue22Dir.appendingPathComponent("keychain-dp-migration-v1.json")
+                let logURL22 = issue22Dir.appendingPathComponent("agent-events.jsonl")
+
+                // Write a poisoned schemaVersion=1 marker (matching what v1.7.1 could write on an unprofiled Mac).
+                let poisonedV1Marker = KeychainMigrationMarkerRecord(
+                    schemaVersion: 1,
+                    completedAtISO8601: "2026-12-14T17:18:00Z",
+                    migratedItemCount: 0,
+                    cleanedStaleLegacyCount: 0
+                )
+                let poisonedMarkerData = try! JSONEncoder().encode(poisonedV1Marker)
+                try? RecognizeMeSecureFileIO.writePrivateAtomic(poisonedMarkerData, to: markerURL22)
+                let v1MarkerNotTrusted = !RecognizeMeKeychainLegacyMigrator.hasCompletedMigration(markerFileURL: markerURL22)
+
+                let enrolledUser22 = UUID()
+                let keyService22 = "ryo.RecognizeMe.test.issue22.template-key"
+                let escrowService22 = "ryo.RecognizeMe.test.issue22.escrow"
+                let lockoutService22 = "ryo.RecognizeMe.test.issue22.lockout"
+                let templateVault22 = TemplateVault(
+                    vaultDirectoryURL: vaultDir22,
+                    keychainService: keyService22,
+                    keyStore: KeychainEnrollmentKeyStore(backend: unprofiledBackend)
+                )
+                let escrowVault22 = EscrowSecretVault(
+                    service: escrowService22,
+                    account: "escrow.v1",
+                    keychainBackend: unprofiledBackend
+                )
+                let lockoutStore22 = KeychainLockoutStateStore(
+                    service: lockoutService22,
+                    account: "lockout.v1",
+                    enabled: true,
+                    readOnly: false,
+                    backend: unprofiledBackend
+                )
+
+                var sampleVec22 = [Float](repeating: 0.0, count: FacePrintOutput.embeddingDimension)
+                sampleVec22[0] = 1.0
+                let enrollSample22 = EnrollmentFeatureSample(
+                    direction: .center,
+                    embedding: sampleVec22,
+                    rawQualityScore: 0.95,
+                    captureQuality: 0.95,
+                    detectionConfidence: 0.99
+                )
+                _ = try! templateVault22.aggregateAndSaveTemplate(
+                    userID: enrolledUser22,
+                    samples: [enrollSample22],
+                    providerID: "issue22-fixture",
+                    usedFewerAngles: true
+                )
+                try! escrowVault22.storeSecret(Data("Issue22Secret!".utf8), label: "Issue22 Escrow")
+                try! lockoutStore22.save(PersistedLockoutState(consecutiveFailures: 0, lockoutReason: nil))
+
+                // Confirm items live strictly in legacy login Keychain (DP slot is completely empty).
+                let snapAfterEnroll22 = unprofiledBackend.snapshot()
+                let storedOnlyInLegacy = snapAfterEnroll22.dpItems.isEmpty && snapAfterEnroll22.legacyItems.count == 3
+
+                // Simulate fresh process cold start with zero prior writes!
+                unprofiledBackend.resetCounters()
+                let lockedState22 = Mutex<Bool>(false)
+                let sessionMonitor22 = LockScreenSessionMonitor(
+                    deferInitialQuery: true,
+                    sessionLockedProvider: { lockedState22.withLock { $0 } },
+                    lockUIShowingProvider: { lockedState22.withLock { $0 } },
+                    screenSaverRunningProvider: { false }
+                )
+                let coldAdjudicator22 = UnlockAdjudicator(
+                    templateVault: templateVault22,
+                    escrowVault: escrowVault22,
+                    calibrator: cal,
+                    lockoutStore: lockoutStore22
+                )
+                let coldAgent22 = LockScreenUnlockAgent(
+                    configuration: LockScreenUnlockAgentConfiguration(
+                        attachToCGSSpace: false,
+                        startIslandController: false,
+                        publishSystemStatusSnapshots: false,
+                        muteAudio: true,
+                        eventLogURL: logURL22
+                    ),
+                    initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
+                    pipelineRuntime: RecognitionPipelineRuntime(adjudicator: coldAdjudicator22),
+                    externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: unprofiledBackend),
+                    sessionMonitor: sessionMonitor22,
+                    legacyKeychainMigrationHandler: {
+                        RecognizeMeKeychainLegacyMigrator.migrateOnceIfNeeded(
+                            markerFileURL: markerURL22,
+                            services: [keyService22, escrowService22, lockoutService22],
+                            backend: unprofiledBackend
+                        )
+                    }
+                )
+                coldAgent22.start()
+                await coldAgent22.waitForStartupReady()
+                let coldStartReady = (coldAgent22.readinessState == .ready(enrolledUserCount: 1)
+                    && coldAgent22.vaultLoadFailure == nil
+                    && coldAgent22.hasEscrowedSecret
+                    && !FileManager.default.fileExists(atPath: markerURL22.path)
+                    && unprofiledBackend.totalWriteOps == 0)
+
+                // Simulate already signed-in session sleep -> wake refresh without any password unlock write!
+                lockedState22.withLock { $0 = true }
+                sessionMonitor22.recalibrateForWake()
+                await coldAgent22.refreshReadinessState(retryUnavailable: true)
+                let wakeReadinessOK = (coldAgent22.readinessState == .ready(enrolledUserCount: 1)
+                    && coldAgent22.vaultLoadFailure == nil
+                    && coldAgent22.hasEscrowedSecret
+                    && unprofiledBackend.totalWriteOps == 0)
+                coldAgent22.stop()
+
+                // 4. Genuine missing item MUST still fail closed AND diagnostic tokens must distinguish
+                //    "both stores checked and truly absent" vs "checked only one store and missed".
+                let orphanUser22 = UUID()
+                let orphanFile22 = templateVault22.staticTemplateFileURL(for: orphanUser22)
+                try? Data([0xAA, 0xBB, 0xCC]).write(to: orphanFile22, options: .atomic)
+                defer { try? FileManager.default.removeItem(at: orphanFile22) }
+
+                var bothAbsentFailure: VaultLoadFailure?
+                do { _ = try templateVault22.loadAllUserRecords() }
+                catch { bothAbsentFailure = error }
+                let bothAbsentDiagOK = (bothAbsentFailure?.code == Int(errSecItemNotFound)
+                    && bothAbsentFailure?.keychainLookup == .checkedBothStoresAbsent(
+                        dpStatus: errSecMissingEntitlement,
+                        legacyStatus: errSecItemNotFound
+                    )
+                    && (bothAbsentFailure?.diagnostic.contains("keychainLookup=both_stores_absent(dp=-34018,legacy=-25300)") ?? false))
+
+                // Entitled DP build missing DP key while unmigrated legacy key exists -> fail closed AND
+                // report `single_store_missed(queried=dp,alt=legacy_present_unmigrated)`!
+                let entitledBackend22 = InMemoryKeychainBackend()
+                let singleStoreVault22 = TemplateVault(
+                    vaultDirectoryURL: vaultDir22,
+                    keychainService: keyService22,
+                    keyStore: KeychainEnrollmentKeyStore(backend: entitledBackend22)
+                )
+                // Seed the real template key ONLY in legacy slot (simulating unmigrated entitled build).
+                if let legacyKey = snapAfterEnroll22.legacyItems[InMemoryKeychainBackend.Key(
+                    service: keyService22,
+                    account: "template.static.\(enrolledUser22.uuidString)"
+                )] {
+                    entitledBackend22.seed(
+                        service: keyService22,
+                        account: "template.static.\(enrolledUser22.uuidString)",
+                        data: legacyKey.data,
+                        label: legacyKey.label,
+                        dataProtection: false
+                    )
+                }
+                try? FileManager.default.removeItem(at: orphanFile22)
+                var singleStoreMissFailure: VaultLoadFailure?
+                do { _ = try singleStoreVault22.loadAllUserRecords() }
+                catch { singleStoreMissFailure = error }
+                let singleStoreDiagOK = (singleStoreMissFailure?.code == Int(errSecItemNotFound)
+                    && singleStoreMissFailure?.keychainLookup == .checkedSingleStoreMissed(
+                        queriedStore: "dp",
+                        alternateStoreState: "legacy_present_unmigrated"
+                    )
+                    && (singleStoreMissFailure?.diagnostic.contains("keychainLookup=single_store_missed(queried=dp,alt=legacy_present_unmigrated)") ?? false))
+
+                // Entitled DP build with item absent in BOTH DP and legacy -> `both_stores_absent(dp=-25300,legacy=-25300)`!
+                let emptyEntitledBackend22 = InMemoryKeychainBackend()
+                let emptyEntitledVault22 = TemplateVault(
+                    vaultDirectoryURL: vaultDir22,
+                    keychainService: keyService22,
+                    keyStore: KeychainEnrollmentKeyStore(backend: emptyEntitledBackend22)
+                )
+                var entitledBothAbsentFailure: VaultLoadFailure?
+                do { _ = try emptyEntitledVault22.loadAllUserRecords() }
+                catch { entitledBothAbsentFailure = error }
+                let entitledBothAbsentDiagOK = (entitledBothAbsentFailure?.code == Int(errSecItemNotFound)
+                    && entitledBothAbsentFailure?.keychainLookup == .checkedBothStoresAbsent(
+                        dpStatus: errSecItemNotFound,
+                        legacyStatus: errSecItemNotFound
+                    )
+                    && (entitledBothAbsentFailure?.diagnostic.contains("keychainLookup=both_stores_absent(dp=-25300,legacy=-25300)") ?? false))
+
+                check(
+                    "T22b Issue #22 Unprofiled Keychain Unification, Cold-Start/Wake Read, Poisoned v1 Marker Cleanup & Lookup Scope Diagnostics",
+                    !bareEntitled
+                        && appIDEntitled
+                        && accessGroupEntitled
+                        && !emptyGroupEntitled
+                        && unentitledShortCircuitsDP
+                        && notFoundDidNotDisable
+                        && missingEntDisablesAfterNotFound
+                        && v1MarkerNotTrusted
+                        && storedOnlyInLegacy
+                        && coldStartReady
+                        && wakeReadinessOK
+                        && bothAbsentDiagOK
+                        && singleStoreDiagOK
+                        && entitledBothAbsentDiagOK,
+                    "entitlements=(\(!bareEntitled),\(appIDEntitled),\(accessGroupEntitled),\(!emptyGroupEntitled)) shortCircuit=\(unentitledShortCircuitsDP) probeCache=\(notFoundDidNotDisable && missingEntDisablesAfterNotFound) v1Rejected=\(v1MarkerNotTrusted) legacyOnly=\(storedOnlyInLegacy) coldStart=\(coldStartReady) wake=\(wakeReadinessOK) bothAbsent=\(bothAbsentDiagOK) singleMiss=\(singleStoreDiagOK) entBothAbsent=\(entitledBothAbsentDiagOK)"
+                )
+            }
+
             // T23: Pure read-only `--status` / audit path performs ZERO Keychain writes & ZERO disk writes even across differing SSH/audit sessions.
             do {
                 let statusTmp = FileManager.default.temporaryDirectory

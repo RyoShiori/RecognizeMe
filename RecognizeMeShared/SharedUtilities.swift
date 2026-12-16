@@ -117,6 +117,8 @@ nonisolated struct RecognizeMeKeychainAccountEntry: Equatable, Hashable, Sendabl
 /// Low-level Keychain store abstraction enabling deterministic, zero-real-Keychain verification
 /// of pure-read behavior, write counts, and one-time Data Protection Keychain migration.
 nonisolated protocol RecognizeMeKeychainBackend: Sendable {
+    /// Whether the current binary's code-signing entitlements authorize the macOS Data Protection Keychain.
+    var isDataProtectionAvailableOnProcess: Bool { get }
     func loadData(service: String, account: String, dataProtection: Bool) -> (status: OSStatus, data: Data?)
     func exists(service: String, account: String, dataProtection: Bool) -> OSStatus
     func upsert(service: String, account: String, data: Data, label: String, dataProtection: Bool) -> OSStatus
@@ -126,13 +128,36 @@ nonisolated protocol RecognizeMeKeychainBackend: Sendable {
 }
 
 extension RecognizeMeKeychainBackend {
+    nonisolated var isDataProtectionAvailableOnProcess: Bool { true }
+
     nonisolated func purgeStaleLegacyDuplicate(service: String, account: String) {
         _ = delete(service: service, account: account, dataProtection: false)
     }
 }
 
-/// Production Security.framework Keychain backend with per-process caching of `-34018`
-/// (`errSecMissingEntitlement`) so unprofiled / ad-hoc builds avoid redundant Data Protection probes,
+/// Read-only diagnostic summary distinguishing whether a Keychain miss/failure consulted
+/// both stores (confirming the item is genuinely absent) or only a single store.
+nonisolated enum RecognizeMeKeychainLookupDiagnostic: Equatable, Sendable {
+    /// Both Data Protection Keychain and legacy login Keychain are accounted for and neither holds the item
+    /// (e.g., DP unentitled `-34018` + legacy `-25300`, or entitled DP `-25300` + read-only legacy probe `-25300`).
+    case checkedBothStoresAbsent(dpStatus: OSStatus, legacyStatus: OSStatus)
+    /// Only one store was authoritative/queried when the miss or error occurred
+    /// (e.g., entitled DP `-25300` while an unmigrated legacy item exists, or a single-store error like `-25308`).
+    case checkedSingleStoreMissed(queriedStore: String, alternateStoreState: String)
+
+    var logToken: String {
+        switch self {
+        case .checkedBothStoresAbsent(let dpStatus, let legacyStatus):
+            return "both_stores_absent(dp=\(dpStatus),legacy=\(legacyStatus))"
+        case .checkedSingleStoreMissed(let queriedStore, let alternateStoreState):
+            return "single_store_missed(queried=\(queriedStore),alt=\(alternateStoreState))"
+        }
+    }
+}
+
+/// Production Security.framework Keychain backend with upfront entitlement inspection and per-process
+/// caching of `-34018` (`errSecMissingEntitlement`) so unprofiled / ad-hoc builds deterministically
+/// unify reads, writes, deletes, and migration checks onto the login file-based Keychain from process start,
 /// plus per-item legacy-cleanup tracking to avoid redundant file-keychain `SecItemDelete` IPC on writes.
 nonisolated final class SystemRecognizeMeKeychainBackend: RecognizeMeKeychainBackend, Sendable {
     static let shared = SystemRecognizeMeKeychainBackend()
@@ -142,19 +167,59 @@ nonisolated final class SystemRecognizeMeKeychainBackend: RecognizeMeKeychainBac
         let account: String
     }
 
-    private let cachedDataProtectionSupport = Mutex<Bool?>(nil)
+    private let cachedDataProtectionSupport: Mutex<Bool?>
     private let cleanedLegacyKeys = Mutex<Set<ItemKey>>([])
 
-    private init() {}
+    /// Evaluates whether a binary's code-signing entitlements authorize the macOS Data Protection Keychain.
+    /// `secd` grants Data Protection Keychain access only when at least one non-empty access group is declared
+    /// via `com.apple.application-identifier`, `application-identifier`, or `keychain-access-groups`.
+    static func hasDataProtectionKeychainEntitlement(
+        entitlementValueProvider: (String) -> Any?
+    ) -> Bool {
+        for key in ["com.apple.application-identifier", "application-identifier"] {
+            if let value = entitlementValueProvider(key) as? String,
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        if let groups = entitlementValueProvider("keychain-access-groups") as? [String],
+           groups.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return true
+        }
+        return false
+    }
+
+    static func currentProcessHasDataProtectionKeychainEntitlement() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            return false
+        }
+        return hasDataProtectionKeychainEntitlement { key in
+            SecTaskCopyValueForEntitlement(task, key as CFString, nil)
+        }
+    }
+
+    init(
+        hasDataProtectionEntitlement: Bool = SystemRecognizeMeKeychainBackend.currentProcessHasDataProtectionKeychainEntitlement()
+    ) {
+        self.cachedDataProtectionSupport = Mutex<Bool?>(hasDataProtectionEntitlement ? nil : false)
+    }
 
     var shouldTryDataProtectionKeychain: Bool {
         cachedDataProtectionSupport.withLock { $0 != false }
     }
 
-    private func recordDataProtectionProbeStatus(_ status: OSStatus) {
+    var isDataProtectionAvailableOnProcess: Bool {
+        shouldTryDataProtectionKeychain
+    }
+
+    /// Updates cached Data Protection Keychain capability from a Security.framework result.
+    /// Note: on macOS 27.3 unprofiled builds, `SecItemCopyMatching(DP=true)` returns `-25300`
+    /// (`errSecItemNotFound`) while `SecItemAdd(DP=true)` returns `-34018` (`errSecMissingEntitlement`).
+    /// Never promote `cachedDataProtectionSupport` to `true` on `errSecItemNotFound`.
+    func recordDataProtectionProbeStatus(_ status: OSStatus) {
         if status == errSecMissingEntitlement {
             cachedDataProtectionSupport.withLock { $0 = false }
-        } else if status == errSecSuccess || status == errSecItemNotFound {
+        } else if status == errSecSuccess {
             cachedDataProtectionSupport.withLock {
                 if $0 == nil {
                     $0 = true
@@ -424,6 +489,61 @@ nonisolated struct RecognizeMeKeychainItemStore: Sendable {
         return dp
     }
 
+    /// Strictly read-only item lookup returning a non-secret store-scope diagnostic on failure
+    /// so logs distinguish "checked both stores and item truly absent" from "checked only one store and missed".
+    /// Preserves fail-closed T22 semantics: never returns or migrates legacy data on entitled DP builds.
+    func loadWithDiagnostics() -> (status: OSStatus, data: Data?, diagnostic: RecognizeMeKeychainLookupDiagnostic?) {
+        let dp = backend.loadData(service: service, account: account, dataProtection: true)
+        if dp.status == errSecSuccess {
+            return (dp.status, dp.data, nil)
+        }
+        if dp.status == errSecMissingEntitlement {
+            let legacy = backend.loadData(service: service, account: account, dataProtection: false)
+            if legacy.status == errSecSuccess {
+                return (legacy.status, legacy.data, nil)
+            }
+            if legacy.status == errSecItemNotFound {
+                return (
+                    legacy.status,
+                    nil,
+                    .checkedBothStoresAbsent(dpStatus: errSecMissingEntitlement, legacyStatus: errSecItemNotFound)
+                )
+            }
+            return (
+                legacy.status,
+                nil,
+                .checkedSingleStoreMissed(queriedStore: "legacy", alternateStoreState: "dp_unentitled")
+            )
+        }
+        if dp.status == errSecItemNotFound {
+            let legacyProbe = backend.exists(service: service, account: account, dataProtection: false)
+            if legacyProbe == errSecItemNotFound {
+                return (
+                    errSecItemNotFound,
+                    nil,
+                    .checkedBothStoresAbsent(dpStatus: errSecItemNotFound, legacyStatus: errSecItemNotFound)
+                )
+            }
+            if legacyProbe == errSecSuccess {
+                return (
+                    errSecItemNotFound,
+                    nil,
+                    .checkedSingleStoreMissed(queriedStore: "dp", alternateStoreState: "legacy_present_unmigrated")
+                )
+            }
+            return (
+                errSecItemNotFound,
+                nil,
+                .checkedSingleStoreMissed(queriedStore: "dp", alternateStoreState: "legacy_status_\(legacyProbe)")
+            )
+        }
+        return (
+            dp.status,
+            nil,
+            .checkedSingleStoreMissed(queriedStore: "dp", alternateStoreState: "not_queried")
+        )
+    }
+
     /// Strictly read-only existence check (ZERO writes, ZERO implicit migration).
     func exists() -> Bool {
         let dpStatus = backend.exists(service: service, account: account, dataProtection: true)
@@ -462,6 +582,10 @@ nonisolated enum KeychainLegacyMigrationOutcome: Equatable, Sendable {
 }
 
 nonisolated struct KeychainMigrationMarkerRecord: Codable, Equatable, Sendable {
+    /// Schema v2 invalidates stale v1 markers that unprofiled v1.7.0/v1.7.1 builds could write
+    /// when `SecItemCopyMatching(DP=true)` returned `-25300` instead of `-34018`.
+    static let currentSchemaVersion: Int = 2
+
     let schemaVersion: Int
     let completedAtISO8601: String
     let migratedItemCount: Int
@@ -486,7 +610,15 @@ nonisolated enum RecognizeMeKeychainLegacyMigrator {
               let record = try? JSONDecoder().decode(KeychainMigrationMarkerRecord.self, from: data) else {
             return false
         }
-        return record.schemaVersion >= 1
+        return record.schemaVersion >= KeychainMigrationMarkerRecord.currentSchemaVersion
+    }
+
+    private static func removeStaleMigrationMarkerIfPresent(at markerFileURL: URL) {
+        var st = stat()
+        guard lstat(markerFileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+        try? FileManager.default.removeItem(at: markerFileURL)
     }
 
     private static func readPrivateRegularFile(at fileURL: URL, maxBytes: Int) -> Data? {
@@ -520,6 +652,13 @@ nonisolated enum RecognizeMeKeychainLegacyMigrator {
         services: [String],
         backend: any RecognizeMeKeychainBackend
     ) -> KeychainLegacyMigrationOutcome {
+        // When the binary lacks Data Protection Keychain entitlements, never trust or retain
+        // a migration marker (including stale v1 markers written by unprofiled v1.7.0/v1.7.1 builds).
+        if !backend.isDataProtectionAvailableOnProcess {
+            removeStaleMigrationMarkerIfPresent(at: markerFileURL)
+            return .skippedDataProtectionUnavailable
+        }
+
         if hasCompletedMigration(markerFileURL: markerFileURL) {
             return .alreadyCompleted
         }
@@ -532,6 +671,7 @@ nonisolated enum RecognizeMeKeychainLegacyMigrator {
             dataProtection: true
         )
         if probeStatus == errSecMissingEntitlement {
+            removeStaleMigrationMarkerIfPresent(at: markerFileURL)
             return .skippedDataProtectionUnavailable
         }
         guard probeStatus == errSecSuccess || probeStatus == errSecItemNotFound else {
@@ -653,7 +793,7 @@ nonisolated enum RecognizeMeKeychainLegacyMigrator {
         }
 
         let marker = KeychainMigrationMarkerRecord(
-            schemaVersion: 1,
+            schemaVersion: KeychainMigrationMarkerRecord.currentSchemaVersion,
             completedAtISO8601: RecognizeMeDateFormatting.iso8601String(),
             migratedItemCount: migratedCount,
             cleanedStaleLegacyCount: cleanedStaleCount

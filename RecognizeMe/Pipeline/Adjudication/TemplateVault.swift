@@ -47,6 +47,16 @@ nonisolated struct EnrollmentKeyReference: Codable, Equatable, Hashable, Sendabl
 nonisolated enum EnrollmentStorageError: Error, Equatable, Sendable {
     case keychainStoreFailed(OSStatus)
     case keychainLoadFailed(OSStatus)
+    case keychainLoadFailedDetailed(OSStatus, RecognizeMeKeychainLookupDiagnostic?)
+
+    var keychainLoadStatus: OSStatus? {
+        switch self {
+        case .keychainLoadFailed(let status), .keychainLoadFailedDetailed(let status, _):
+            return status
+        case .keychainStoreFailed:
+            return nil
+        }
+    }
 }
 
 /// Abstraction over macOS Keychain storage for AES-256-GCM symmetric keys.
@@ -82,9 +92,9 @@ nonisolated struct KeychainEnrollmentKeyStore: EnrollmentKeyStore {
     }
 
     func loadKey(for reference: EnrollmentKeyReference) throws -> SymmetricKey {
-        let (status, loadedData) = itemStore(for: reference).load()
+        let (status, loadedData, lookupDiagnostic) = itemStore(for: reference).loadWithDiagnostics()
         guard status == errSecSuccess else {
-            throw EnrollmentStorageError.keychainLoadFailed(status)
+            throw EnrollmentStorageError.keychainLoadFailedDetailed(status, lookupDiagnostic)
         }
         guard var keyData = loadedData else { throw EnrollmentStorageError.keychainLoadFailed(errSecDecode) }
         defer { RecognizeMeSecureMemory.zeroOut(&keyData) }
@@ -269,22 +279,31 @@ nonisolated struct VaultLoadFailure: Error, Equatable {
     let domain: String
     let code: Int
     var recordCount: Int?
+    let keychainLookup: RecognizeMeKeychainLookupDiagnostic?
 
     init(_ error: Error, path: String) {
         self.path = path
         switch error {
+        case EnrollmentStorageError.keychainLoadFailedDetailed(let status, let lookup):
+            domain = NSOSStatusErrorDomain
+            code = Int(status)
+            keychainLookup = lookup
         case EnrollmentStorageError.keychainLoadFailed(let status), EnrollmentStorageError.keychainStoreFailed(let status):
             domain = NSOSStatusErrorDomain
             code = Int(status)
+            keychainLookup = nil
         default:
             let nsError = error as NSError
             domain = nsError.domain
             code = nsError.code
+            keychainLookup = nil
         }
     }
 
     var diagnostic: String {
-        "path=\(path) domain=\(domain) code=\(code) records=\(recordCount.map(String.init) ?? "unknown")"
+        let base = "path=\(path) domain=\(domain) code=\(code) records=\(recordCount.map(String.init) ?? "unknown")"
+        guard let keychainLookup else { return base }
+        return "\(base) keychainLookup=\(keychainLookup.logToken)"
     }
 }
 
@@ -751,7 +770,7 @@ nonisolated struct TemplateVault: Sendable {
         do {
             symmetricKey = try keyStore.loadKey(for: keyRef)
             createdNewKey = false
-        } catch EnrollmentStorageError.keychainLoadFailed(errSecItemNotFound) {
+        } catch let error as EnrollmentStorageError where error.keychainLoadStatus == errSecItemNotFound {
             symmetricKey = SymmetricKey(size: .bits256)
             createdNewKey = true
         }

@@ -31,12 +31,19 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
     private var legacyItems: [Key: StoredItem] = [:]
 
     var simulateMissingEntitlement: Bool = false
+    /// Models an unprofiled binary whose upfront entitlement check reports Data Protection unavailable
+    /// (`isDataProtectionAvailableOnProcess == false`), unifying reads, writes, and migration onto legacy login Keychain.
+    var simulateUnentitledProcess: Bool = false
     var failDPUpsert: Bool = false
     var failDPLoad: Bool = false
     var failDPDelete: Bool = false
     var corruptDPVerifyRead: Bool = false
     var failLegacyDelete: Bool = false
     var failLegacyUpsert: Bool = false
+
+    var isDataProtectionAvailableOnProcess: Bool {
+        lock.withLock { !simulateUnentitledProcess }
+    }
 
     private var _dpLoadCount = 0
     private var _legacyLoadCount = 0
@@ -92,6 +99,7 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
     func loadData(service: String, account: String, dataProtection: Bool) -> (status: OSStatus, data: Data?) {
         lock.withLock {
             if dataProtection {
+                if simulateUnentitledProcess { return (errSecMissingEntitlement, nil) }
                 _dpLoadCount += 1
                 if simulateMissingEntitlement { return (errSecMissingEntitlement, nil) }
                 if failDPLoad { return (errSecAuthFailed, nil) }
@@ -115,6 +123,7 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
     func exists(service: String, account: String, dataProtection: Bool) -> OSStatus {
         lock.withLock {
             if dataProtection {
+                if simulateUnentitledProcess { return errSecMissingEntitlement }
                 _dpExistsCount += 1
                 if simulateMissingEntitlement { return errSecMissingEntitlement }
                 return dpItems[Key(service: service, account: account)] != nil ? errSecSuccess : errSecItemNotFound
@@ -128,6 +137,7 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
     func upsert(service: String, account: String, data: Data, label: String, dataProtection: Bool) -> OSStatus {
         lock.withLock {
             if dataProtection {
+                if simulateUnentitledProcess { return errSecMissingEntitlement }
                 _dpUpsertCount += 1
                 if simulateMissingEntitlement { return errSecMissingEntitlement }
                 if failDPUpsert { return errSecAuthFailed }
@@ -145,6 +155,7 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
     func delete(service: String, account: String, dataProtection: Bool) -> OSStatus {
         lock.withLock {
             if dataProtection {
+                if simulateUnentitledProcess { return errSecMissingEntitlement }
                 _dpDeleteCount += 1
                 if simulateMissingEntitlement { return errSecMissingEntitlement }
                 if failDPDelete { return errSecAuthFailed }
@@ -163,6 +174,9 @@ nonisolated final class InMemoryKeychainBackend: RecognizeMeKeychainBackend, @un
 
     func listAccounts(service: String, dataProtection: Bool) -> (status: OSStatus, entries: [RecognizeMeKeychainAccountEntry]) {
         lock.withLock {
+            if dataProtection && simulateUnentitledProcess {
+                return (errSecMissingEntitlement, [])
+            }
             _listAccountsCount += 1
             if dataProtection && simulateMissingEntitlement {
                 return (errSecMissingEntitlement, [])
