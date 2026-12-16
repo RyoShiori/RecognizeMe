@@ -99,6 +99,9 @@ final class LockScreenIslandController {
     private(set) var lastSpaceAudit: SpaceLifecycleAuditReport?
     private(set) var lastPanelDiagnostics: LockScreenPanelDiagnostics?
     private(set) var lastEvaluatedFrame: LockScreenAnimationFrame?
+    private(set) var lastPresentationFailure: IslandPresentationFailure?
+    /// Test-only failure injection hook for deterministic verification of geometry / CGS space / panel failure paths.
+    var presentationFailureOverrideForTesting: IslandPresentationFailure? = nil
 
     /// Optional hook fired when system lock state changes (used by test drivers to run scripted scenarios).
     var onSystemLockStateChanged: ((LockScreenSessionSnapshot) -> Void)?
@@ -295,12 +298,22 @@ final class LockScreenIslandController {
         maxWaitFrames: Int = 15,
         eventMediaTime: CFTimeInterval? = nil
     ) async -> Bool {
+        lastPresentationFailure = nil
+        if let injectedFailure = presentationFailureOverrideForTesting {
+            lastPresentationFailure = injectedFailure
+            return false
+        }
         let lockEventTime = eventMediaTime ?? CACurrentMediaTime()
         let lockEventMs = lockEventTime * 1000.0
         geometryWaitTask?.cancel()
         geometryWaitTask = nil
 
-        guard let finalMetrics = await awaitValidatedMetrics(maxWaitFrames: maxWaitFrames) else {
+        let finalMetrics: LockScreenIslandMetrics
+        switch await awaitValidatedMetricsWithDiagnostics(maxWaitFrames: maxWaitFrames) {
+        case .success(let resolved):
+            finalMetrics = resolved
+        case .failure(let error):
+            lastPresentationFailure = error
             return false
         }
 
@@ -312,10 +325,30 @@ final class LockScreenIslandController {
         let remainingMs = targetRevealMs - Self.nowMs()
         if remainingMs > 1.0 && !panelController.isVisible {
             try? await Task.sleep(for: .milliseconds(Int(ceil(remainingMs))))
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else {
+                lastPresentationFailure = IslandPresentationFailure(
+                    category: .panel,
+                    code: .panelPresentationCancelled,
+                    detail: "stage=panel_reveal_wait"
+                )
+                return false
+            }
         }
         stepAnimationClock(atMs: max(Self.nowMs(), targetRevealMs))
-        return isVisibleOnLockScreen
+        guard isVisibleOnLockScreen else {
+            if lastPresentationFailure == nil {
+                lastPresentationFailure = panelController.lastFailure
+                    ?? spaceManager.lastFailure
+                    ?? IslandPresentationFailure(
+                        category: .panel,
+                        code: .panelNotVisibleAfterShow,
+                        detail: "mode=lock state=\(viewModel.state.rawValue) panelVisible=\(panelController.isVisible)"
+                    )
+            }
+            return false
+        }
+        lastPresentationFailure = nil
+        return true
     }
 
     /// Wake while already locked (Report 67 §3): frame 1 is IMMEDIATELY terminal `253x32` with full opacity glyphs,
@@ -339,28 +372,65 @@ final class LockScreenIslandController {
         targetState: LockScreenIslandState = .idle,
         maxWaitFrames: Int = 15
     ) async -> Bool {
+        lastPresentationFailure = nil
+        if let injectedFailure = presentationFailureOverrideForTesting {
+            lastPresentationFailure = injectedFailure
+            return false
+        }
         geometryWaitTask?.cancel()
         geometryWaitTask = nil
 
-        guard let finalMetrics = await awaitValidatedMetrics(maxWaitFrames: maxWaitFrames) else {
+        let finalMetrics: LockScreenIslandMetrics
+        switch await awaitValidatedMetricsWithDiagnostics(maxWaitFrames: maxWaitFrames) {
+        case .success(let resolved):
+            finalMetrics = resolved
+        case .failure(let error):
+            lastPresentationFailure = error
             return false
         }
         commitAlreadyLockedTerminalFrame(metrics: finalMetrics, targetState: targetState)
-        return isVisibleOnLockScreen
+        guard isVisibleOnLockScreen else {
+            if lastPresentationFailure == nil {
+                lastPresentationFailure = panelController.lastFailure
+                    ?? spaceManager.lastFailure
+                    ?? IslandPresentationFailure(
+                        category: .panel,
+                        code: .panelNotVisibleAfterShow,
+                        detail: "mode=wake state=\(viewModel.state.rawValue) panelVisible=\(panelController.isVisible)"
+                    )
+            }
+            return false
+        }
+        lastPresentationFailure = nil
+        return true
     }
 
-    private func awaitValidatedMetrics(maxWaitFrames: Int = 15) async -> LockScreenIslandMetrics? {
-        if let immediate = LockScreenIslandMetrics.resolveValidated(for: nil) {
-            return immediate
+    private func awaitValidatedMetricsWithDiagnostics(
+        maxWaitFrames: Int = 15
+    ) async -> Result<LockScreenIslandMetrics, IslandPresentationFailure> {
+        let initial = LockScreenIslandMetrics.resolveValidatedWithDiagnostics(for: nil)
+        if case .success = initial {
+            return initial
         }
         for _ in 0..<maxWaitFrames {
             try? await Task.sleep(for: .milliseconds(16))
-            guard !Task.isCancelled else { return nil }
-            if let ready = LockScreenIslandMetrics.resolveValidated(for: nil) {
-                return ready
+            guard !Task.isCancelled else {
+                return .failure(IslandPresentationFailure(
+                    category: .panel,
+                    code: .panelPresentationCancelled,
+                    detail: "stage=geometry_wait"
+                ))
+            }
+            let retry = LockScreenIslandMetrics.resolveValidatedWithDiagnostics(for: nil)
+            if case .success = retry {
+                return retry
             }
         }
-        return LockScreenIslandMetrics.resolveValidated(for: nil, allowCachedNotchFallback: true)
+        return LockScreenIslandMetrics.resolveValidatedWithDiagnostics(for: nil, allowCachedNotchFallback: true)
+    }
+
+    private func awaitValidatedMetrics(maxWaitFrames: Int = 15) async -> LockScreenIslandMetrics? {
+        try? await awaitValidatedMetricsWithDiagnostics(maxWaitFrames: maxWaitFrames).get()
     }
 
     private func scheduleValidatedMetricsRetry(
@@ -770,12 +840,29 @@ final class LockScreenIslandController {
     private func ensurePanelsMounted(
         validatedMetrics: LockScreenIslandMetrics? = nil
     ) -> Bool {
-        guard let resolved = validatedMetrics ?? LockScreenIslandMetrics.resolveValidated(for: nil) else {
-            return false
+        let resolved: LockScreenIslandMetrics
+        if let validatedMetrics {
+            resolved = validatedMetrics
+        } else {
+            switch LockScreenIslandMetrics.resolveValidatedWithDiagnostics(for: nil) {
+            case .success(let metrics):
+                resolved = metrics
+            case .failure(let error):
+                lastPresentationFailure = error
+                return false
+            }
         }
         if !panelController.isVisible {
             if configuration.attachToCGSSpace && spaceManager.activeSpaceID == nil {
                 lastSpaceAudit = spaceManager.prepareSpace()
+                if spaceManager.activeSpaceID == nil {
+                    lastPresentationFailure = spaceManager.lastFailure ?? IslandPresentationFailure(
+                        category: .cgsSpace,
+                        code: .cgsSpaceCreateFailed,
+                        detail: "level=\(spaceManager.absoluteLevel)"
+                    )
+                    return false
+                }
             }
             viewModel.metrics = resolved
             let diag = panelController.show(
@@ -788,10 +875,16 @@ final class LockScreenIslandController {
                 }
             )
             lastPanelDiagnostics = diag
-            if diag == nil && configuration.attachToCGSSpace {
+            if diag == nil {
+                lastPresentationFailure = panelController.lastFailure ?? spaceManager.lastFailure ?? IslandPresentationFailure(
+                    category: .panel,
+                    code: .panelNotVisibleAfterShow,
+                    detail: "attachToCGSSpace=\(configuration.attachToCGSSpace)"
+                )
                 return false
             }
         }
+        lastPresentationFailure = nil
         return true
     }
 

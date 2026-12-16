@@ -579,6 +579,8 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
     var vaultLoadError: String?
     /// Non-nil when the resident agent failed to read the escrowed secret from Keychain (e.g. post-update ACL mismatch).
     var escrowReadError: String? = nil
+    /// Non-nil when the most recent lock-screen island presentation failed, encoding category (`geometry`, `cgs_space`, `panel`) and code.
+    var lastIslandPresentationError: String? = nil
 
     var hasDynamicObservations: Bool = false
     var confirmedDynamicCount: Int = 0
@@ -620,6 +622,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         startupPolicyState: String? = nil,
         vaultLoadError: String? = nil,
         escrowReadError: String? = nil,
+        lastIslandPresentationError: String? = nil,
         hasDynamicObservations: Bool = false,
         confirmedDynamicCount: Int = 0,
         inferredDynamicCount: Int = 0,
@@ -650,6 +653,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         self.startupPolicyState = startupPolicyState
         self.vaultLoadError = vaultLoadError
         self.escrowReadError = escrowReadError
+        self.lastIslandPresentationError = lastIslandPresentationError
         self.hasDynamicObservations = hasDynamicObservations
         self.confirmedDynamicCount = max(0, confirmedDynamicCount)
         self.inferredDynamicCount = max(0, inferredDynamicCount)
@@ -666,7 +670,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         case cameraState, cameraAuthorized, accessibilityTrusted, loginItemState, approvedExternalCamera
         case protectionOverride
         case enrolledUserCount, enrolledFaces, hasEscrowedSecret, readinessState
-        case startupPolicyState, vaultLoadError, escrowReadError
+        case startupPolicyState, vaultLoadError, escrowReadError, lastIslandPresentationError
         case hasDynamicObservations, confirmedDynamicCount, inferredDynamicCount, maxDynamicObservations
         case totalUnlocked, totalNoMatch, lastUnlockTotalDurationMs, activeSpaceID, spaceAbsoluteLevel
     }
@@ -697,6 +701,7 @@ nonisolated struct RecognizeMeAgentStatusSnapshot: Codable, Equatable, Sendable 
         startupPolicyState = try c.decodeIfPresent(String.self, forKey: .startupPolicyState)
         vaultLoadError = try c.decodeIfPresent(String.self, forKey: .vaultLoadError)
         escrowReadError = try c.decodeIfPresent(String.self, forKey: .escrowReadError)
+        lastIslandPresentationError = try c.decodeIfPresent(String.self, forKey: .lastIslandPresentationError)
         hasDynamicObservations = try c.decodeIfPresent(Bool.self, forKey: .hasDynamicObservations) ?? false
         confirmedDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .confirmedDynamicCount) ?? 0)
         inferredDynamicCount = max(0, try c.decodeIfPresent(Int.self, forKey: .inferredDynamicCount) ?? 0)

@@ -5678,6 +5678,322 @@ private struct UnlockGateVerificationRunner {
         } catch {
             check("T39d Cross-Profile injector fixture", false, String(describing: error))
         }
+
+        // T40 (Issue #21): Island presentation failure reason codes (geometry / cgs_space / panel),
+        // PROLED XDR Center HUD + compact cutout geometry, diagnostic export, and zero CGS space leaks.
+        do {
+            let issue21Dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("recognizeme-issue21-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: issue21Dir) }
+            try FileManager.default.createDirectory(at: issue21Dir, withIntermediateDirectories: true)
+
+            // 1. Traditional notched MacBook (`1470x956@2x`, `179x32`) must remain bit-for-bit identical.
+            let tradResult = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: CGRect(x: 0, y: 0, width: 1470, height: 956),
+                backingScaleFactor: 2.0,
+                safeAreaTop: 32.0,
+                auxLeft: CGRect(x: 0, y: 924, width: 645.5, height: 32),
+                auxRight: CGRect(x: 824.5, y: 924, width: 645.5, height: 32)
+            )
+            let tradExact: Bool = {
+                guard case .success(let resolved) = tradResult else { return false }
+                return resolved.metrics == .referenceNotchedMacBook
+            }()
+
+            // 2. M5 Pro 16" PROLED XDR detached Dynamic Island ("Center HUD") resolves on frame 1!
+            let proledFrame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+            let hudDefault = CGRect(x: 822, y: 1085, width: 84, height: 24) // 8 pt gap below top bezel (1117 - 1109)
+            let hudHardware = CGRect(x: 846, y: 1088, width: 36, height: 18)
+            let proledResult = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: proledFrame,
+                backingScaleFactor: 2.0,
+                safeAreaTop: 38.0,
+                auxLeft: CGRect(x: 0, y: 1079, width: 846, height: 38),
+                auxRight: CGRect(x: 882, y: 1079, width: 846, height: 38),
+                centerHUD: LockScreenIslandMetrics.CenterHUDDisplayFrames(
+                    defaultFrame: hudDefault,
+                    minimalFrame: hudHardware,
+                    hardwareFrame: hudHardware
+                )
+            )
+            let proledResolvedOK: Bool = {
+                guard case .success(let resolved) = proledResult else { return false }
+                let m = resolved.metrics
+                return m.anchorMode == .floatingTopPill
+                    && abs(m.topEdgeInset - 8.0) < 0.01
+                    && m.centerCutoutWidth >= 84.0
+                    && abs(m.expandedBodyWidth - (m.centerCutoutWidth + 74.0)) < 0.01
+                    && abs(m.panelWindowFrame.midX - hudDefault.midX) <= 0.5
+                    && m.notchHeight >= 38.0
+                    && resolved.cacheUpdate != nil
+            }()
+
+            // 3. Top-attached compact cutout (`36 pt < 60 pt`, previously rejected by `< 60.0` floor) now succeeds on frame 1!
+            let compactResult = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: proledFrame,
+                backingScaleFactor: 2.0,
+                safeAreaTop: 38.0,
+                auxLeft: CGRect(x: 0, y: 1079, width: 846, height: 38),
+                auxRight: CGRect(x: 882, y: 1079, width: 846, height: 38)
+            )
+            let compactCutoutOK: Bool = {
+                guard case .success(let resolved) = compactResult else { return false }
+                return resolved.metrics.anchorMode == .physicalNotch
+                    && abs(resolved.metrics.centerCutoutWidth - 36.0) < 0.01
+                    && abs(resolved.metrics.expandedBodyWidth - 110.0) < 0.01
+                    && abs(resolved.metrics.notchHeight - 38.0) < 0.01
+            }()
+
+            // 4. `safeAreaTop > 0` with missing auxiliary rects defers initially with `geometry_missing_auxiliary_areas`,
+            //    then resolves cleanly to floating top pill when wait budget expires (`allowFallbackAfterWait == true`).
+            let missingAuxFirst = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: proledFrame,
+                backingScaleFactor: 2.0,
+                safeAreaTop: 38.0,
+                auxLeft: nil,
+                auxRight: nil,
+                allowFallbackAfterWait: false
+            )
+            let missingAuxCodeOK: Bool = {
+                guard case .failure(let err) = missingAuxFirst else { return false }
+                return err.category == .geometry && err.code == .geometryMissingAuxiliaryAreas
+            }()
+            let missingAuxFallback = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: proledFrame,
+                backingScaleFactor: 2.0,
+                safeAreaTop: 38.0,
+                auxLeft: nil,
+                auxRight: nil,
+                allowFallbackAfterWait: true
+            )
+            let missingAuxFallbackOK: Bool = {
+                guard case .success(let resolved) = missingAuxFallback else { return false }
+                return resolved.metrics.anchorMode == .floatingTopPill && resolved.metrics.notchHeight >= 38.0
+            }()
+
+            // 5. External non-notch display unchanged + explicit geometry error codes for invalid bounds / out-of-range / transient timeout.
+            let externalResult = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                screenFrame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                backingScaleFactor: 2.0,
+                safeAreaTop: 0.0,
+                auxLeft: nil,
+                auxRight: nil
+            )
+            let externalExact: Bool = {
+                guard case .success(let resolved) = externalResult else { return false }
+                return resolved.metrics == .referenceExternalDisplay
+            }()
+
+            let invalidBoundsErr: Bool = {
+                let res = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                    screenFrame: .zero, backingScaleFactor: 2.0, safeAreaTop: 0, auxLeft: nil, auxRight: nil
+                )
+                guard case .failure(let e) = res else { return false }
+                return e.category == .geometry && e.code == .geometryInvalidScreenBounds
+            }()
+            let outOfRangeErr: Bool = {
+                let res = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                    screenFrame: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                    backingScaleFactor: 2.0,
+                    safeAreaTop: 32.0,
+                    auxLeft: CGRect(x: 0, y: 768, width: 100, height: 32),
+                    auxRight: CGRect(x: 700, y: 768, width: 300, height: 32)
+                )
+                guard case .failure(let e) = res else { return false }
+                return e.category == .geometry && e.code == .geometryCutoutWidthOutOfRange
+            }()
+            let transientTimeoutErr: Bool = {
+                let res = LockScreenIslandMetrics.resolveValidatedFromInputs(
+                    screenFrame: proledFrame,
+                    backingScaleFactor: 2.0,
+                    safeAreaTop: 0.0,
+                    auxLeft: nil,
+                    auxRight: nil,
+                    isKnownNotchedDisplay: true,
+                    cachedNotch: nil,
+                    allowFallbackAfterWait: true
+                )
+                guard case .failure(let e) = res else { return false }
+                return e.category == .geometry && e.code == .geometryTransientSafeAreaTimeout
+            }()
+
+            // 6. Verify all 3 `island_presentation_failed` categories (`geometry`, `cgs_space`, `panel`)
+            //    propagate into `agent-events.jsonl`, `agent-status.json` (`lastIslandPresentationError`),
+            //    and `RecognizeMeDiagnosticExporter` (`diagnostics-summary.json`).
+            let logURL21 = issue21Dir.appendingPathComponent("agent-events.jsonl")
+            let statusURL21 = issue21Dir.appendingPathComponent("agent-status.json")
+            let zipURL21 = issue21Dir.appendingPathComponent("issue21-diag.zip")
+            let kc21 = InMemoryKeychainBackend()
+            let vault21 = TemplateVault(
+                vaultDirectoryURL: issue21Dir.appendingPathComponent("Vault", isDirectory: true),
+                keychainService: "ryo.RecognizeMe.test.issue21.template",
+                keyStore: KeychainEnrollmentKeyStore(backend: kc21)
+            )
+            let escrow21 = EscrowSecretVault(
+                service: "ryo.RecognizeMe.test.issue21.escrow",
+                account: "escrow.v1",
+                keychainBackend: kc21
+            )
+            let adj21 = UnlockAdjudicator(
+                templateVault: vault21,
+                escrowVault: escrow21,
+                calibrator: calibrator,
+                lockoutStore: KeychainLockoutStateStore(backend: kc21)
+            )
+            let isLocked21 = Mutex<Bool>(false)
+            let mon21 = LockScreenSessionMonitor(
+                deferInitialQuery: true,
+                sessionLockedProvider: { isLocked21.withLock { $0 } },
+                lockUIShowingProvider: { isLocked21.withLock { $0 } },
+                screenSaverRunningProvider: { false }
+            )
+            let agent21 = LockScreenUnlockAgent(
+                configuration: LockScreenUnlockAgentConfiguration(
+                    attachToCGSSpace: false,
+                    startIslandController: true,
+                    publishSystemStatusSnapshots: false,
+                    muteAudio: true,
+                    eventLogURL: logURL21
+                ),
+                initialSettings: RecognizeMeSettings(reauthTimeoutSeconds: 0.0),
+                pipelineRuntime: RecognitionPipelineRuntime(adjudicator: adj21),
+                externalCameraApprovalStore: ExternalCameraApprovalStore(keychainBackend: kc21),
+                sessionMonitor: mon21,
+                legacyKeychainMigrationHandler: { .alreadyCompleted }
+            )
+            agent21.start()
+            await agent21.waitForStartupReady()
+
+            let injectedCases: [IslandPresentationFailure] = [
+                IslandPresentationFailure(category: .geometry, code: .geometryMissingAuxiliaryAreas, detail: "safeTop=38.0"),
+                IslandPresentationFailure(category: .cgsSpace, code: .cgsSpaceCreateFailed, detail: "level=401"),
+                IslandPresentationFailure(category: .panel, code: .panelNotVisibleAfterShow, detail: "primaryVisible=false"),
+            ]
+            var observedStatusErrors: [String] = []
+            for failure in injectedCases {
+                agent21.islandController.presentationFailureOverrideForTesting = failure
+                isLocked21.withLock { $0 = true }
+                mon21.recalibrateNow()
+                let deadline = Date().addingTimeInterval(2.0)
+                while agent21.lastIslandPresentationError != failure.logSummary && Date() < deadline {
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                if let errStr = agent21.lastIslandPresentationError {
+                    observedStatusErrors.append(errStr)
+                }
+                isLocked21.withLock { $0 = false }
+                mon21.recalibrateNow()
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            agent21.islandController.presentationFailureOverrideForTesting = nil
+            agent21.stop()
+
+            RecognizeMeJSONLLogger.flush()
+            let eventsText21 = (try? String(contentsOf: logURL21, encoding: .utf8)) ?? ""
+            let failedEvents21 = eventsText21.split(separator: "\n").compactMap { line in
+                try? JSONDecoder().decode(AgentTelemetryEvent.self, from: Data(line.utf8))
+            }.filter { $0.event == "island_presentation_failed" }
+            let loggedAll3Categories = failedEvents21.contains { $0.detail.contains("category=geometry code=geometry_missing_auxiliary_areas") }
+                && failedEvents21.contains { $0.detail.contains("category=cgs_space code=cgs_space_create_failed") }
+                && failedEvents21.contains { $0.detail.contains("category=panel code=panel_not_visible_after_show") }
+            let statusTrackedAll3 = observedStatusErrors.count == 3
+                && observedStatusErrors[0].contains("category=geometry code=geometry_missing_auxiliary_areas")
+                && observedStatusErrors[1].contains("category=cgs_space code=cgs_space_create_failed")
+                && observedStatusErrors[2].contains("category=panel code=panel_not_visible_after_show")
+
+            // Persist a status snapshot with `lastIslandPresentationError` and verify DiagnosticLogExporter preserves it + new display fields.
+            let exportStatusSnap = RecognizeMeAgentStatusSnapshot(
+                isAgentRunning: true,
+                readinessState: "ready",
+                lastIslandPresentationError: observedStatusErrors.last
+            )
+            let snapEncoder = JSONEncoder()
+            snapEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try RecognizeMeSecureFileIO.writePrivateAtomic(snapEncoder.encode(exportStatusSnap), to: statusURL21)
+            let displayFixture = DiagnosticDisplayInfo(
+                localizedName: "Built-in PROLED XDR",
+                isBuiltIn: true,
+                hasPhysicalNotch: true,
+                width: 1728,
+                height: 1117,
+                backingScaleFactor: 2.0,
+                isMain: true,
+                safeAreaTop: 38.0,
+                auxiliaryCutoutWidth: 36.0,
+                centerHUDDefaultWidth: 84.0,
+                centerHUDDefaultHeight: 24.0,
+                centerHUDHardwareWidth: 36.0,
+                resolvedAnchorMode: "floatingTopPill",
+                geometryFailureCode: nil
+            )
+            let exportRes21 = try RecognizeMeDiagnosticExporter.exportArchive(
+                options: DiagnosticExportOptions(
+                    appSupportDirectory: issue21Dir,
+                    destinationZipURL: zipURL21,
+                    includeOSLog: false,
+                    includeHardwareProbes: false,
+                    displaysSnapshot: [displayFixture]
+                )
+            )
+            // Extract `diagnostics-summary.json` from the archive and confirm both `lastIslandPresentationError` and display fields round-trip.
+            let unzipDir21 = issue21Dir.appendingPathComponent("unzipped", isDirectory: true)
+            let dittoProc = Process()
+            dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            dittoProc.arguments = ["-x", "-k", exportRes21.exportedPath, unzipDir21.path]
+            try dittoProc.run()
+            dittoProc.waitUntilExit()
+            let summaryURL21 = unzipDir21
+                .appendingPathComponent("issue21-diag", isDirectory: true)
+                .appendingPathComponent("diagnostics-summary.json")
+            let decodedSummary21 = try? JSONDecoder().decode(
+                DiagnosticEnvironmentSummary.self,
+                from: Data(contentsOf: summaryURL21)
+            )
+            let exportRoundTripOK = (decodedSummary21?.agentStatus?.lastIslandPresentationError == observedStatusErrors.last
+                && decodedSummary21?.displays.first?.safeAreaTop == 38.0
+                && decodedSummary21?.displays.first?.centerHUDDefaultWidth == 84.0
+                && decodedSummary21?.displays.first?.resolvedAnchorMode == "floatingTopPill")
+
+            // 7. Repeated CGS space prepare/teardown cycles must leave ZERO leaked level-401 spaces.
+            let ledger21 = issue21Dir.appendingPathComponent("space-ledger.json")
+            let bridge21 = SkyLightSpaceBridge.shared
+            let level401Before = Set(bridge21.enumerateAllSpaces().filter { $0.type == 3 && $0.absoluteLevel == 401 }.map(\.spaceID))
+            let spaceMgr21 = LockScreenSpaceManager(
+                absoluteLevel: LockScreenSpaceManager.defaultAbsoluteLevel,
+                ownerTag: "ryo.RecognizeMe.test.issue21.\(UUID().uuidString)",
+                ledgerURL: ledger21
+            )
+            var createdIDs: [UInt64] = []
+            for _ in 0..<4 {
+                let audit = spaceMgr21.prepareSpace()
+                if let sid = audit.activeSpaceID {
+                    createdIDs.append(sid)
+                }
+                _ = spaceMgr21.teardown()
+            }
+            let level401After = Set(bridge21.enumerateAllSpaces().filter { $0.type == 3 && $0.absoluteLevel == 401 }.map(\.spaceID))
+            let zeroLeakedSpaces = (createdIDs.count == 4 && level401After.subtracting(level401Before).isEmpty && spaceMgr21.activeSpaceID == nil)
+
+            check(
+                "T40 Issue #21 Island Failure Reason Split, PROLED XDR / Compact Cutout Geometry, Diagnostics Export & Zero CGS Space Leak",
+                tradExact
+                    && proledResolvedOK
+                    && compactCutoutOK
+                    && missingAuxCodeOK
+                    && missingAuxFallbackOK
+                    && externalExact
+                    && invalidBoundsErr
+                    && outOfRangeErr
+                    && transientTimeoutErr
+                    && loggedAll3Categories
+                    && statusTrackedAll3
+                    && exportRoundTripOK
+                    && zeroLeakedSpaces,
+                "trad=\(tradExact) proled=\(proledResolvedOK) compact=\(compactCutoutOK) missingAux=\(missingAuxCodeOK)/\(missingAuxFallbackOK) ext=\(externalExact) errs=(\(invalidBoundsErr),\(outOfRangeErr),\(transientTimeoutErr)) logs=\(loggedAll3Categories) status=\(statusTrackedAll3) export=\(exportRoundTripOK) zeroLeak=\(zeroLeakedSpaces)(created=\(createdIDs.count))"
+            )
+        } catch {
+            check("T40 Issue #21 fixture", false, String(describing: error))
+        }
     }
 }
 

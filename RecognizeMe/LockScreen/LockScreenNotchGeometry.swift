@@ -25,7 +25,49 @@
 
 import AppKit
 import CoreGraphics
+@preconcurrency import ObjectiveC
 import SwiftUI
+
+// MARK: - Island Presentation Failure Taxonomy (Issue #21)
+
+nonisolated enum IslandPresentationFailureCategory: String, Codable, Equatable, Hashable, Sendable {
+    case geometry = "geometry"
+    case cgsSpace = "cgs_space"
+    case panel = "panel"
+}
+
+nonisolated enum IslandPresentationFailureCode: String, Codable, Equatable, Hashable, Sendable {
+    // Geometry calculation failures (`LockScreenNotchGeometry`)
+    case geometryNoTargetScreen = "geometry_no_target_screen"
+    case geometryInvalidScreenBounds = "geometry_invalid_screen_bounds"
+    case geometryMissingAuxiliaryAreas = "geometry_missing_auxiliary_areas"
+    case geometryCutoutWidthOutOfRange = "geometry_cutout_width_out_of_range"
+    case geometryTransientSafeAreaTimeout = "geometry_transient_safe_area_timeout"
+
+    // CGS Space creation / reclaim / attach failures (`LockScreenSpaceManager` / `SkyLightSpaceBridge`)
+    case cgsSkylightSymbolsUnavailable = "cgs_skylight_symbols_unavailable"
+    case cgsSpaceCreateFailed = "cgs_space_create_failed"
+    case cgsSpaceAttachFailed = "cgs_space_attach_failed"
+    case cgsWindowSpaceMembershipInvalid = "cgs_window_space_membership_invalid"
+
+    // Panel allocation / display / visibility failures (`LockScreenIslandPanelController` / `LockScreenIslandController`)
+    case panelAllocationFailed = "panel_allocation_failed"
+    case panelInvalidWindowNumber = "panel_invalid_window_number"
+    case panelNotVisibleAfterShow = "panel_not_visible_after_show"
+    case panelPresentationCancelled = "panel_presentation_cancelled"
+}
+
+nonisolated struct IslandPresentationFailure: Error, Codable, Equatable, Hashable, Sendable {
+    let category: IslandPresentationFailureCategory
+    let code: IslandPresentationFailureCode
+    let detail: String
+
+    var logSummary: String {
+        detail.isEmpty
+            ? "category=\(category.rawValue) code=\(code.rawValue)"
+            : "category=\(category.rawValue) code=\(code.rawValue) \(detail)"
+    }
+}
 
 // MARK: - Island Timing Constants
 
@@ -90,13 +132,56 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
     /// Standard borderless `NSPanel` frame anchored to top-center of the target display for lockscreen mode (`<= 96 pt` tall).
     let panelWindowFrame: CGRect
 
-    /// Remembers built-in display IDs that have reported physical-notch safe-area + auxiliary geometry
+    /// Optional macOS 27+ Dynamic Island ("Center HUD") geometry rects reported by `NSScreen`
+    /// (`_centerHUDDefaultFrame`, `_centerHUDMinimalObstructionFrame`, `_centerHUDHardwareFrame`),
+    /// expressed in AppKit global screen coordinates (matching `screen.frame`).
+    nonisolated struct CenterHUDDisplayFrames: Equatable, Sendable {
+        let defaultFrame: CGRect?
+        let minimalFrame: CGRect?
+        let hardwareFrame: CGRect?
+
+        static let none = CenterHUDDisplayFrames(defaultFrame: nil, minimalFrame: nil, hardwareFrame: nil)
+
+        var primaryFrame: CGRect? {
+            defaultFrame ?? minimalFrame ?? hardwareFrame
+        }
+
+        var hasAnyFrame: Bool {
+            primaryFrame != nil
+        }
+    }
+
+    /// Cached display-cutout snapshot used if a built-in cutout display transiently reports
+    /// `safeAreaInsets.top == 0` during display wake or Fast User Switching handover.
+    nonisolated struct CachedDisplayCutout: Equatable, Sendable {
+        let anchorMode: DisplayAnchorMode
+        let cutoutWidth: CGFloat
+        let cutoutHeight: CGFloat
+        let topEdgeInset: CGFloat
+        let centerOffsetRatio: CGFloat
+        let safeAreaTop: CGFloat
+        let retractedWidth: CGFloat
+        let retractedHeight: CGFloat
+    }
+
+    /// Strictly non-secret per-display geometry probe for diagnostic exports (`diagnostics-summary.json`).
+    nonisolated struct DisplayGeometryDiagnostic: Equatable, Sendable {
+        let safeAreaTop: Double
+        let auxiliaryCutoutWidth: Double?
+        let centerHUDDefaultFrame: CGRect?
+        let centerHUDMinimalFrame: CGRect?
+        let centerHUDHardwareFrame: CGRect?
+        let resolvedAnchorMode: DisplayAnchorMode?
+        let failureCode: IslandPresentationFailureCode?
+    }
+
+    /// Remembers built-in display IDs that have reported physical-notch / Center HUD geometry
     /// during this process lifetime so transient `safeAreaInsets.top == 0` ticks during lock/wake never
     /// flash a placeholder floating pill on frame 1.
     @MainActor
     private static var knownNotchedDisplayIDs: Set<CGDirectDisplayID> = []
     @MainActor
-    private static var lastValidatedNotchGeometryByDisplayID: [CGDirectDisplayID: (notchWidth: CGFloat, notchHeight: CGFloat, centerOffsetRatio: CGFloat)] = [:]
+    private static var lastValidatedNotchGeometryByDisplayID: [CGDirectDisplayID: CachedDisplayCutout] = [:]
 
     /// Selects the target display for the lock-screen island without depending on `NSScreen.main`.
     @MainActor
@@ -107,16 +192,16 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         let screens = NSScreen.screens.filter { $0.frame.width > 0 && $0.frame.height > 0 }
         guard !screens.isEmpty else { return nil }
 
-        // 1. Prefer built-in display with active physical notch geometry.
+        // 1. Prefer built-in display with active physical notch or macOS 27 Center HUD cutout geometry.
         if let builtinNotch = screens.first(where: { s in
             guard let did = displayID(of: s), CGDisplayIsBuiltin(did) != 0 else { return false }
-            return hasValidPhysicalNotchGeometry(s)
+            return hasHardwareCutoutOrCenterHUD(s)
         }) {
             return builtinNotch
         }
 
-        // 2. Next prefer any display currently reporting valid physical notch geometry.
-        if let anyNotch = screens.first(where: { hasValidPhysicalNotchGeometry($0) }) {
+        // 2. Next prefer any display currently reporting valid cutout / Center HUD geometry.
+        if let anyNotch = screens.first(where: { hasHardwareCutoutOrCenterHUD($0) }) {
             return anyNotch
         }
 
@@ -134,6 +219,267 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         return screens.first
     }
 
+    /// Strict lock-screen geometry resolver returning a typed `IslandPresentationFailure` on failure
+    /// so logs and diagnostic exports identify exact geometry failure codes.
+    @MainActor
+    static func resolveValidatedWithDiagnostics(
+        for screen: NSScreen? = nil,
+        allowCachedNotchFallback: Bool = false
+    ) -> Result<LockScreenIslandMetrics, IslandPresentationFailure> {
+        guard let target = preferredTargetScreen(explicit: screen) else {
+            return .failure(IslandPresentationFailure(
+                category: .geometry,
+                code: .geometryNoTargetScreen,
+                detail: "screens=\(NSScreen.screens.count)"
+            ))
+        }
+        let did = displayID(of: target)
+        let centerHUD = queryCenterHUDFrames(on: target)
+        let isKnownNotched = did.map { knownNotchedDisplayIDs.contains($0) } ?? false
+        let cached = did.flatMap { lastValidatedNotchGeometryByDisplayID[$0] }
+
+        let result = resolveValidatedFromInputs(
+            screenFrame: target.frame,
+            backingScaleFactor: target.backingScaleFactor,
+            safeAreaTop: target.safeAreaInsets.top,
+            auxLeft: target.auxiliaryTopLeftArea,
+            auxRight: target.auxiliaryTopRightArea,
+            centerHUD: centerHUD,
+            isKnownNotchedDisplay: isKnownNotched,
+            cachedNotch: cached,
+            allowFallbackAfterWait: allowCachedNotchFallback
+        )
+        switch result {
+        case .success(let resolved):
+            if let did, let cacheUpdate = resolved.cacheUpdate {
+                knownNotchedDisplayIDs.insert(did)
+                lastValidatedNotchGeometryByDisplayID[did] = cacheUpdate
+            }
+            return .success(resolved.metrics)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    /// Pure, deterministic display geometry solver shared by production resolution and automated unit tests
+    /// across traditional notches (`>= 60 pt`), macOS 27 PROLED XDR Dynamic Island ("Center HUD") displays,
+    /// compact camera cutouts (`< 60 pt`), full-width top safe areas, and external displays.
+    static func resolveValidatedFromInputs(
+        screenFrame frame: CGRect,
+        backingScaleFactor scale: CGFloat,
+        safeAreaTop safeTop: CGFloat,
+        auxLeft: CGRect?,
+        auxRight: CGRect?,
+        centerHUD: CenterHUDDisplayFrames = .none,
+        isKnownNotchedDisplay: Bool = false,
+        cachedNotch: CachedDisplayCutout? = nil,
+        allowFallbackAfterWait: Bool = false
+    ) -> Result<(metrics: LockScreenIslandMetrics, cacheUpdate: CachedDisplayCutout?), IslandPresentationFailure> {
+        guard frame.width.isFinite, frame.height.isFinite, frame.width > 0, frame.height > 0,
+              scale.isFinite, scale > 0 else {
+            return .failure(IslandPresentationFailure(
+                category: .geometry,
+                code: .geometryInvalidScreenBounds,
+                detail: "frame=\(Int(frame.width.rounded()))x\(Int(frame.height.rounded())) scale=\(String(format: "%.2f", Double(scale)))"
+            ))
+        }
+
+        let maxCutoutWidth = frame.width * 0.5
+        let validAuxCutout: (width: CGFloat, centerX: CGFloat)? = {
+            guard let left = auxLeft, let right = auxRight else { return nil }
+            let w = right.minX - left.maxX
+            guard w.isFinite, w > 0 else { return nil }
+            return (w, (left.maxX + right.minX) * 0.5)
+        }()
+
+        // 1. Detached macOS 27 Dynamic Island ("Center HUD") floating below the top bezel edge (`topGap >= 1 pt`).
+        if let hudPrimary = centerHUD.primaryFrame {
+            guard hudPrimary.width > 0, hudPrimary.height > 0, hudPrimary.width <= maxCutoutWidth else {
+                return .failure(IslandPresentationFailure(
+                    category: .geometry,
+                    code: .geometryCutoutWidthOutOfRange,
+                    detail: "hudW=\(String(format: "%.1f", Double(hudPrimary.width))) frameW=\(Int(frame.width.rounded()))"
+                ))
+            }
+            let topGap = max(0.0, frame.maxY - hudPrimary.maxY)
+            if topGap >= 1.0 {
+                let effectiveCutoutW = max(
+                    hudPrimary.width,
+                    centerHUD.minimalFrame?.width ?? 0.0,
+                    centerHUD.hardwareFrame?.width ?? 0.0,
+                    validAuxCutout?.width ?? 0.0,
+                    36.0
+                )
+                guard effectiveCutoutW <= maxCutoutWidth else {
+                    return .failure(IslandPresentationFailure(
+                        category: .geometry,
+                        code: .geometryCutoutWidthOutOfRange,
+                        detail: "detachedHudCutoutW=\(String(format: "%.1f", Double(effectiveCutoutW))) frameW=\(Int(frame.width.rounded()))"
+                    ))
+                }
+                let effectiveSafeTop = max(safeTop, frame.maxY - hudPrimary.minY)
+                let metrics = makeDynamicIslandMetrics(
+                    screenFrame: frame,
+                    backingScaleFactor: scale,
+                    cutoutWidth: effectiveCutoutW,
+                    retractedWidth: hudPrimary.width,
+                    retractedHeight: hudPrimary.height,
+                    topEdgeInset: topGap,
+                    safeAreaTop: effectiveSafeTop,
+                    anchorCenterX: hudPrimary.midX
+                )
+                let cache = CachedDisplayCutout(
+                    anchorMode: .floatingTopPill,
+                    cutoutWidth: effectiveCutoutW,
+                    cutoutHeight: max(28.0, hudPrimary.height),
+                    topEdgeInset: topGap,
+                    centerOffsetRatio: (hudPrimary.midX - frame.minX) / frame.width,
+                    safeAreaTop: effectiveSafeTop,
+                    retractedWidth: hudPrimary.width,
+                    retractedHeight: hudPrimary.height
+                )
+                return .success((metrics, cache))
+            }
+        }
+
+        // 2. Top-edge-attached hardware notch or compact camera cutout (`safeAreaInsets.top > 0`).
+        if safeTop > 0 {
+            if let aux = validAuxCutout {
+                guard aux.width <= maxCutoutWidth else {
+                    return .failure(IslandPresentationFailure(
+                        category: .geometry,
+                        code: .geometryCutoutWidthOutOfRange,
+                        detail: "auxCutoutW=\(String(format: "%.1f", Double(aux.width))) frameW=\(Int(frame.width.rounded())) safeTop=\(String(format: "%.1f", Double(safeTop)))"
+                    ))
+                }
+                // Traditional MacBook notches (`>= 60 pt`) use exact `aux.width` unchanged (bit-for-bit identical).
+                // Compact cutouts (`0 < aux.width < 60 pt`, e.g., punch-hole / attached Center HUD) expand their
+                // center clearance to cover any reported Center HUD hardware/minimal frame with a 28 pt minimum.
+                let effectiveCutoutW: CGFloat
+                if aux.width >= 60.0 && !centerHUD.hasAnyFrame {
+                    effectiveCutoutW = aux.width
+                } else {
+                    effectiveCutoutW = max(
+                        aux.width,
+                        centerHUD.defaultFrame?.width ?? 0.0,
+                        centerHUD.minimalFrame?.width ?? 0.0,
+                        centerHUD.hardwareFrame?.width ?? 0.0,
+                        28.0
+                    )
+                }
+                guard effectiveCutoutW <= maxCutoutWidth else {
+                    return .failure(IslandPresentationFailure(
+                        category: .geometry,
+                        code: .geometryCutoutWidthOutOfRange,
+                        detail: "effectiveCutoutW=\(String(format: "%.1f", Double(effectiveCutoutW))) frameW=\(Int(frame.width.rounded()))"
+                    ))
+                }
+                let metrics = makePhysicalNotchMetrics(
+                    screenFrame: frame,
+                    backingScaleFactor: scale,
+                    notchWidth: effectiveCutoutW,
+                    notchHeight: safeTop,
+                    anchorCenterX: aux.centerX
+                )
+                let cache = CachedDisplayCutout(
+                    anchorMode: .physicalNotch,
+                    cutoutWidth: effectiveCutoutW,
+                    cutoutHeight: safeTop,
+                    topEdgeInset: 0.0,
+                    centerOffsetRatio: (aux.centerX - frame.minX) / frame.width,
+                    safeAreaTop: safeTop,
+                    retractedWidth: effectiveCutoutW,
+                    retractedHeight: safeTop
+                )
+                return .success((metrics, cache))
+            }
+
+            // Attached Center HUD with `safeTop > 0` even when `auxiliaryTopLeftArea`/`RightArea` are absent.
+            if let hudPrimary = centerHUD.primaryFrame {
+                let effectiveCutoutW = max(
+                    hudPrimary.width,
+                    centerHUD.minimalFrame?.width ?? 0.0,
+                    centerHUD.hardwareFrame?.width ?? 0.0,
+                    28.0
+                )
+                guard effectiveCutoutW > 0, effectiveCutoutW <= maxCutoutWidth else {
+                    return .failure(IslandPresentationFailure(
+                        category: .geometry,
+                        code: .geometryCutoutWidthOutOfRange,
+                        detail: "attachedHudCutoutW=\(String(format: "%.1f", Double(effectiveCutoutW))) frameW=\(Int(frame.width.rounded()))"
+                    ))
+                }
+                let metrics = makePhysicalNotchMetrics(
+                    screenFrame: frame,
+                    backingScaleFactor: scale,
+                    notchWidth: effectiveCutoutW,
+                    notchHeight: safeTop,
+                    anchorCenterX: hudPrimary.midX
+                )
+                let cache = CachedDisplayCutout(
+                    anchorMode: .physicalNotch,
+                    cutoutWidth: effectiveCutoutW,
+                    cutoutHeight: safeTop,
+                    topEdgeInset: 0.0,
+                    centerOffsetRatio: (hudPrimary.midX - frame.minX) / frame.width,
+                    safeAreaTop: safeTop,
+                    retractedWidth: effectiveCutoutW,
+                    retractedHeight: safeTop
+                )
+                return .success((metrics, cache))
+            }
+
+            // `safeTop > 0` without valid auxiliary areas or Center HUD:
+            // If `auxLeft`/`auxRight` exist with reversed/zero gap (`right.minX <= left.maxX`), wait first
+            // before falling back; once the settle budget expires, restore cached geometry or fall back cleanly
+            // to a floating top pill clearing `safeTop` rather than failing Face Unlock indefinitely.
+            if allowFallbackAfterWait {
+                if let cached = cachedNotch, cached.cutoutWidth > 0, cached.cutoutWidth <= maxCutoutWidth {
+                    return .success((makeMetricsFromCachedCutout(cached, screenFrame: frame, backingScaleFactor: scale), nil))
+                }
+                let pillTopInset = max(10.0, (safeTop - 34.0) * 0.5)
+                let metrics = makeFloatingPillMetrics(
+                    screenFrame: frame,
+                    backingScaleFactor: scale,
+                    topInset: pillTopInset,
+                    menuBarClearanceHeight: safeTop
+                )
+                return .success((metrics, nil))
+            }
+            return .failure(IslandPresentationFailure(
+                category: .geometry,
+                code: .geometryMissingAuxiliaryAreas,
+                detail: "safeTop=\(String(format: "%.1f", Double(safeTop))) hasAuxLeft=\(auxLeft != nil) hasAuxRight=\(auxRight != nil) frame=\(Int(frame.width.rounded()))x\(Int(frame.height.rounded()))"
+            ))
+        }
+
+        // 3. Known built-in cutout display momentarily reporting `safeAreaInsets.top == 0` during display wake/lock
+        // or Fast User Switching handover: wait for live insets first, and only fall back to the exact cached
+        // cutout geometry for this display ID if the caller's wait budget has expired.
+        if isKnownNotchedDisplay {
+            if allowFallbackAfterWait,
+               let cached = cachedNotch,
+               cached.cutoutWidth > 0,
+               cached.cutoutWidth <= maxCutoutWidth {
+                return .success((makeMetricsFromCachedCutout(cached, screenFrame: frame, backingScaleFactor: scale), nil))
+            }
+            return .failure(IslandPresentationFailure(
+                category: .geometry,
+                code: .geometryTransientSafeAreaTimeout,
+                detail: "safeTop=0 knownNotched=true hasCache=\(cachedNotch != nil) frame=\(Int(frame.width.rounded()))x\(Int(frame.height.rounded()))"
+            ))
+        }
+
+        // 4. External / non-notch display.
+        return .success((
+            makeFloatingPillMetrics(
+                screenFrame: frame,
+                backingScaleFactor: scale
+            ),
+            nil
+        ))
+    }
+
     /// Strict lock-screen geometry resolver: returns `nil` whenever display / notch geometry is
     /// unavailable or mid-transition so callers defer presentation rather than showing a drifting placeholder frame.
     @MainActor
@@ -141,74 +487,61 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         for screen: NSScreen? = nil,
         allowCachedNotchFallback: Bool = false
     ) -> LockScreenIslandMetrics? {
-        guard let target = preferredTargetScreen(explicit: screen) else {
-            return nil
-        }
-        let frame = target.frame
-        let scale = target.backingScaleFactor
-        guard frame.width > 0, frame.height > 0, scale > 0 else {
-            return nil
-        }
+        try? resolveValidatedWithDiagnostics(
+            for: screen,
+            allowCachedNotchFallback: allowCachedNotchFallback
+        ).get()
+    }
 
-        let safeTop = target.safeAreaInsets.top
-        let auxLeft = target.auxiliaryTopLeftArea
-        let auxRight = target.auxiliaryTopRightArea
-        let did = displayID(of: target)
-
-        if safeTop > 0 {
-            guard let left = auxLeft, let right = auxRight, right.minX > left.maxX else {
-                return nil
-            }
-            let notchW = right.minX - left.maxX
-            guard notchW >= 60.0, notchW <= frame.width * 0.5 else {
-                return nil
-            }
-            let anchorCenterX = (left.maxX + right.minX) * 0.5
-            if let did {
-                knownNotchedDisplayIDs.insert(did)
-                lastValidatedNotchGeometryByDisplayID[did] = (
-                    notchWidth: notchW,
-                    notchHeight: safeTop,
-                    centerOffsetRatio: (anchorCenterX - frame.minX) / frame.width
-                )
-            }
-            return makePhysicalNotchMetrics(
-                screenFrame: frame,
-                backingScaleFactor: scale,
-                notchWidth: notchW,
-                notchHeight: safeTop,
-                anchorCenterX: anchorCenterX
+    @MainActor
+    static func inspectDisplayGeometry(for screen: NSScreen) -> DisplayGeometryDiagnostic {
+        let safeTop = screen.safeAreaInsets.top
+        let auxLeft = screen.auxiliaryTopLeftArea
+        let auxRight = screen.auxiliaryTopRightArea
+        let auxW: Double? = {
+            guard let left = auxLeft, let right = auxRight, right.minX > left.maxX else { return nil }
+            return Double(right.minX - left.maxX)
+        }()
+        let centerHUD = queryCenterHUDFrames(on: screen)
+        let did = displayID(of: screen)
+        let result = resolveValidatedFromInputs(
+            screenFrame: screen.frame,
+            backingScaleFactor: screen.backingScaleFactor,
+            safeAreaTop: safeTop,
+            auxLeft: auxLeft,
+            auxRight: auxRight,
+            centerHUD: centerHUD,
+            isKnownNotchedDisplay: did.map { knownNotchedDisplayIDs.contains($0) } ?? false,
+            cachedNotch: did.flatMap { lastValidatedNotchGeometryByDisplayID[$0] },
+            allowFallbackAfterWait: false
+        )
+        switch result {
+        case .success(let resolved):
+            return DisplayGeometryDiagnostic(
+                safeAreaTop: Double(safeTop),
+                auxiliaryCutoutWidth: auxW,
+                centerHUDDefaultFrame: centerHUD.defaultFrame,
+                centerHUDMinimalFrame: centerHUD.minimalFrame,
+                centerHUDHardwareFrame: centerHUD.hardwareFrame,
+                resolvedAnchorMode: resolved.metrics.anchorMode,
+                failureCode: nil
+            )
+        case .failure(let error):
+            return DisplayGeometryDiagnostic(
+                safeAreaTop: Double(safeTop),
+                auxiliaryCutoutWidth: auxW,
+                centerHUDDefaultFrame: centerHUD.defaultFrame,
+                centerHUDMinimalFrame: centerHUD.minimalFrame,
+                centerHUDHardwareFrame: centerHUD.hardwareFrame,
+                resolvedAnchorMode: nil,
+                failureCode: error.code
             )
         }
-
-        // Known built-in notched display momentarily reporting `safeAreaInsets.top == 0` during display wake/lock
-        // or Fast User Switching handover: wait for live insets first, and only fall back to the exact cached
-        // physical notch geometry for this display ID if the caller's wait budget has expired.
-        if let did, knownNotchedDisplayIDs.contains(did) {
-            if allowCachedNotchFallback,
-               let cached = lastValidatedNotchGeometryByDisplayID[did],
-               cached.notchWidth >= 60.0,
-               cached.notchWidth <= frame.width * 0.5 {
-                return makePhysicalNotchMetrics(
-                    screenFrame: frame,
-                    backingScaleFactor: scale,
-                    notchWidth: cached.notchWidth,
-                    notchHeight: cached.notchHeight,
-                    anchorCenterX: frame.minX + frame.width * cached.centerOffsetRatio
-                )
-            }
-            return nil
-        }
-
-        return makeFloatingPillMetrics(
-            screenFrame: frame,
-            backingScaleFactor: scale
-        )
     }
 
     @MainActor
     static func resolve(for screen: NSScreen?) -> LockScreenIslandMetrics {
-        if let validated = resolveValidated(for: screen) {
+        if let validated = resolveValidated(for: screen, allowCachedNotchFallback: true) {
             return validated
         }
         let target = preferredTargetScreen(explicit: screen)
@@ -224,28 +557,91 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             return makePhysicalNotchMetrics(
                 screenFrame: frame,
                 backingScaleFactor: scale,
-                notchWidth: notchW,
+                notchWidth: max(28.0, notchW),
                 notchHeight: safeTop,
                 anchorCenterX: anchorCenterX
             )
         } else {
             return makeFloatingPillMetrics(
                 screenFrame: frame,
-                backingScaleFactor: scale
+                backingScaleFactor: scale,
+                menuBarClearanceHeight: safeTop
             )
         }
     }
 
     @MainActor
-    private static func hasValidPhysicalNotchGeometry(_ screen: NSScreen) -> Bool {
+    private static func hasHardwareCutoutOrCenterHUD(_ screen: NSScreen) -> Bool {
+        if queryCenterHUDFrames(on: screen).hasAnyFrame {
+            return true
+        }
         guard screen.safeAreaInsets.top > 0,
               let left = screen.auxiliaryTopLeftArea,
               let right = screen.auxiliaryTopRightArea,
               right.minX > left.maxX else {
             return false
         }
-        let notchW = right.minX - left.maxX
-        return notchW >= 60.0 && notchW <= screen.frame.width * 0.5
+        let cutoutW = right.minX - left.maxX
+        return cutoutW > 0.0 && cutoutW <= screen.frame.width * 0.5
+    }
+
+    /// Safely queries optional macOS 27+ `NSScreen` Center HUD (Dynamic Island) frames when exposed by AppKit.
+    /// Uses `responds(to:)` + typed arm64 C-ABI `IMP` (`(AnyObject, Selector) -> NSRect`) and validates
+    /// that any returned rect is finite, non-empty, and intersects `screen.frame`.
+    @MainActor
+    static func queryCenterHUDFrames(on screen: NSScreen) -> CenterHUDDisplayFrames {
+        func readOptionalRect(selectorName: String) -> CGRect? {
+            let sel = NSSelectorFromString(selectorName)
+            guard screen.responds(to: sel),
+                  let cls: AnyClass = object_getClass(screen),
+                  let method = class_getInstanceMethod(cls, sel) else {
+                return nil
+            }
+            typealias RectGetter = @convention(c) (AnyObject, Selector) -> NSRect
+            let imp = unsafeBitCast(method_getImplementation(method), to: RectGetter.self)
+            let rect = imp(screen, sel)
+            guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.size.width.isFinite, rect.size.height.isFinite,
+                  rect.size.width > 0.5, rect.size.height > 0.5,
+                  rect.size.width <= screen.frame.width * 0.5,
+                  screen.frame.intersects(rect) else {
+                return nil
+            }
+            return rect
+        }
+
+        return CenterHUDDisplayFrames(
+            defaultFrame: readOptionalRect(selectorName: "_centerHUDDefaultFrame"),
+            minimalFrame: readOptionalRect(selectorName: "_centerHUDMinimalObstructionFrame"),
+            hardwareFrame: readOptionalRect(selectorName: "_centerHUDHardwareFrame")
+        )
+    }
+
+    private static func makeMetricsFromCachedCutout(
+        _ cached: CachedDisplayCutout,
+        screenFrame frame: CGRect,
+        backingScaleFactor scale: CGFloat
+    ) -> LockScreenIslandMetrics {
+        let centerX = frame.minX + frame.width * cached.centerOffsetRatio
+        if cached.anchorMode == .floatingTopPill && cached.topEdgeInset >= 1.0 {
+            return makeDynamicIslandMetrics(
+                screenFrame: frame,
+                backingScaleFactor: scale,
+                cutoutWidth: cached.cutoutWidth,
+                retractedWidth: cached.retractedWidth,
+                retractedHeight: cached.retractedHeight,
+                topEdgeInset: cached.topEdgeInset,
+                safeAreaTop: cached.safeAreaTop,
+                anchorCenterX: centerX
+            )
+        }
+        return makePhysicalNotchMetrics(
+            screenFrame: frame,
+            backingScaleFactor: scale,
+            notchWidth: cached.cutoutWidth,
+            notchHeight: cached.cutoutHeight,
+            anchorCenterX: centerX
+        )
     }
 
     @MainActor
@@ -349,12 +745,71 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         )
     }
 
-    /// External non-notch display fallback.
+    /// Detached Dynamic Island ("Center HUD") floating capsule anchored around the hardware cutout.
+    static func makeDynamicIslandMetrics(
+        screenFrame: CGRect,
+        backingScaleFactor: CGFloat,
+        cutoutWidth: CGFloat,
+        retractedWidth: CGFloat,
+        retractedHeight: CGFloat,
+        topEdgeInset: CGFloat,
+        safeAreaTop: CGFloat,
+        anchorCenterX: CGFloat
+    ) -> LockScreenIslandMetrics {
+        let expandedWing: CGFloat = 37.0
+        let expandedBodyW = cutoutWidth + expandedWing * 2.0
+        let expandedH = max(28.0, retractedHeight)
+        let retractedBodyW = max(28.0, min(expandedBodyW, retractedWidth))
+        let retractedH = max(14.0, retractedHeight)
+
+        let lockGlyphBounds = CGSize(width: 10.0, height: 14.0)
+        let lockSlotSize = CGSize(width: 16.0, height: 16.0)
+        let lockLeftInset: CGFloat = 10.0
+        let glyphSize: CGFloat = 19.0
+        let rightInset: CGFloat = max(7.5, (expandedWing - glyphSize) * 0.5)
+
+        let horizPad: CGFloat = 48.0
+        let bottomPad: CGFloat = 48.0
+        let rawWinW = ceil(expandedBodyW + horizPad * 2.0)
+        let winW = rawWinW.truncatingRemainder(dividingBy: 2.0) == 0 ? rawWinW : rawWinW + 1.0
+        let winH = ceil(topEdgeInset + expandedH + bottomPad)
+        let pixelScale = max(1.0, backingScaleFactor)
+        let winX = round((anchorCenterX - winW * 0.5) * pixelScale) / pixelScale
+        let winY = screenFrame.maxY - winH
+
+        return LockScreenIslandMetrics(
+            anchorMode: .floatingTopPill,
+            screenFrame: screenFrame,
+            backingScaleFactor: backingScaleFactor,
+            centerCutoutWidth: cutoutWidth,
+            notchHeight: max(0.0, safeAreaTop),
+            topEdgeInset: topEdgeInset,
+            lockPillExtraWidth: max(0.0, expandedBodyW - retractedBodyW),
+            retractedBodyWidth: retractedBodyW,
+            retractedHeight: retractedH,
+            retractedBottomCornerRadius: retractedH * 0.5,
+            retractedEarRadius: 0.0,
+            expandedBodyWidth: expandedBodyW,
+            expandedHeight: expandedH,
+            expandedWingWidth: expandedWing,
+            expandedBottomCornerRadius: expandedH * 0.5,
+            expandedEarRadius: 0.0,
+            lockGlyphBounds: lockGlyphBounds,
+            lockIconSize: lockSlotSize,
+            lockLeftInset: lockLeftInset,
+            biometricGlyphSize: glyphSize,
+            biometricRightInset: rightInset,
+            panelWindowFrame: CGRect(x: winX, y: winY, width: winW, height: winH)
+        )
+    }
+
+    /// External non-notch display fallback (also used as safe fallback for full-width top safe areas without auxiliary rects).
     private static func makeFloatingPillMetrics(
         screenFrame: CGRect,
-        backingScaleFactor: CGFloat
+        backingScaleFactor: CGFloat,
+        topInset: CGFloat = 10.0,
+        menuBarClearanceHeight: CGFloat = 0.0
     ) -> LockScreenIslandMetrics {
-        let topInset: CGFloat = 10.0
         let spacerW: CGFloat = 24.0
         let expandedWing: CGFloat = 40.0
 
@@ -376,7 +831,7 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
             screenFrame: screenFrame,
             backingScaleFactor: backingScaleFactor,
             centerCutoutWidth: spacerW,
-            notchHeight: 0.0,
+            notchHeight: max(0.0, menuBarClearanceHeight),
             topEdgeInset: topInset,
             lockPillExtraWidth: expandedBodyW - 56.0,
             retractedBodyWidth: 56.0,

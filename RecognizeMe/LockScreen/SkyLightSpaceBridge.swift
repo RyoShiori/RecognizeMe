@@ -56,6 +56,11 @@ nonisolated final class SkyLightSpaceBridge: @unchecked Sendable {
     /// `true` when all required SkyLight symbols resolved cleanly.
     let isAvailable: Bool
 
+    /// `true` when `CGSCopySpacesForWindows` resolved and can verify per-window space membership.
+    var canQueryWindowSpaces: Bool {
+        fnCopySpacesForWindows != nil
+    }
+
     private init() {
         let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
         let opened = dlopen(skyLightPath, RTLD_NOW)

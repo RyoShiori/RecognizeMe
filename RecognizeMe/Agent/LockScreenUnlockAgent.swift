@@ -201,6 +201,7 @@ final class LockScreenUnlockAgent {
     }
     private(set) var vaultLoadFailure: VaultLoadFailure?
     private(set) var escrowReadError: String?
+    private(set) var lastIslandPresentationError: String?
     private(set) var enrolledUserCount: Int = 0
     private(set) var hasEscrowedSecret: Bool = false
     private(set) var adjudicatorCounters: AdjudicatorCounters = AdjudicatorCounters()
@@ -886,6 +887,7 @@ final class LockScreenUnlockAgent {
             startupPolicyState: startupPolicyState.statusName,
             vaultLoadError: vaultLoadFailure?.diagnostic,
             escrowReadError: escrowReadError,
+            lastIslandPresentationError: lastIslandPresentationError,
             hasDynamicObservations: faceSnapshots.contains(where: \.hasDynamicObservations),
             confirmedDynamicCount: summaryConfirmedCount,
             inferredDynamicCount: summaryInferredCount,
@@ -1469,13 +1471,21 @@ final class LockScreenUnlockAgent {
             }
             guard self.isCycleActive(cycleID) else { return }
             guard presented, self.islandController.isVisibleOnLockScreen else {
+                let failureSummary = self.islandController.lastPresentationFailure?.logSummary
+                    ?? "category=panel code=\(IslandPresentationFailureCode.panelNotVisibleAfterShow.rawValue) presented=\(presented) visible=\(self.islandController.isVisibleOnLockScreen)"
+                self.lastIslandPresentationError = failureSummary
+                self.publishStatusSnapshot()
                 self.failClosedYield(
                     cycleID: cycleID,
                     phase: .preflightRejected,
                     event: "island_presentation_failed",
-                    detail: "CGS space/panel presentation or notch geometry validation failed -> fail-closed"
+                    detail: "\(failureSummary) -> fail-closed"
                 )
                 return
+            }
+            if self.lastIslandPresentationError != nil {
+                self.lastIslandPresentationError = nil
+                self.publishStatusSnapshot()
             }
             self.activeSpaceID = self.islandController.spaceManager.activeSpaceID
 

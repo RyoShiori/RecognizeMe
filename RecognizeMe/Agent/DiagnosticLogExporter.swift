@@ -31,6 +31,45 @@ nonisolated struct DiagnosticDisplayInfo: Codable, Equatable, Sendable {
     let height: Int
     let backingScaleFactor: Double
     let isMain: Bool
+    let safeAreaTop: Double?
+    let auxiliaryCutoutWidth: Double?
+    let centerHUDDefaultWidth: Double?
+    let centerHUDDefaultHeight: Double?
+    let centerHUDHardwareWidth: Double?
+    let resolvedAnchorMode: String?
+    let geometryFailureCode: String?
+
+    init(
+        localizedName: String,
+        isBuiltIn: Bool,
+        hasPhysicalNotch: Bool,
+        width: Int,
+        height: Int,
+        backingScaleFactor: Double,
+        isMain: Bool,
+        safeAreaTop: Double? = nil,
+        auxiliaryCutoutWidth: Double? = nil,
+        centerHUDDefaultWidth: Double? = nil,
+        centerHUDDefaultHeight: Double? = nil,
+        centerHUDHardwareWidth: Double? = nil,
+        resolvedAnchorMode: String? = nil,
+        geometryFailureCode: String? = nil
+    ) {
+        self.localizedName = localizedName
+        self.isBuiltIn = isBuiltIn
+        self.hasPhysicalNotch = hasPhysicalNotch
+        self.width = width
+        self.height = height
+        self.backingScaleFactor = backingScaleFactor
+        self.isMain = isMain
+        self.safeAreaTop = safeAreaTop
+        self.auxiliaryCutoutWidth = auxiliaryCutoutWidth
+        self.centerHUDDefaultWidth = centerHUDDefaultWidth
+        self.centerHUDDefaultHeight = centerHUDDefaultHeight
+        self.centerHUDHardwareWidth = centerHUDHardwareWidth
+        self.resolvedAnchorMode = resolvedAnchorMode
+        self.geometryFailureCode = geometryFailureCode
+    }
 }
 
 nonisolated struct DiagnosticCameraInfo: Codable, Equatable, Sendable {
@@ -184,15 +223,8 @@ nonisolated enum RecognizeMeDiagnosticExporter {
             let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
                 .map { CGDirectDisplayID($0.uint32Value) } ?? 0
             let isBuiltIn = displayID != 0 && (CGDisplayIsBuiltin(displayID) != 0)
-            let hasNotch: Bool
-            if screen.safeAreaInsets.top > 0,
-               let left = screen.auxiliaryTopLeftArea,
-               let right = screen.auxiliaryTopRightArea,
-               right.minX > left.maxX {
-                hasNotch = true
-            } else {
-                hasNotch = false
-            }
+            let geom = LockScreenIslandMetrics.inspectDisplayGeometry(for: screen)
+            let hasNotch = (geom.auxiliaryCutoutWidth != nil && geom.safeAreaTop > 0) || geom.centerHUDDefaultFrame != nil
             return DiagnosticDisplayInfo(
                 localizedName: screen.localizedName,
                 isBuiltIn: isBuiltIn,
@@ -200,7 +232,14 @@ nonisolated enum RecognizeMeDiagnosticExporter {
                 width: Int(screen.frame.width.rounded()),
                 height: Int(screen.frame.height.rounded()),
                 backingScaleFactor: Double(screen.backingScaleFactor),
-                isMain: screen === mainScreen
+                isMain: screen === mainScreen,
+                safeAreaTop: geom.safeAreaTop,
+                auxiliaryCutoutWidth: geom.auxiliaryCutoutWidth,
+                centerHUDDefaultWidth: geom.centerHUDDefaultFrame.map { Double($0.width) },
+                centerHUDDefaultHeight: geom.centerHUDDefaultFrame.map { Double($0.height) },
+                centerHUDHardwareWidth: geom.centerHUDHardwareFrame.map { Double($0.width) },
+                resolvedAnchorMode: geom.resolvedAnchorMode?.rawValue,
+                geometryFailureCode: geom.failureCode?.rawValue
             )
         }
     }

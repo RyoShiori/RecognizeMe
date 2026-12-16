@@ -231,10 +231,15 @@ private nonisolated enum LockScreenSpaceLedgerStore {
 
 @MainActor
 final class LockScreenSpaceManager {
-    /// Default lock-screen absolute space level (`401`, strictly above level-400 lock-screen overlays
-    /// such as `NotificationCenterAtScreenLock` / third-party notch apps like Alcove so our opaque
-    /// backdrop at `CGShieldingWindowLevel()` sits above any level-400 foreground at `+1` instead of
-    /// interleaving lock icons, while remaining below BootProgress `500` and VoiceOver `600`).
+    /// Default lock-screen absolute space level (`401`).
+    /// Empirically verified on macOS 27.3 (`SkyLight.framework` `kSLSSpaceAbsoluteLevel*` constants):
+    ///   - `0`: Default desktop
+    ///   - `300`: `kSLSSpaceAbsoluteLevelScreenLock` (`com.apple.loginUI`, screensaver `299`)
+    ///   - `400`: `kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock` (Notification Center / Alcove)
+    ///   - `401`: RecognizeMe lock-screen island (strictly above ScreenLock 300 & NC/Alcove 400)
+    ///   - `500`: BootProgress, `600`: VoiceOver, `750`: AssessmentMode
+    ///   - `800`: `kSLSSpaceAbsoluteLevelPrivacyIndicator` (system camera/mic indicator dot — MUST remain above 401)
+    ///   - `1000`: ShieldWindow
     nonisolated static let defaultAbsoluteLevel: Int32 = 401
 
     let absoluteLevel: Int32
@@ -243,6 +248,7 @@ final class LockScreenSpaceManager {
 
     private let bridge: SkyLightSpaceBridge
     private(set) var activeSpaceID: UInt64?
+    private(set) var lastFailure: IslandPresentationFailure?
     private var attachedWindowNumbers: Set<Int> = []
     nonisolated(unsafe) private var terminationObserver: NSObjectProtocol?
 
@@ -327,6 +333,7 @@ final class LockScreenSpaceManager {
            liveInfo.type == 3,
            liveInfo.absoluteLevel == absoluteLevel {
             bridge.showSpace(currentSpace)
+            lastFailure = nil
             let liveAfter = bridge.enumerateAllSpaces()
             return SpaceLifecycleAuditReport(
                 timestamp: Date().timeIntervalSince1970,
@@ -349,8 +356,15 @@ final class LockScreenSpaceManager {
         }
 
         // Allocate single new space and persist immediately BEFORE returning.
-        if let created = bridge.createAndShowSpace(absoluteLevel: absoluteLevel) {
+        if !bridge.isAvailable {
+            lastFailure = IslandPresentationFailure(
+                category: .cgsSpace,
+                code: .cgsSkylightSymbolsUnavailable,
+                detail: "level=\(absoluteLevel)"
+            )
+        } else if let created = bridge.createAndShowSpace(absoluteLevel: absoluteLevel) {
             activeSpaceID = created
+            lastFailure = nil
             let record = OwnedSpaceLedgerEntry(
                 spaceID: created,
                 ownerPID: currentPID,
@@ -360,6 +374,12 @@ final class LockScreenSpaceManager {
             )
             LockScreenSpaceLedgerStore.append(record, at: ledgerURL)
             EmergencySpaceRegistry.shared.register(spaceID: created, ledgerURL: ledgerURL)
+        } else {
+            lastFailure = IslandPresentationFailure(
+                category: .cgsSpace,
+                code: .cgsSpaceCreateFailed,
+                detail: "level=\(absoluteLevel) reclaimed=\(reclaimedIDs.count)"
+            )
         }
 
         let liveAfter = bridge.enumerateAllSpaces()
@@ -379,6 +399,23 @@ final class LockScreenSpaceManager {
     /// re-showing, or recreating the space if WindowServer hid or invalidated it across console switches).
     @discardableResult
     func attach(windows: [NSWindow]) -> Bool {
+        lastFailure = nil
+        guard !windows.isEmpty else {
+            lastFailure = IslandPresentationFailure(
+                category: .panel,
+                code: .panelInvalidWindowNumber,
+                detail: "windows=0"
+            )
+            return false
+        }
+        guard bridge.isAvailable else {
+            lastFailure = IslandPresentationFailure(
+                category: .cgsSpace,
+                code: .cgsSkylightSymbolsUnavailable,
+                detail: "level=\(absoluteLevel)"
+            )
+            return false
+        }
         if let currentSpace = activeSpaceID,
            let liveInfo = bridge.info(for: currentSpace),
            liveInfo.type == 3,
@@ -387,10 +424,60 @@ final class LockScreenSpaceManager {
         } else {
             _ = prepareSpace()
         }
-        guard let spaceID = activeSpaceID else { return false }
-        let numbers = windows.map(\.windowNumber).filter { $0 > 0 }
-        guard !numbers.isEmpty else { return false }
+        guard let spaceID = activeSpaceID else {
+            if lastFailure == nil {
+                lastFailure = IslandPresentationFailure(
+                    category: .cgsSpace,
+                    code: .cgsSpaceCreateFailed,
+                    detail: "level=\(absoluteLevel)"
+                )
+            }
+            return false
+        }
+        let numbers = windows.map(\.windowNumber)
+        guard numbers.allSatisfy({ $0 > 0 }) else {
+            lastFailure = IslandPresentationFailure(
+                category: .panel,
+                code: .panelInvalidWindowNumber,
+                detail: "windowCount=\(windows.count) validCount=\(numbers.filter { $0 > 0 }.count)"
+            )
+            return false
+        }
         bridge.attachWindows(numbers, to: spaceID)
+        if bridge.canQueryWindowSpaces {
+            let allAttached = numbers.allSatisfy { bridge.spacesForWindow($0).contains(spaceID) }
+            if !allAttached {
+                // WindowServer may have invalidated/orphaned the space across console handover;
+                // destroy and recreate it once before failing closed.
+                _ = bridge.hideAndDestroySpace(spaceID)
+                EmergencySpaceRegistry.shared.unregister(spaceID: spaceID)
+                LockScreenSpaceLedgerStore.remove(spaceID: spaceID, at: ledgerURL)
+                activeSpaceID = nil
+                attachedWindowNumbers.removeAll()
+
+                _ = prepareSpace()
+                guard let recoveredSpaceID = activeSpaceID else {
+                    if lastFailure == nil {
+                        lastFailure = IslandPresentationFailure(
+                            category: .cgsSpace,
+                            code: .cgsSpaceCreateFailed,
+                            detail: "recreateAfterMembershipMiss=true level=\(absoluteLevel)"
+                        )
+                    }
+                    return false
+                }
+                bridge.attachWindows(numbers, to: recoveredSpaceID)
+                let recoveredAttached = numbers.allSatisfy { bridge.spacesForWindow($0).contains(recoveredSpaceID) }
+                guard recoveredAttached else {
+                    lastFailure = IslandPresentationFailure(
+                        category: .cgsSpace,
+                        code: .cgsWindowSpaceMembershipInvalid,
+                        detail: "spaceID=\(recoveredSpaceID) level=\(absoluteLevel) windowCount=\(numbers.count)"
+                    )
+                    return false
+                }
+            }
+        }
         attachedWindowNumbers.formUnion(numbers)
         return true
     }

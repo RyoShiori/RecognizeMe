@@ -499,12 +499,7 @@ final class LockScreenEdgeLightPanelController {
     }
 
     private func resolvedMenuBarHeight(for metrics: LockScreenIslandMetrics) -> CGFloat {
-        switch metrics.anchorMode {
-        case .physicalNotch:
-            return max(LockScreenEdgeLightSpec.fallbackMenuBarHeight, metrics.notchHeight)
-        case .floatingTopPill:
-            return LockScreenEdgeLightSpec.fallbackMenuBarHeight
-        }
+        max(LockScreenEdgeLightSpec.fallbackMenuBarHeight, metrics.notchHeight)
     }
 
     private func resolvedDisplayID(for metrics: LockScreenIslandMetrics) -> CGDirectDisplayID {

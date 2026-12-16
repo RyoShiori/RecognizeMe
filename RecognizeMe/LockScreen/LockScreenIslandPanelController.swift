@@ -80,6 +80,7 @@ final class LockScreenIslandPanelController {
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
     private var currentMetrics: LockScreenIslandMetrics
     private(set) var isPrewarmed: Bool = false
+    private(set) var lastFailure: IslandPresentationFailure? = nil
 
     var onScreenMetricsChanged: ((LockScreenIslandMetrics) -> Void)?
 
@@ -193,12 +194,17 @@ final class LockScreenIslandPanelController {
         @ViewBuilder backdrop: () -> Backdrop,
         @ViewBuilder foreground: () -> Foreground
     ) -> LockScreenPanelDiagnostics? {
+        lastFailure = nil
         if let metrics {
             currentMetrics = metrics
-        } else if let validated = LockScreenIslandMetrics.resolveValidated(for: nil) {
-            currentMetrics = validated
         } else {
-            return nil
+            switch LockScreenIslandMetrics.resolveValidatedWithDiagnostics(for: nil) {
+            case .success(let validated):
+                currentMetrics = validated
+            case .failure(let error):
+                lastFailure = error
+                return nil
+            }
         }
 
         let targetFrame = currentMetrics.panelWindowFrame
@@ -218,6 +224,11 @@ final class LockScreenIslandPanelController {
         }
 
         guard let primary = primaryPanel, let companion = companionPanel else {
+            lastFailure = IslandPresentationFailure(
+                category: .panel,
+                code: .panelAllocationFailed,
+                detail: "primaryNil=\(primaryPanel == nil) companionNil=\(companionPanel == nil)"
+            )
             CATransaction.commit()
             hideImmediately()
             return nil
@@ -239,6 +250,11 @@ final class LockScreenIslandPanelController {
         if attachToCGSSpace {
             let attachedBeforeOrder = spaceManager.attach(windows: [primary, companion])
             if !attachedBeforeOrder {
+                lastFailure = spaceManager.lastFailure ?? IslandPresentationFailure(
+                    category: .cgsSpace,
+                    code: .cgsSpaceAttachFailed,
+                    detail: "stage=before_order level=\(spaceManager.absoluteLevel)"
+                )
                 CATransaction.commit()
                 hideImmediately()
                 return nil
@@ -252,6 +268,11 @@ final class LockScreenIslandPanelController {
         if attachToCGSSpace {
             let attachedAfterOrder = spaceManager.attach(windows: [primary, companion])
             if !attachedAfterOrder {
+                lastFailure = spaceManager.lastFailure ?? IslandPresentationFailure(
+                    category: .cgsSpace,
+                    code: .cgsSpaceAttachFailed,
+                    detail: "stage=after_order level=\(spaceManager.absoluteLevel)"
+                )
                 CATransaction.commit()
                 hideImmediately()
                 return nil
@@ -270,6 +291,16 @@ final class LockScreenIslandPanelController {
         primary.invalidateShadow()
         CATransaction.commit()
         CATransaction.flush()
+
+        guard primary.isVisible && companion.isVisible else {
+            lastFailure = IslandPresentationFailure(
+                category: .panel,
+                code: .panelNotVisibleAfterShow,
+                detail: "primaryVisible=\(primary.isVisible) companionVisible=\(companion.isVisible) primaryWin=\(primary.windowNumber) companionWin=\(companion.windowNumber)"
+            )
+            hideImmediately()
+            return nil
+        }
 
         return diagnostics()
     }
