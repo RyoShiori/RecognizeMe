@@ -8,15 +8,18 @@
 //  event type 12, fields 7-9).
 //
 //  Design goals:
-//    - Zero camera activation while monitoring for human arrival/departure.
-//    - Distinguishes seated arrival (`sitDown`), sustained presence (`present`), departure
-//      (`departureConfirmed`), transient walk-by (`passByRejected`), room light switching
-//      (`lightTurnedOn` / `lightTurnedOff`), and slow curtain/daylight ramps (`curtainOrDaylightShift`).
-//    - Tracks presence interruption -> resumption gaps (`resumedAfterInterruptionSeconds`) without
-//      making any identity claim (identity verification remains strictly in AuthenticationSession).
+//    - Zero camera activation while monitoring for presence changes.
+//    - Permissive recall-first detection: any sustained illuminance/colorimetry change beyond the
+//      sensor noise band (human arrival, pass-by, curtain pull, room light switching) is reported as
+//      presence (`sitDownConfirmed`) so a real person is never missed; identity and unlock remain
+//      strictly decided by face verification (`AuthenticationSession`).
+//    - When no face engages within the agent's verification window, the agent parks the camera and
+//      re-anchors the ALS baseline (`reanchorAbsentAfterInteractionSession`) to the current light.
+//    - Preserves post-manual-lock departure tracking (`presentAtLockOnset`) to prevent immediate
+//      self-unlock, and tracks presence interruption -> resumption gaps (`resumedAfterInterruptionSeconds`).
 //    - Isolates self-illumination transients while Lock-Screen Edge Light is active.
-//    - Degrades explicitly to `.uncertain` / `.unavailable` when ALS hardware is absent, saturated,
-//      or flickering erratically so the lock-screen agent can fall back to legacy timeout behavior.
+//    - Degrades explicitly to `.uncertain` / `.unavailable` on sensor saturation/invalid readings or
+//      repeated hardware read failures so the lock-screen agent can fall back to interaction-only wake.
 //
 
 import Foundation
@@ -125,47 +128,28 @@ nonisolated struct ALSTristimulusSample: Equatable, Sendable {
 
 // MARK: - Configuration, States, and Output Events
 
-nonisolated enum ALSAmbientChangeKind: String, Codable, Equatable, Sendable {
-    case lightTurnedOn = "light_turned_on"
-    case lightTurnedOff = "light_turned_off"
-    case curtainOrDaylightShift = "curtain_or_daylight_shift"
-}
-
 nonisolated struct ALSPresenceConfiguration: Equatable, Sendable {
     /// Post-manual-lock continuous absence window before a returning person unlocks (aligned with unlock gate).
     var absenceThresholdSeconds: TimeInterval = LockScreenUnlockGateDefaults.absenceThresholdSeconds
-    /// Minimum sustained displacement duration required to confirm a sit-down (rejects transient pass-by).
-    var sitConfirmDwellSeconds: TimeInterval = 0.85
-    /// Extended dwell ceiling when a candidate excursion is actively rebounding (resolves slow 1.0-1.4 s pass-bys).
-    var maxPassByResolveSeconds: TimeInterval = 1.45
+    /// Minimum time an excursion must persist before it counts as presence (≈ two distinct ADC frames on
+    /// AppleSPUVD6286's ~200 ms cadence): rejects single-frame glitches while still catching brisk walk-bys.
+    var changeConfirmDwellSeconds: TimeInterval = 0.20
     /// Minimum sustained return-to-baseline duration required to confirm departure and shut off camera.
     var leaveConfirmDwellSeconds: TimeInterval = 1.10
-    /// Continuous monotonic dimming ramp longer than this threshold classifies as curtain/daylight change.
-    var maxHumanSitRampSeconds: TimeInterval = 1.85
     /// Boundary separating lit-room occlusion physics (>= 8 lx) from dark-room screen-backscatter physics (< 8 lx).
     var litRoomThresholdLux: Double = 8.0
-    /// Minimum relative illuminance drop in lit rooms to treat as candidate human occlusion (4.5%).
-    var minSitRelativeDropLit: Double = 0.045
-    /// Minimum absolute lux change in lit rooms to filter ADC quantization jitter.
-    var minSitAbsoluteDeltaLitLux: Double = 1.0
-    /// Upper bound of plausible human occlusion drop in lit rooms; drops deeper than 54% classify as light OFF.
-    var maxHumanOcclusionDropLit: Double = 0.54
-    /// Positive illuminance jump threshold in lit rooms classifying as room light turned ON / curtain opened.
-    var ambientLightOnRelativeJump: Double = 0.28
-    var ambientLightOnMinDeltaLux: Double = 12.0
-    /// Maximum positive reflectance change from high-albedo clothing under front lighting (requires chromaticity shift).
-    var frontLitShirtMaxPositiveRelDelta: Double = 0.25
-    var frontLitShirtMinChromaticityShift: Double = 0.0030
-    /// Minimum CIE Y or CIE Z backscatter rise from a human face/chest facing an awake display in a dark room.
-    var darkRoomMinBackscatterDeltaLux: Double = 0.12
+    /// Minimum relative illuminance change (either direction) in lit rooms treated as presence (0.4%).
+    /// Real AppleSPUVD6286 capture 2026-12-19 @550 lx: empty-room noise <= 0.16%, seated micro-motion <= 0.28%,
+    /// pass-by dips 0.46-0.58%, seated-vs-away 0.8-2.0%.
+    var minRelativeChangeLit: Double = 0.004
+    /// Absolute floor for lit-room changes (filters ADC jitter in dim lit rooms).
+    var minAbsoluteChangeLitLux: Double = 1.0
+    /// Relative stationary band for lit-room baseline drift tracking / return-to-baseline (0.25%);
+    /// must stay strictly below `minRelativeChangeLit`.
+    var litStationaryRelativeTolerance: Double = 0.0025
+    /// Minimum CIE Y or CIE Z change (either direction) in dark rooms (< 8 lx) treated as presence.
+    var darkRoomMinDeltaLux: Double = 0.12
     var darkRoomMinDeltaZ: Double = 0.10
-    /// Maximum dark-room rise still attributable to display backscatter (above +15 lx is room light ON).
-    var darkRoomLightOnThresholdLux: Double = 15.0
-    /// Minimum fraction of peak excursion retained at confirmation time; below this indicates receding pass-by.
-    var passByReboundKeepRatio: Double = 0.52
-    /// Single-step fraction + flat plateau relative std distinguishing electronic wall-switch OFF from human motion.
-    var wallSwitchSingleStepFraction: Double = 0.70
-    var flatPlateauRelativeStd: Double = 0.0035
     /// Slow EMA factor for empty-desk baseline drift tracking strictly while stationary.
     var baselineDriftEMAAlpha: Double = 0.02
     /// Post-Edge-Light extinguish settle period before trusting ALS baselines again.
@@ -174,9 +158,6 @@ nonisolated struct ALSPresenceConfiguration: Equatable, Sendable {
     var saturationCeilingLux: Double = 180_000.0
     /// Consecutive nil/invalid hardware reads before transitioning to `.unavailable`.
     var maxConsecutiveReadFailures: Int = 4
-    /// Maximum rapid erratic oscillation bursts within `erraticWindowSeconds` before transitioning to `.uncertain`.
-    var maxErraticOscillationsBeforeUncertain: Int = 5
-    var erraticWindowSeconds: TimeInterval = 10.0
 
     init() {}
 }
@@ -211,6 +192,7 @@ nonisolated enum ALSPresenceState: Equatable, Sendable {
 nonisolated enum ALSPresenceEvent: Equatable, Sendable {
     case none
     case postLockDepartureConfirmed(emptyBaselineLux: Double, elapsedAbsenceSeconds: Double)
+    /// Presence change confirmed (arrival, pass-by, or ambient change; permissive recall-first detection).
     case sitDownConfirmed(
         baselineLux: Double,
         currentLux: Double,
@@ -223,12 +205,6 @@ nonisolated enum ALSPresenceEvent: Equatable, Sendable {
         occupiedLux: Double,
         restoredBaselineLux: Double,
         dwellSeconds: TimeInterval
-    )
-    case passByRejected(durationSeconds: Double, peakRelativeDeltaY: Double)
-    case ambientLightingReanchored(
-        kind: ALSAmbientChangeKind,
-        previousLux: Double,
-        newLux: Double
     )
     case degradedToUncertain(reason: String)
     case degradedToUnavailable(reason: String)
@@ -247,14 +223,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
     private var selfIlluminationClearedAt: TimeInterval = -.infinity
     private var consecutiveReadFailures: Int = 0
     private var consecutiveAnomalousSamples: Int = 0
-    private var candidateSamples: [ALSTristimulusSample] = []
-    private var candidatePeakAbsDeltaY: Double = 0.0
-    private var candidatePeakSignedDeltaY: Double = 0.0
-    private var candidateMaxSingleStepAbsDeltaY: Double = 0.0
-    private var candidateLastActiveRampTime: TimeInterval = 0.0
-    private var ambientReanchorSettleUntil: TimeInterval = -.infinity
-    private var recentAmbientChurnTimestamps: [TimeInterval] = []
-    private var recentTailLuxWindow: [Double] = []
 
     init(configuration: ALSPresenceConfiguration = ALSPresenceConfiguration()) {
         self.configuration = configuration
@@ -284,6 +252,18 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         }
     }
 
+    var stateLabel: String {
+        switch state {
+        case .inactive: return "inactive"
+        case .presentAtLockOnset: return "presentAtLockOnset"
+        case .absent: return "absent"
+        case .candidateChange: return "candidateChange"
+        case .present: return "present"
+        case .uncertain: return "uncertain"
+        case .unavailable: return "unavailable"
+        }
+    }
+
     mutating func reset() {
         state = .inactive
         cycleStartTime = nil
@@ -293,10 +273,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         selfIlluminationClearedAt = -.infinity
         consecutiveReadFailures = 0
         consecutiveAnomalousSamples = 0
-        clearCandidateTracking()
-        ambientReanchorSettleUntil = -.infinity
-        recentAmbientChurnTimestamps.removeAll()
-        recentTailLuxWindow.removeAll()
     }
 
     mutating func beginCycle(
@@ -319,15 +295,12 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
 
         let sample = ALSTristimulusSample(reading: reading, timestamp: timestamp)
         lastSample = sample
-        appendTailLux(sample.lux)
 
         switch entryMode {
         case .wakePassthrough, .gateDisabled:
-            state = .present(
-                occupiedAnchor: sample,
-                emptyBaseline: nil,
-                enteredAt: timestamp,
-                leaveCandidateSince: nil
+            state = .presentAtLockOnset(
+                anchor: sample,
+                departureCandidateSince: nil
             )
         case .strictObservation:
             if userPresentAtLockOnset {
@@ -355,13 +328,12 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         }
     }
 
-    /// Re-anchors the unoccupied baseline after a bounded camera check verified no face is present.
-    mutating func reanchorAbsentAfterNoFaceCameraCheck(
+    /// Re-anchors the unoccupied baseline after a camera session finishes without an engaged face.
+    mutating func reanchorAbsentAfterInteractionSession(
         reading: ALSReading?,
         timestamp: TimeInterval
     ) {
         guard isConfidentMode else { return }
-        clearCandidateTracking()
         let hadPrior: Bool
         switch state {
         case .present, .presentAtLockOnset:
@@ -376,7 +348,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         if let reading, reading.lux.isFinite, reading.lux >= 0.0 {
             anchor = ALSTristimulusSample(reading: reading, timestamp: timestamp)
             lastSample = anchor
-            recentTailLuxWindow = [anchor.lux]
         } else if let existing = lastSample {
             anchor = existing
         } else {
@@ -391,29 +362,17 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         )
     }
 
-    /// Marks the state machine as `.present` when explicit HID device interaction wakes the camera.
-    mutating func markPresentFromHIDWake(
+    /// Vetoes a departure transition when active face engagement or Edge Light confirms the user is still present.
+    mutating func vetoDeparture(
         reading: ALSReading?,
         timestamp: TimeInterval
     ) {
         guard isConfidentMode else { return }
-        clearCandidateTracking()
-
-        let preservedEmpty: ALSTristimulusSample?
-        switch state {
-        case .absent(let base, _, _), .candidateChange(let base, _, _, _):
-            preservedEmpty = base
-        case .present(_, let base, _, _):
-            preservedEmpty = base
-        case .presentAtLockOnset, .inactive, .uncertain, .unavailable:
-            preservedEmpty = nil
-        }
 
         let occupied: ALSTristimulusSample
         if let reading, reading.lux.isFinite, reading.lux >= 0.0 {
             occupied = ALSTristimulusSample(reading: reading, timestamp: timestamp)
             lastSample = occupied
-            appendTailLux(occupied.lux)
         } else if let existing = lastSample {
             occupied = existing
         } else {
@@ -422,7 +381,7 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
 
         state = .present(
             occupiedAnchor: occupied,
-            emptyBaseline: preservedEmpty,
+            emptyBaseline: nil,
             enteredAt: timestamp,
             leaveCandidateSince: nil
         )
@@ -434,7 +393,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         guard isConfidentMode else { return .none }
         consecutiveReadFailures += 1
         if consecutiveReadFailures >= configuration.maxConsecutiveReadFailures {
-            clearCandidateTracking()
             state = .unavailable(reason: reason)
             return .degradedToUnavailable(reason: reason)
         }
@@ -459,7 +417,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         if !reading.lux.isFinite || reading.lux < 0.0 || reading.lux >= configuration.saturationCeilingLux {
             consecutiveAnomalousSamples += 1
             if consecutiveAnomalousSamples >= 3 {
-                clearCandidateTracking()
                 state = .uncertain(reason: "sensor_saturated_or_invalid")
                 return .degradedToUncertain(reason: "sensor_saturated_or_invalid")
             }
@@ -468,9 +425,7 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         consecutiveAnomalousSamples = 0
 
         let sample = ALSTristimulusSample(reading: reading, timestamp: timestamp)
-        let previousSample = lastSample
         lastSample = sample
-        appendTailLux(sample.lux)
 
         // Isolate self-illumination while Lock-Screen Edge Light is lit or restoring brightness.
         if isSelfIlluminationActive
@@ -504,7 +459,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         case .candidateChange(let emptyBaseline, let onsetTime, let hadPrior, let absentSince):
             return evaluateCandidateChange(
                 sample: sample,
-                previousSample: previousSample ?? emptyBaseline,
                 emptyBaseline: emptyBaseline,
                 onsetTime: onsetTime,
                 hadPriorPresenceInCycle: hadPrior,
@@ -533,29 +487,9 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
     ) -> ALSPresenceEvent {
         let timestamp = sample.timestamp
         let deltaY = sample.lux - anchor.lux
-        let relDeltaY = deltaY / max(anchor.lux, 1.0)
         let deltaZ = sample.cieZ - anchor.cieZ
         let isLit = anchor.lux >= configuration.litRoomThresholdLux
-
-        // Large environmental light ON / OFF while sitting right after manual lock: re-anchor cleanly.
-        if isLit && deltaY >= configuration.ambientLightOnMinDeltaLux && relDeltaY >= 0.65 {
-            state = .presentAtLockOnset(anchor: sample, departureCandidateSince: nil)
-            return recordAmbientChurnOrReanchor(
-                kind: .lightTurnedOn,
-                previousLux: anchor.lux,
-                newLux: sample.lux,
-                timestamp: timestamp
-            )
-        }
-        if isLit && anchor.lux >= 15.0 && relDeltaY <= -configuration.maxHumanOcclusionDropLit {
-            state = .presentAtLockOnset(anchor: sample, departureCandidateSince: nil)
-            return recordAmbientChurnOrReanchor(
-                kind: .lightTurnedOff,
-                previousLux: anchor.lux,
-                newLux: sample.lux,
-                timestamp: timestamp
-            )
-        }
+        let significant = isSignificantExcursion(sample: sample, from: anchor)
 
         // 1. Check departure (user stands up & walks away after manual lock):
         //    - Lit room: un-occlusion rise (body stops blocking forward hemisphere light).
@@ -564,10 +498,9 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         if recentHIDActivity {
             indicatesDeparture = false
         } else if isLit {
-            indicatesDeparture = (relDeltaY >= configuration.minSitRelativeDropLit
-                && deltaY >= configuration.minSitAbsoluteDeltaLitLux)
+            indicatesDeparture = significant && deltaY > 0.0
         } else {
-            indicatesDeparture = (deltaY <= -configuration.darkRoomMinBackscatterDeltaLux * 0.85
+            indicatesDeparture = (deltaY <= -configuration.darkRoomMinDeltaLux * 0.85
                 || deltaZ <= -configuration.darkRoomMinDeltaZ * 0.80)
         }
 
@@ -592,22 +525,17 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         // Departure did not hold -> reset departure timer.
         departureCandidateSince = nil
 
-        // 2. Edge case: user locked while already standing/away so `anchor` was actually the empty room,
-        //    then returned >= 3.0 s later and sat down (causing a clean downward occlusion in a lit room).
+        // 2. Any other obvious change after the post-lock grace period (e.g., user locked while already
+        //    standing/away and later returned) becomes a permissive presence candidate.
         let elapsedSinceLock = timestamp - (cycleStartTime ?? timestamp)
         let sitGrace = max(3.0, configuration.absenceThresholdSeconds * 2.0)
-        if elapsedSinceLock >= sitGrace && isLit
-            && relDeltaY <= -configuration.minSitRelativeDropLit
-            && deltaY <= -configuration.minSitAbsoluteDeltaLitLux
-            && relDeltaY > -configuration.maxHumanOcclusionDropLit {
-            // Transition into candidateChange using `anchor` as empty baseline so pass-by & curtain guards apply!
+        if elapsedSinceLock >= sitGrace && significant && !(isLit && deltaY > 0.0) {
             state = .candidateChange(
                 emptyBaseline: anchor,
                 onsetTime: timestamp,
                 hadPriorPresenceInCycle: true,
                 absentSince: cycleStartTime ?? timestamp
             )
-            startCandidateTracking(baseline: anchor, firstSample: sample, onsetTime: timestamp)
             return .none
         }
 
@@ -626,18 +554,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         hadPriorPresenceInCycle: Bool,
         absentSince: TimeInterval
     ) -> ALSPresenceEvent {
-        // After an ambient lighting / curtain re-anchor, absorb any trailing 0.80 s tail of the
-        // same environmental transition into `emptyBaseline` so the last 100-200 ms of a curtain
-        // pull cannot immediately re-enter candidateChange as a phantom sit-down.
-        if sample.timestamp < ambientReanchorSettleUntil {
-            state = .absent(
-                emptyBaseline: sample,
-                hadPriorPresenceInCycle: hadPriorPresenceInCycle,
-                absentSince: absentSince
-            )
-            return .none
-        }
-
         if isSignificantExcursion(sample: sample, from: emptyBaseline) {
             state = .candidateChange(
                 emptyBaseline: emptyBaseline,
@@ -645,7 +561,6 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
                 hadPriorPresenceInCycle: hadPriorPresenceInCycle,
                 absentSince: absentSince
             )
-            startCandidateTracking(baseline: emptyBaseline, firstSample: sample, onsetTime: sample.timestamp)
             return .none
         }
 
@@ -665,211 +580,44 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
 
     private mutating func evaluateCandidateChange(
         sample: ALSTristimulusSample,
-        previousSample: ALSTristimulusSample,
         emptyBaseline: ALSTristimulusSample,
         onsetTime: TimeInterval,
         hadPriorPresenceInCycle: Bool,
         absentSince: TimeInterval
     ) -> ALSPresenceEvent {
-        let timestamp = sample.timestamp
-        let elapsed = timestamp - onsetTime
-        let deltaY = sample.lux - emptyBaseline.lux
-        let absDeltaY = abs(deltaY)
-        let relDeltaY = deltaY / max(emptyBaseline.lux, 1.0)
-        let stepDelta = sample.lux - previousSample.lux
-        let absStepDelta = abs(stepDelta)
-
-        candidateSamples.append(sample)
-        if candidateSamples.count > 40 {
-            candidateSamples.removeFirst()
-        }
-        if absDeltaY > candidatePeakAbsDeltaY {
-            candidatePeakAbsDeltaY = absDeltaY
-            candidatePeakSignedDeltaY = deltaY
-        }
-        if absStepDelta > candidateMaxSingleStepAbsDeltaY {
-            candidateMaxSingleStepAbsDeltaY = absStepDelta
-        }
-        let rampStepFloor = max(0.35, 0.012 * max(emptyBaseline.lux, 1.0))
-        if absStepDelta > rampStepFloor && ((deltaY >= 0 && stepDelta > 0) || (deltaY < 0 && stepDelta < 0)) {
-            candidateLastActiveRampTime = timestamp
-        }
-
-        let isLit = emptyBaseline.lux >= configuration.litRoomThresholdLux
-
-        // 1. Early rejection for room Light Turned ON / Curtain Opened (large positive jump impossible for passive human).
-        let isLargeLightOn = (isLit
-            && deltaY >= configuration.ambientLightOnMinDeltaLux
-            && relDeltaY >= configuration.ambientLightOnRelativeJump)
-            || (!isLit && deltaY >= configuration.darkRoomLightOnThresholdLux)
-        if isLargeLightOn {
-            let settledStep = absStepDelta <= max(1.0, 0.03 * max(sample.lux, 1.0))
-            if (elapsed >= 0.30 && settledStep) || elapsed >= 0.90 {
-                let rampDur = max(0.0, candidateLastActiveRampTime - onsetTime)
-                let kind: ALSAmbientChangeKind = (rampDur >= 0.55) ? .curtainOrDaylightShift : .lightTurnedOn
-                clearCandidateTracking()
-                state = .absent(
-                    emptyBaseline: sample,
-                    hadPriorPresenceInCycle: hadPriorPresenceInCycle,
-                    absentSince: absentSince
-                )
-                return recordAmbientChurnOrReanchor(
-                    kind: kind,
-                    previousLux: emptyBaseline.lux,
-                    newLux: sample.lux,
-                    timestamp: timestamp
-                )
-            }
-            return .none
-        }
-
-        // 2. Pass-by rejection ("dip-and-recover" transient shadow pulse returning to emptyBaseline).
-        let peakAbs = max(candidatePeakAbsDeltaY, 1e-6)
-        let tol = stationaryTolerance(for: emptyBaseline.lux)
-        let reboundedToBaseline = (absDeltaY <= tol)
-            || (absDeltaY < configuration.passByReboundKeepRatio * peakAbs)
-        if elapsed >= 0.25 && reboundedToBaseline {
-            let peakRel = candidatePeakSignedDeltaY / max(emptyBaseline.lux, 1.0)
-            clearCandidateTracking()
+        // Excursion collapsed back inside the noise band before the confirm dwell -> sensor jitter; keep baseline.
+        guard isSignificantExcursion(sample: sample, from: emptyBaseline) else {
             state = .absent(
                 emptyBaseline: emptyBaseline,
                 hadPriorPresenceInCycle: hadPriorPresenceInCycle,
                 absentSince: absentSince
             )
-            return .passByRejected(durationSeconds: elapsed, peakRelativeDeltaY: peakRel)
-        }
-
-        // Wait until minimum sit-down confirmation dwell has elapsed.
-        guard elapsed >= configuration.sitConfirmDwellSeconds else {
             return .none
         }
-
-        // 3. Rebound-slope guard: if the excursion is actively receding back toward baseline at dwell boundary
-        //    (e.g., slow 1.0-1.35 s walk-by), defer briefly up to `maxPassByResolveSeconds` instead of false-opening.
-        if elapsed < configuration.maxPassByResolveSeconds,
-           let recentBack = candidateSamples.dropLast().last(where: { (timestamp - $0.timestamp) >= 0.25 }) {
-            let prevAbs = abs(recentBack.lux - emptyBaseline.lux)
-            if (prevAbs - absDeltaY) > 0.22 * peakAbs {
-                return .none
-            }
-        }
-
-        // 4. Slow curtain-close monotonic ramp guard: if irradiance is still actively dropping smoothly,
-        //    wait up to `maxHumanSitRampSeconds` to distinguish a 2-3 s curtain close from a 0.5-1.2 s sit-down.
-        let activelyDropping = isLit && (stepDelta < -max(0.30, 0.01 * max(emptyBaseline.lux, 1.0)))
-        if activelyDropping && elapsed < configuration.maxHumanSitRampSeconds {
+        guard sample.timestamp - onsetTime >= configuration.changeConfirmDwellSeconds else {
             return .none
         }
-
-        let rampDuration = max(0.0, candidateLastActiveRampTime - onsetTime)
-        let totalAbsDelta = max(absDeltaY, 1e-6)
-        let maxStepFraction = candidateMaxSingleStepAbsDeltaY / totalAbsDelta
-        let tailRelStd = trailingRelativeStd(sampleCount: 4)
+        let relDeltaY = (sample.lux - emptyBaseline.lux) / max(emptyBaseline.lux, 1.0)
         let chrShift = ALSTristimulusSample.chromaticityDistance(sample, emptyBaseline)
-        let blueRatioDelta: Double = {
-            if let curB = sample.blueRatioZOverY, let baseB = emptyBaseline.blueRatioZOverY {
-                return curB - baseB
-            }
-            return 0.0
-        }()
-
-        // 5. Light Turned OFF discrimination (deep drop > 54%, or sharp 1-2 frame switch drop >= 35% to dead-flat plateau).
-        if isLit && emptyBaseline.lux >= 15.0 {
-            let deepCollapse = (relDeltaY <= -configuration.maxHumanOcclusionDropLit)
-            let sharpSwitchPlateau = (relDeltaY <= -0.35
-                && maxStepFraction >= configuration.wallSwitchSingleStepFraction
-                && tailRelStd <= configuration.flatPlateauRelativeStd)
-            if deepCollapse || sharpSwitchPlateau {
-                clearCandidateTracking()
-                state = .absent(
-                    emptyBaseline: sample,
-                    hadPriorPresenceInCycle: hadPriorPresenceInCycle,
-                    absentSince: absentSince
-                )
-                return recordAmbientChurnOrReanchor(
-                    kind: .lightTurnedOff,
-                    previousLux: emptyBaseline.lux,
-                    newLux: sample.lux,
-                    timestamp: timestamp
-                )
-            }
+        let interruptionSec: TimeInterval? = hadPriorPresenceInCycle
+            ? max(0.0, onsetTime - absentSince)
+            : nil
+        if hadPriorPresenceInCycle {
+            presenceResumptionCount += 1
         }
-
-        // 6. Curtain close / prolonged slow environmental dimming (> 1.35-1.85 s smooth ramp without D65 screen blue shift).
-        if isLit && emptyBaseline.lux >= 15.0 && relDeltaY < -0.15 {
-            let prolongedMonotonicRamp = (elapsed >= configuration.maxHumanSitRampSeconds && rampDuration >= 1.35)
-            let smoothCurtainPlateau = (rampDuration >= 1.35
-                && maxStepFraction <= 0.18
-                && blueRatioDelta <= 0.015)
-            if prolongedMonotonicRamp || smoothCurtainPlateau {
-                clearCandidateTracking()
-                state = .absent(
-                    emptyBaseline: sample,
-                    hadPriorPresenceInCycle: hadPriorPresenceInCycle,
-                    absentSince: absentSince
-                )
-                return recordAmbientChurnOrReanchor(
-                    kind: .curtainOrDaylightShift,
-                    previousLux: emptyBaseline.lux,
-                    newLux: sample.lux,
-                    timestamp: timestamp
-                )
-            }
-        }
-
-        // 7. Human Sit-Down Confirmation.
-        let deltaZ = sample.cieZ - emptyBaseline.cieZ
-        let confirmedSitDown: Bool
-        if isLit {
-            let occlusionSit = (relDeltaY <= -configuration.minSitRelativeDropLit
-                && deltaY <= -configuration.minSitAbsoluteDeltaLitLux
-                && relDeltaY > -configuration.maxHumanOcclusionDropLit)
-            let frontLitShirtSit = (relDeltaY >= configuration.minSitRelativeDropLit
-                && relDeltaY <= configuration.frontLitShirtMaxPositiveRelDelta
-                && deltaY < configuration.ambientLightOnMinDeltaLux
-                && chrShift >= configuration.frontLitShirtMinChromaticityShift)
-            confirmedSitDown = occlusionSit || frontLitShirtSit
-        } else {
-            let screenBackscatterSit = ((deltaY >= configuration.darkRoomMinBackscatterDeltaLux
-                || deltaZ >= configuration.darkRoomMinDeltaZ)
-                && deltaY < configuration.darkRoomLightOnThresholdLux)
-            let dimOcclusionSit = (emptyBaseline.lux >= 1.5
-                && relDeltaY <= -0.08
-                && deltaY <= -0.20)
-            confirmedSitDown = screenBackscatterSit || dimOcclusionSit
-        }
-
-        if confirmedSitDown {
-            let interruptionSec: TimeInterval? = hadPriorPresenceInCycle
-                ? max(0.0, onsetTime - absentSince)
-                : nil
-            if hadPriorPresenceInCycle {
-                presenceResumptionCount += 1
-            }
-            clearCandidateTracking()
-            state = .present(
-                occupiedAnchor: sample,
-                emptyBaseline: emptyBaseline,
-                enteredAt: timestamp,
-                leaveCandidateSince: nil
-            )
-            return .sitDownConfirmed(
-                baselineLux: emptyBaseline.lux,
-                currentLux: sample.lux,
-                relativeDeltaY: relDeltaY,
-                chromaticityShift: chrShift,
-                resumedAfterInterruptionSeconds: interruptionSec
-            )
-        }
-
-        // Sub-threshold or unclassifiable drift -> re-anchor quietly without opening camera.
-        clearCandidateTracking()
-        state = .absent(
-            emptyBaseline: sample,
-            hadPriorPresenceInCycle: hadPriorPresenceInCycle,
-            absentSince: absentSince
+        state = .present(
+            occupiedAnchor: sample,
+            emptyBaseline: emptyBaseline,
+            enteredAt: sample.timestamp,
+            leaveCandidateSince: nil
         )
-        return .none
+        return .sitDownConfirmed(
+            baselineLux: emptyBaseline.lux,
+            currentLux: sample.lux,
+            relativeDeltaY: relDeltaY,
+            chromaticityShift: chrShift,
+            resumedAfterInterruptionSeconds: interruptionSec
+        )
     }
 
     private mutating func evaluatePresent(
@@ -911,7 +659,7 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
                 indicatesLeave = false
             }
         } else {
-            // Entered via wakePassthrough/gateDisabled without prior empty baseline.
+            // Entered via departure veto without a prior empty baseline.
             let deltaFromOccupied = sample.lux - occupiedAnchor.lux
             let relDeltaFromOccupied = deltaFromOccupied / max(occupiedAnchor.lux, 1.0)
             let isLit = occupiedAnchor.lux >= configuration.litRoomThresholdLux
@@ -964,7 +712,7 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
 
     private func stationaryTolerance(for baseLux: Double) -> Double {
         if baseLux >= configuration.litRoomThresholdLux {
-            return max(0.50, 0.025 * baseLux)
+            return max(0.50, configuration.litStationaryRelativeTolerance * baseLux)
         }
         return 0.07
     }
@@ -974,82 +722,13 @@ nonisolated struct ALSPresenceStateMachine: Equatable, Sendable {
         from baseline: ALSTristimulusSample
     ) -> Bool {
         let deltaY = sample.lux - baseline.lux
-        let absDeltaY = abs(deltaY)
-        let relDeltaY = absDeltaY / max(baseline.lux, 1.0)
-
         if baseline.lux >= configuration.litRoomThresholdLux {
-            if relDeltaY >= configuration.minSitRelativeDropLit
-                && absDeltaY >= configuration.minSitAbsoluteDeltaLitLux {
-                return true
-            }
-            return false
-        } else {
-            let deltaZ = sample.cieZ - baseline.cieZ
-            if deltaY >= configuration.darkRoomMinBackscatterDeltaLux
-                || deltaZ >= configuration.darkRoomMinDeltaZ {
-                return true
-            }
-            if baseline.lux >= 1.5 && deltaY <= -0.20 && relDeltaY >= 0.08 {
-                return true
-            }
-            return false
+            return abs(deltaY) >= max(
+                configuration.minAbsoluteChangeLitLux,
+                configuration.minRelativeChangeLit * baseline.lux
+            )
         }
-    }
-
-    private mutating func startCandidateTracking(
-        baseline: ALSTristimulusSample,
-        firstSample: ALSTristimulusSample,
-        onsetTime: TimeInterval
-    ) {
-        let delta = firstSample.lux - baseline.lux
-        candidateSamples = [baseline, firstSample]
-        candidatePeakAbsDeltaY = abs(delta)
-        candidatePeakSignedDeltaY = delta
-        candidateMaxSingleStepAbsDeltaY = abs(delta)
-        candidateLastActiveRampTime = onsetTime
-    }
-
-    private mutating func clearCandidateTracking() {
-        candidateSamples.removeAll()
-        candidatePeakAbsDeltaY = 0.0
-        candidatePeakSignedDeltaY = 0.0
-        candidateMaxSingleStepAbsDeltaY = 0.0
-        candidateLastActiveRampTime = 0.0
-    }
-
-    private mutating func appendTailLux(_ lux: Double) {
-        recentTailLuxWindow.append(lux)
-        if recentTailLuxWindow.count > 8 {
-            recentTailLuxWindow.removeFirst()
-        }
-    }
-
-    private func trailingRelativeStd(sampleCount: Int) -> Double {
-        let slice = recentTailLuxWindow.suffix(sampleCount)
-        guard slice.count >= 2 else { return 0.0 }
-        let mean = slice.reduce(0.0, +) / Double(slice.count)
-        let variance = slice.reduce(0.0) { acc, v in
-            let d = v - mean
-            return acc + d * d
-        } / Double(slice.count)
-        return variance.squareRoot() / max(abs(mean), 1.0)
-    }
-
-    private mutating func recordAmbientChurnOrReanchor(
-        kind: ALSAmbientChangeKind,
-        previousLux: Double,
-        newLux: Double,
-        timestamp: TimeInterval
-    ) -> ALSPresenceEvent {
-        ambientReanchorSettleUntil = timestamp + 0.45
-        recentAmbientChurnTimestamps.append(timestamp)
-        let cutoff = timestamp - configuration.erraticWindowSeconds
-        recentAmbientChurnTimestamps.removeAll { $0 < cutoff }
-        if recentAmbientChurnTimestamps.count >= configuration.maxErraticOscillationsBeforeUncertain {
-            clearCandidateTracking()
-            state = .uncertain(reason: "erratic_lighting_oscillation")
-            return .degradedToUncertain(reason: "erratic_lighting_oscillation")
-        }
-        return .ambientLightingReanchored(kind: kind, previousLux: previousLux, newLux: newLux)
+        return abs(deltaY) >= configuration.darkRoomMinDeltaLux
+            || abs(sample.cieZ - baseline.cieZ) >= configuration.darkRoomMinDeltaZ
     }
 }

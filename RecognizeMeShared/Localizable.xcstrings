@@ -38711,986 +38711,6 @@
         }
       }
     },
-    "pane.security.idleTimeout1Min" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "دقيقة واحدة"
-          }
-        },
-        "ca" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minut"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 min"
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minut"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 Minute"
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 λεπτό"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minute"
-          }
-        },
-        "en-AU" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minute"
-          }
-        },
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minute"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuto"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuto"
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuutti"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minute"
-          }
-        },
-        "fr-CA" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minute"
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "דקה"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 मिनट"
-          }
-        },
-        "hr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 min"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 perc"
-          }
-        },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 menit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuto"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1分"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1분"
-          }
-        },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minit"
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minutt"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuut"
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuta"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuto"
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minuto"
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minut"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 минута"
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 min"
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 min"
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 minut"
-          }
-        },
-        "th" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 นาที"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 dakika"
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 хв"
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 phút"
-          }
-        },
-        "zh-HK" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1分鐘"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1分钟"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1分鐘"
-          }
-        }
-      }
-    },
-    "pane.security.idleTimeout2Min" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "دقيقتان"
-          }
-        },
-        "ca" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuts"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 min"
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutter"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 Minuten"
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 λεπτά"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutes"
-          }
-        },
-        "en-AU" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutes"
-          }
-        },
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutes"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutos"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutos"
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuuttia"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutes"
-          }
-        },
-        "fr-CA" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutes"
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 דקות"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 मिनट"
-          }
-        },
-        "hr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minute"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 perc"
-          }
-        },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 menit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuti"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2分"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2분"
-          }
-        },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minit"
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutter"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuten"
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuty"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutos"
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minutos"
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minute"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 минуты"
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 min"
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuti"
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 minuter"
-          }
-        },
-        "th" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 นาที"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 dakika"
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 хв"
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 phút"
-          }
-        },
-        "zh-HK" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2分鐘"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2分钟"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2分鐘"
-          }
-        }
-      }
-    },
-    "pane.security.idleTimeout5Min" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "٥ دقائق"
-          }
-        },
-        "ca" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuts"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 min"
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutter"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 Minuten"
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 λεπτά"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutes"
-          }
-        },
-        "en-AU" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutes"
-          }
-        },
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutes"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutos"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutos"
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuuttia"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutes"
-          }
-        },
-        "fr-CA" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutes"
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 דקות"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 मिनट"
-          }
-        },
-        "hr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuta"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 perc"
-          }
-        },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 menit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuti"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5分"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5분"
-          }
-        },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minit"
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutter"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuten"
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minut"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutos"
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minutos"
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minute"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 минут"
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 min"
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minut"
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 minuter"
-          }
-        },
-        "th" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 นาที"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 dakika"
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 хв"
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5 phút"
-          }
-        },
-        "zh-HK" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5分鐘"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5分钟"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "5分鐘"
-          }
-        }
-      }
-    },
-    "pane.security.idleTimeoutLabel" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "مهلة خمول الكاميرا على شاشة القفل"
-          }
-        },
-        "ca" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Temps d’inactivitat de la càmera a la pantalla bloquejada"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Časový limit nečinnosti kamery na zamknuté obrazovce"
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Timeout for inaktivt kamera på låseskærmen"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kamera-Zeitlimit bei Inaktivität auf dem Sperrbildschirm"
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Χρονικό όριο αδράνειας κάμερας στην οθόνη κλειδώματος"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Idle camera timeout on lock screen"
-          }
-        },
-        "en-AU" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Idle camera timeout on lock screen"
-          }
-        },
-        "en-GB" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Idle camera timeout on lock screen"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tiempo de espera de cámara inactiva en la pantalla de bloqueo"
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tiempo de espera de cámara inactiva en la pantalla bloqueada"
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kameran joutoajan aikakatkaisu lukitulla näytöllä"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Délai d’inactivité de la caméra sur l’écran verrouillé"
-          }
-        },
-        "fr-CA" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Délai d’inactivité de la caméra sur l’écran verrouillé"
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "זמן קצוב לחוסר פעילות של המצלמה במסך הנעילה"
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "लॉक स्क्रीन पर निष्क्रिय कैमरा टाइमआउट"
-          }
-        },
-        "hr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Istek vremena neaktivnosti kamere na zaključanom zaslonu"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kamera tétlenségi időkorlátja a zárolási képernyőn"
-          }
-        },
-        "id" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Batas waktu kamera diam di layar terkunci"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Timeout inattività fotocamera sulla schermata di blocco"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ロック画面でのカメラ待機タイムアウト"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "잠금 화면에서 카메라 유휴 시간 초과"
-          }
-        },
-        "ms" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tamat masa kamera melahu pada skrin kunci"
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tidsavbrudd for inaktivt kamera på låst skjerm"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Time‑out voor inactieve camera op toegangsscherm"
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Limit czasu bezczynności kamery na ekranie blokady"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tempo limite de câmera inativa na tela bloqueada"
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tempo limite da câmara inativa no ecrã bloqueado"
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Timp de inactivitate al camerei pe ecranul de blocare"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Тайм-аут простоя камеры на экране блокировки"
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Časový limit nečinnosti kamery na zamknutej obrazovke"
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Časovna omejitev nedejavnosti kamere na zaklenjenem zaslonu"
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tidsgräns för inaktiv kamera på låsskärmen"
-          }
-        },
-        "th" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "หมดเวลากล้องเมื่อไม่ได้ใช้งานบนหน้าจอล็อค"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kilitli ekranda boşta kamera zaman aşımı"
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Тайм-аут бездіяльності камери на замкненому екрані"
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Thời gian chờ camera không hoạt động trên màn hình khóa"
-          }
-        },
-        "zh-HK" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "鎖定畫面相機閒置逾時"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "锁屏无人脸安全超时"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "鎖定畫面相機閒置逾時"
-          }
-        }
-      }
-    },
     "pane.security.keychainUnavailable" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -44842,241 +43862,241 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تكوين حدود الفشل على شاشة القفل ومهلة الكاميرا وأذونات الخصوصية في macOS."
+            "value" : "تكوين حدود الفشل على شاشة القفل وإعادة المصادقة وأذونات الخصوصية في macOS."
           }
         },
         "ca" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configura els límits d’intents fallits a la pantalla bloquejada, el temps d’espera de la càmera i els permisos de privacitat del macOS."
+            "value" : "Configura els límits d’intents fallits a la pantalla bloquejada, la reautenticació i els permisos de privacitat del macOS."
           }
         },
         "cs" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nastavte limity neúspěšných pokusů na zamknuté obrazovce, časový limit kamery a oprávnění soukromí macOS."
+            "value" : "Nastavte limity neúspěšných pokusů na zamknuté obrazovce, opětovné ověření a oprávnění soukromí macOS."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfigurer grænser for fejl på låseskærmen, kameratimeout og anonymitetstilladelser i macOS."
+            "value" : "Konfigurer grænser for fejl på låseskærmen, gengodkendelse og anonymitetstilladelser i macOS."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfiguriere Fehlerlimits auf dem Sperrbildschirm, das Kamera-Zeitlimit und macOS-Datenschutzberechtigungen."
+            "value" : "Konfiguriere Fehlerlimits auf dem Sperrbildschirm, die erneute Authentifizierung und macOS-Datenschutzberechtigungen."
           }
         },
         "el" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Διαμορφώστε τα όρια αποτυχημένων αποπειρών στην οθόνη κλειδώματος, το χρονικό όριο κάμερας και τα δικαιώματα απορρήτου του macOS."
+            "value" : "Διαμορφώστε τα όρια αποτυχημένων αποπειρών στην οθόνη κλειδώματος, τον εκ νέου έλεγχο ταυτότητας και τα δικαιώματα απορρήτου του macOS."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure lock-screen failure limits, camera timeout, and macOS privacy permissions."
+            "value" : "Configure lock-screen failure limits, reauthentication, and macOS privacy permissions."
           }
         },
         "en-AU" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure lock-screen failure limits, camera timeout and macOS privacy permissions."
+            "value" : "Configure lock-screen failure limits, reauthentication and macOS privacy permissions."
           }
         },
         "en-GB" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure lock-screen failure limits, camera timeout and macOS privacy permissions."
+            "value" : "Configure lock-screen failure limits, reauthentication and macOS privacy permissions."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configura los límites de intentos fallidos en la pantalla de bloqueo, el tiempo de espera de la cámara y los permisos de privacidad de macOS."
+            "value" : "Configura los límites de intentos fallidos en la pantalla de bloqueo, la reautenticación y los permisos de privacidad de macOS."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configura los límites de intentos fallidos en la pantalla bloqueada, el tiempo de espera de la cámara y los permisos de privacidad de macOS."
+            "value" : "Configura los límites de intentos fallidos en la pantalla bloqueada, la reautenticación y los permisos de privacidad de macOS."
           }
         },
         "fi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Määritä lukitun näytön epäonnistumisrajat, kameran aikakatkaisu ja macOS:n tietosuojakäyttöoikeudet."
+            "value" : "Määritä lukitun näytön epäonnistumisrajat, uudelleentodennus ja macOS:n tietosuojakäyttöoikeudet."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configurez les limites d’échecs sur l’écran verrouillé, le délai de la caméra et les autorisations de confidentialité macOS."
+            "value" : "Configurez les limites d’échecs sur l’écran verrouillé, la réauthentification et les autorisations de confidentialité macOS."
           }
         },
         "fr-CA" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configurez les limites d’échecs sur l’écran verrouillé, le délai de la caméra et les autorisations de confidentialité macOS."
+            "value" : "Configurez les limites d’échecs sur l’écran verrouillé, la réauthentification et les autorisations de confidentialité macOS."
           }
         },
         "he" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "הגדרת מגבלות ניסיונות כושלים במסך הנעילה, זמן קצוב למצלמה והרשאות פרטיות של macOS."
+            "value" : "הגדרת מגבלות ניסיונות כושלים במסך הנעילה, אימות מחדש והרשאות פרטיות של macOS."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "लॉक स्क्रीन विफलता सीमाएँ, कैमरा टाइमआउट और macOS गोपनीयता अनुमतियाँ कॉन्फ़िगर करें।"
+            "value" : "लॉक स्क्रीन विफलता सीमाएँ, पुनः प्रमाणीकरण और macOS गोपनीयता अनुमतियाँ कॉन्फ़िगर करें।"
           }
         },
         "hr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Podesite ograničenja neuspjelih pokušaja na zaključanom zaslonu, istek vremena kamere i macOS dozvole privatnosti."
+            "value" : "Podesite ograničenja neuspjelih pokušaja na zaključanom zaslonu, ponovnu autentifikaciju i macOS dozvole privatnosti."
           }
         },
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A zárolási képernyő sikertelen próbálkozási korlátainak, a kamera időkorlátjának és a macOS adatvédelmi engedélyeinek beállítása."
+            "value" : "A zárolási képernyő sikertelen próbálkozási korlátainak, az újbóli hitelesítésnek és a macOS adatvédelmi engedélyeinek beállítása."
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfigurasikan batas kegagalan layar terkunci, batas waktu kamera, dan izin privasi macOS."
+            "value" : "Konfigurasikan batas kegagalan layar terkunci, autentikasi ulang, dan izin privasi macOS."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configura i limiti di tentativi non riusciti sulla schermata di blocco, il timeout della fotocamera e i permessi sulla privacy di macOS."
+            "value" : "Configura i limiti di tentativi non riusciti sulla schermata di blocco, la riautenticazione e i permessi sulla privacy di macOS."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ロック画面での失敗回数の上限、カメラのタイムアウト、およびmacOSのプライバシー権限を設定します。"
+            "value" : "ロック画面での失敗回数の上限、再認証、およびmacOSのプライバシー権限を設定します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "잠금 화면 실패 횟수 제한, 카메라 시간 초과 및 macOS 개인정보 보호 권한을 설정합니다."
+            "value" : "잠금 화면 실패 횟수 제한, 재인증 및 macOS 개인정보 보호 권한을 설정합니다."
           }
         },
         "ms" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfigurasikan had kegagalan skrin kunci, tamat masa kamera dan keizinan privasi macOS."
+            "value" : "Konfigurasikan had kegagalan skrin kunci, pengesahan semula dan keizinan privasi macOS."
           }
         },
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfigurer grenser for mislykkede forsøk på låst skjerm, tidsavbrudd for kameraet og personverntillatelser i macOS."
+            "value" : "Konfigurer grenser for mislykkede forsøk på låst skjerm, ny autentisering og personverntillatelser i macOS."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configureer limieten voor mislukte pogingen op het toegangsscherm, de cameratime‑out en privacybevoegdheden in macOS."
+            "value" : "Configureer limieten voor mislukte pogingen op het toegangsscherm, hernieuwde authenticatie en privacybevoegdheden in macOS."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Skonfiguruj limit nieudanych prób na ekranie blokady, limit czasu kamery oraz uprawnienia prywatności macOS."
+            "value" : "Skonfiguruj limit nieudanych prób na ekranie blokady, ponowne uwierzytelnianie oraz uprawnienia prywatności macOS."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure os limites de falhas na tela bloqueada, o tempo limite da câmera e as permissões de privacidade do macOS."
+            "value" : "Configure os limites de falhas na tela bloqueada, a reautenticação e as permissões de privacidade do macOS."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure os limites de falhas no ecrã bloqueado, o tempo limite da câmara e as permissões de privacidade do macOS."
+            "value" : "Configure os limites de falhas no ecrã bloqueado, a reautenticação e as permissões de privacidade do macOS."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configurați limitele de încercări eșuate pe ecranul de blocare, timpul de inactivitate al camerei și permisiunile de intimitate macOS."
+            "value" : "Configurați limitele de încercări eșuate pe ecranul de blocare, reautentificarea și permisiunile de intimitate macOS."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Настройте лимит неудачных попыток на экране блокировки, тайм-аут камеры и разрешения конфиденциальности macOS."
+            "value" : "Настройте лимит неудачных попыток на экране блокировки, повторную аутентификацию и разрешения конфиденциальности macOS."
           }
         },
         "sk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nastavte limity neúspešných pokusov na zamknutej obrazovke, časový limit kamery a oprávnenia súkromia macOS."
+            "value" : "Nastavte limity neúspešných pokusov na zamknutej obrazovke, opätovné overenie a oprávnenia súkromia macOS."
           }
         },
         "sl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nastavite omejitve neuspešnih poskusov na zaklenjenem zaslonu, časovno omejitev kamere in dovoljenja za zasebnost v sistemu macOS."
+            "value" : "Nastavite omejitve neuspešnih poskusov na zaklenjenem zaslonu, ponovno preverjanje pristnosti in dovoljenja za zasebnost v sistemu macOS."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Konfigurera gränser för misslyckade försök på låsskärmen, tidsgräns för kameran och integritetsbehörigheter i macOS."
+            "value" : "Konfigurera gränser för misslyckade försök på låsskärmen, omautentisering och integritetsbehörigheter i macOS."
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "กำหนดค่าขีดจำกัดความล้มเหลวบนหน้าจอล็อค เวลาหมดอายุของกล้อง และสิทธิ์ความเป็นส่วนตัวของ macOS"
+            "value" : "กำหนดค่าขีดจำกัดความล้มเหลวบนหน้าจอล็อค การยืนยันตัวตนซ้ำ และสิทธิ์ความเป็นส่วนตัวของ macOS"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kilitli ekran hata sınırlarını, kamera zaman aşımını ve macOS gizlilik izinlerini ayarlayın."
+            "value" : "Kilitli ekran hata sınırlarını, yeniden kimlik doğrulamayı ve macOS gizlilik izinlerini ayarlayın."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Налаштуйте ліміт невдалих спроб на замкненому екрані, тайм-аут камери та дозволи приватності macOS."
+            "value" : "Налаштуйте ліміт невдалих спроб на замкненому екрані, повторну автентифікацію та дозволи приватності macOS."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Định cấu hình giới hạn số lần thất bại trên màn hình khóa, thời gian chờ camera và quyền riêng tư của macOS."
+            "value" : "Định cấu hình giới hạn số lần thất bại trên màn hình khóa, xác thực lại và quyền riêng tư của macOS."
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "設定鎖定畫面錯誤嘗試上限、相機逾時及 macOS 私隱權限。"
+            "value" : "設定鎖定畫面錯誤嘗試上限、重新認證及 macOS 私隱權限。"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "设置锁屏失败上限、摄像头安全超时与系统隐私权限。"
+            "value" : "设置锁屏失败上限、重新认证与系统隐私权限。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "設定鎖定畫面失敗次數上限、相機逾時與 macOS 隱私權權限。"
+            "value" : "設定鎖定畫面失敗次數上限、重新認證與 macOS 隱私權權限。"
           }
         }
       }

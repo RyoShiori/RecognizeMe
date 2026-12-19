@@ -11,7 +11,7 @@
 //    1. `Password` section: login password status and Change… / Remove actions.
 //    2. `Face Recognition` section: enrolled circular Face slots, Add Face button,
 //       toggles, and template evolution controls.
-//    3. `Security & Permissions` section: failure limit, idle timeout, and permissions.
+//    3. `Security & Permissions` section: failure limit, reauthentication, and permissions.
 //    4. `About` section: View Project, Anti-Spoofing Model (Hugging Face), About Author, Diagnostics.
 //    5. Footer bar: app & anti-spoofing model versions, Check for Updates…, and Uninstall….
 //
@@ -546,15 +546,6 @@ private struct SecurityPermissionsSectionView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-            }
-
-            Picker(
-                L10n.string("pane.security.idleTimeoutLabel"),
-                selection: $model.idleTimeoutBucket
-            ) {
-                Text(L10n.string("pane.security.idleTimeout1Min")).tag(TimeInterval(60))
-                Text(L10n.string("pane.security.idleTimeout2Min")).tag(TimeInterval(120))
-                Text(L10n.string("pane.security.idleTimeout5Min")).tag(TimeInterval(300))
             }
 
             if #available(macOS 27.3, *) {

@@ -180,16 +180,6 @@ final class SettingsViewModel {
         set { setReauthTimeout(newValue) }
     }
 
-    var idleTimeoutBucket: TimeInterval {
-        get {
-            let value = settings.idleTimeoutSeconds
-            if value <= 90 { return 60 }
-            if value >= 210 { return 300 }
-            return 120
-        }
-        set { setIdleTimeout(newValue) }
-    }
-
     var isUninstallConfirmPresented: Bool {
         get { pendingConfirmation == .uninstall }
         set {
@@ -809,13 +799,6 @@ final class SettingsViewModel {
     func setTemplateEvolutionEnabled(_ enabled: Bool) {
         guard settings.templateEvolutionEnabled != enabled else { return }
         settings.templateEvolutionEnabled = enabled
-        persistSettings(settings)
-    }
-
-    func setIdleTimeout(_ seconds: TimeInterval) {
-        let clamped = max(30, min(600, seconds))
-        guard settings.idleTimeoutSeconds != clamped else { return }
-        settings.idleTimeoutSeconds = clamped
         persistSettings(settings)
     }
 

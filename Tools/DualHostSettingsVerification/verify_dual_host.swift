@@ -204,7 +204,6 @@ private func testD2CrossHostInstantSync() throws {
     hostA.setEdgeLightEnabled(false)
     hostA.setMaxFailedAttempts(8)
     hostA.setTemplateEvolutionEnabled(false)
-    hostA.setIdleTimeout(300)
     hostA.setReauthTimeout(3600)
 
     let syncedAToB = waitForCondition(timeout: 2.0) {
@@ -213,7 +212,6 @@ private func testD2CrossHostInstantSync() throws {
             && hostB.settings.edgeLightEnabled == false
             && hostB.settings.maxFailedAttempts == 8
             && hostB.settings.templateEvolutionEnabled == false
-            && hostB.settings.idleTimeoutSeconds == 300
             && hostB.settings.reauthTimeoutSeconds == 3600
     }
     try check(syncedAToB, "Host B did not immediately sync settings written by Host A (got \(hostB.settings))")
@@ -224,7 +222,6 @@ private func testD2CrossHostInstantSync() throws {
     hostB.setEdgeLightEnabled(true)
     hostB.setMaxFailedAttempts(3)
     hostB.setTemplateEvolutionEnabled(true)
-    hostB.setIdleTimeout(60)
     hostB.setReauthTimeout(900)
 
     let syncedBToA = waitForCondition(timeout: 2.0) {
@@ -233,7 +230,6 @@ private func testD2CrossHostInstantSync() throws {
             && hostA.settings.edgeLightEnabled == true
             && hostA.settings.maxFailedAttempts == 3
             && hostA.settings.templateEvolutionEnabled == true
-            && hostA.settings.idleTimeoutSeconds == 60
             && hostA.settings.reauthTimeoutSeconds == 900
     }
     try check(syncedBToA, "Host A did not immediately sync settings written by Host B (got \(hostA.settings))")
@@ -599,7 +595,6 @@ private func testD6PostUpdateActivationVisibilityProperty() throws {
     let upgradedSettings = RecognizeMeSettings(
         agentEnabled: true,
         maxFailedAttempts: 7,
-        idleTimeoutSeconds: 180,
         reauthTimeoutSeconds: 1800,
         receivePrereleaseUpdates: true,
         lastSeenAppVersion: "1.8.0 (202612140001)"
@@ -669,17 +664,17 @@ private func testD6PostUpdateActivationVisibilityProperty() throws {
         "D8 VIOLATION: symlinked settings.json must fail closed to false"
     )
 
-    // Boundary/out-of-range sanitization parity across Host A & Host B.
-    let boundarySettings: [(maxFail: Int, idle: TimeInterval, reauth: TimeInterval)] = [
-        (-5, 5, -100),
-        (0, 30, 0),
-        (1, 90, 60),
-        (5, 120, 2700),
-        (10, 210, 14400),
-        (99, 9999, 999999),
+    // Boundary/out-of-range sanitization parity across Host A & Host B (retaining legacy `idleTimeoutSeconds` key for backwards-compatible decode tolerance).
+    let boundarySettings: [(maxFail: Int, reauth: TimeInterval)] = [
+        (-5, -100),
+        (0, 0),
+        (1, 60),
+        (5, 2700),
+        (10, 14400),
+        (99, 999999),
     ]
     for (idx, b) in boundarySettings.enumerated() {
-        let raw = "{\"maxFailedAttempts\":\(b.maxFail),\"idleTimeoutSeconds\":\(b.idle),\"reauthTimeoutSeconds\":\(b.reauth),\"agentEnabled\":true,\"edgeLightEnabled\":\(idx % 2 == 0)}"
+        let raw = "{\"maxFailedAttempts\":\(b.maxFail),\"idleTimeoutSeconds\":120,\"reauthTimeoutSeconds\":\(b.reauth),\"agentEnabled\":true,\"edgeLightEnabled\":\(idx % 2 == 0)}"
         try Data(raw.utf8).write(to: settingsURL, options: .atomic)
         RecognizeMeIPC.postSettingsDidChange(object: notifObject)
         let expected = RecognizeMeSettingsStore.loadSettings(from: settingsURL, stripLegacyFields: false)
@@ -690,7 +685,6 @@ private func testD6PostUpdateActivationVisibilityProperty() throws {
         try check(converged, "D8 hosts diverged on boundary case \(b)")
         try check(
             hostA.maxFailedAttemptsSetting == hostB.maxFailedAttemptsSetting
-                && hostA.idleTimeoutBucket == hostB.idleTimeoutBucket
                 && hostA.reauthTimeoutBucket == hostB.reauthTimeoutBucket,
             "D8 picker parity diverged on boundary case \(b)"
         )

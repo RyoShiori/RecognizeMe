@@ -3,13 +3,9 @@
 //  verify_unlock_gate.swift
 //  RecognizeMe — Standalone Verification Harness for Lock-Screen Instant-Unlock Fix
 //
-//  Verifies every requirement and edge case from `lockscreen-instant-unlock-fix-brief-2026-12-02.md`:
-//    T1. Centralized 1.5 s absence threshold constant & configurability
-//    T2. Sitting motionless for 65 s after manual lock -> NEVER unlocks (plus < 1.5 s dips reset)
-//    T3. Leave >= 2.0 s and return -> Trigger A unlocks on arrival frame
-//    T4. Nobody present at lock, person arrives later -> absence naturally satisfied, Trigger A unlocks
-//    T5. Walk away after manual lock (including face sweep during stand-up) -> stays locked forever
-//    T6. Pre-lock frames & pre-lock input strictly discarded
+//  Verifies lock-screen unlock gate, HID intent, password injection, reauth policy, proximity, and FUS security:
+//    T1. Centralized 1.5 s absence threshold constant & ALS alignment
+//    T6. Pre-lock input strictly discarded
 //    T7. Trigger B (keyDown, modifier tap/hold/CapsLock, left/right/other click) + anti-false-positive
 //        immunity (Ctrl+Cmd+Q release, staggered modifier release, latched CapsLock, Apple Menu click,
 //        Hot Corner passive mouse motion, clock jitter, post-lock grace window)
@@ -17,7 +13,6 @@
 //    T9. LockScreenPasswordInjector Trigger-B `.keyDown` compatibility (Spacebar/letter clears 1 stray char,
 //        non-character key no-op, 2nd keyDown / multi-char manual typing still aborts fail-closed,
 //        non-keyDown paths keep exact original behavior)
-//    T10. VisionLockScreenFacePresenceDetector smoke test on blank frame
 //
 
 import AppKit
@@ -216,195 +211,38 @@ private struct UnlockGateVerificationRunner {
         print("=== RecognizeMe Lock-Screen Unlock Gate Verification ===")
 
         // -------------------------------------------------------------------------
-        // T1: Centralized 1.5 s absence constant & configurability
+        // T1: Centralized 1.5 s absence constant & ALS configuration alignment
         // -------------------------------------------------------------------------
         do {
             let defaultGate = LockScreenUnlockGate()
-            let customGate = LockScreenUnlockGate(absenceThresholdSeconds: 2.25)
+            let defaultALSConfig = ALSPresenceConfiguration()
             check(
                 "T1 Centralized 1.5 s Absence Threshold Constant",
                 LockScreenUnlockGateDefaults.absenceThresholdSeconds == 1.5
-                    && defaultGate.absenceThresholdSeconds == 1.5
-                    && customGate.absenceThresholdSeconds == 2.25,
-                "default=\(LockScreenUnlockGateDefaults.absenceThresholdSeconds)s custom=\(customGate.absenceThresholdSeconds)s"
+                    && defaultALSConfig.absenceThresholdSeconds == 1.5
+                    && defaultGate.state == .inactive,
+                "default=\(LockScreenUnlockGateDefaults.absenceThresholdSeconds)s alsConfig=\(defaultALSConfig.absenceThresholdSeconds)s"
             )
         }
 
         // -------------------------------------------------------------------------
-        // T2: Sitting motionless for 65 s after manual lock -> NEVER unlocks
-        // -------------------------------------------------------------------------
-        do {
-            var gate = LockScreenUnlockGate()
-            let lockT: TimeInterval = 100.0
-            let initTrans = gate.beginCycle(lockTime: lockT, entryMode: .strictObservation)
-            var everOpened = false
-            for i in 1...650 {
-                let t = lockT + Double(i) * 0.1
-                let tr = gate.ingestObservationFrame(facePresent: true, timestamp: t)
-                if case .opened = tr { everOpened = true }
-            }
-            // Brief 1.40 s dip (< 1.50 s) followed by face return must reset absence and NOT unlock.
-            for i in 0...14 {
-                let t = lockT + 66.0 + Double(i) * 0.1 // 0.0 ... 1.4 s
-                let tr = gate.ingestObservationFrame(facePresent: false, timestamp: t)
-                if case .opened = tr { everOpened = true }
-                if case .absenceWindowSatisfied = tr { everOpened = true }
-            }
-            let returnAfterShortDip = gate.ingestObservationFrame(facePresent: true, timestamp: lockT + 67.5)
-            if case .opened = returnAfterShortDip { everOpened = true }
-
-            check(
-                "T2 Sitting Motionless 65 s + 1.4 s Dip -> Never Auto-Unlocks",
-                initTrans == .unchanged
-                    && !everOpened
-                    && gate.state == .observingAbsence(absenceStartTime: nil, continuousAbsenceSeconds: 0.0)
-                    && !gate.isAllowed,
-                "state=\(gate.state)"
-            )
-        }
-
-        // -------------------------------------------------------------------------
-        // T3: Leave >= 2.0 s and return -> Trigger A unlocks on arrival frame
-        // -------------------------------------------------------------------------
-        do {
-            var gate = LockScreenUnlockGate()
-            let lockT: TimeInterval = 100.0
-            gate.beginCycle(lockTime: lockT, entryMode: .strictObservation)
-
-            // Sit for 2 s
-            for i in 1...20 {
-                _ = gate.ingestObservationFrame(facePresent: true, timestamp: lockT + Double(i) * 0.1)
-            }
-            // Leave at t = 102.1; stay absent until 104.1 (2.0 s)
-            var satisfiedAt: TimeInterval? = nil
-            var prematurelyOpened = false
-            for i in 0...20 {
-                let t = 102.1 + Double(i) * 0.1
-                let tr = gate.ingestObservationFrame(facePresent: false, timestamp: t)
-                switch tr {
-                case .absenceWindowSatisfied:
-                    satisfiedAt = t
-                case .opened:
-                    prematurelyOpened = true
-                default:
-                    break
-                }
-            }
-            let stillLockedBeforeReturn = !gate.isAllowed && gate.isAbsenceSatisfied
-
-            // Return at t = 104.2
-            let arrivalTransition = gate.ingestObservationFrame(facePresent: true, timestamp: 104.2)
-            let openedByArrival: Bool
-            if case .opened(.arrivalAfterAbsence(let dur)) = arrivalTransition {
-                openedByArrival = dur >= 1.5 - 1e-9
-            } else {
-                openedByArrival = false
-            }
-
-            check(
-                "T3 Leave >= 2.0 s Then Return -> Trigger A Opens Gate on Arrival",
-                satisfiedAt != nil
-                    && abs((satisfiedAt ?? 0) - 103.6) < 1e-6
-                    && !prematurelyOpened
-                    && stillLockedBeforeReturn
-                    && openedByArrival
-                    && gate.isAllowed,
-                "satisfiedAt=\(satisfiedAt.map { String(format: "%.2f", $0) } ?? "nil") transition=\(arrivalTransition)"
-            )
-        }
-
-        // -------------------------------------------------------------------------
-        // T4: Nobody present at lock, person arrives later -> A directly satisfied
-        // -------------------------------------------------------------------------
-        do {
-            var gate = LockScreenUnlockGate()
-            let lockT: TimeInterval = 200.0
-            gate.beginCycle(lockTime: lockT, entryMode: .strictObservation)
-
-            var satisfied = false
-            for i in 0...15 {
-                let t = 200.2 + Double(i) * 0.1
-                if case .absenceWindowSatisfied = gate.ingestObservationFrame(facePresent: false, timestamp: t) {
-                    satisfied = true
-                }
-            }
-            let arrival = gate.ingestObservationFrame(facePresent: true, timestamp: 210.0)
-            let ok: Bool
-            if case .opened(.arrivalAfterAbsence) = arrival { ok = true } else { ok = false }
-
-            check(
-                "T4 Empty Desk at Lock -> Person Arrives Later -> Trigger A Opens Immediately",
-                satisfied && ok && gate.isAllowed,
-                "satisfied=\(satisfied) arrival=\(arrival)"
-            )
-        }
-
-        // -------------------------------------------------------------------------
-        // T5: Walk away after manual lock (with face sweep during stand-up) -> stays locked
-        // -------------------------------------------------------------------------
-        do {
-            var gate = LockScreenUnlockGate()
-            let lockT: TimeInterval = 300.0
-            gate.beginCycle(lockTime: lockT, entryMode: .strictObservation)
-
-            var anyOpen = false
-            // Sit 0.4 s
-            for i in 1...4 {
-                if case .opened = gate.ingestObservationFrame(facePresent: true, timestamp: lockT + Double(i) * 0.1) {
-                    anyOpen = true
-                }
-            }
-            // Brief 0.7 s gap while standing up, then face sweeps back across camera
-            for i in 5...12 {
-                if case .opened = gate.ingestObservationFrame(facePresent: false, timestamp: lockT + Double(i) * 0.1) {
-                    anyOpen = true
-                }
-            }
-            if case .opened = gate.ingestObservationFrame(facePresent: true, timestamp: lockT + 1.3) {
-                anyOpen = true
-            }
-            // Now walk away completely for 20 s with nobody returning
-            var absenceSatisfiedCount = 0
-            for i in 14...214 {
-                let tr = gate.ingestObservationFrame(facePresent: false, timestamp: lockT + Double(i) * 0.1)
-                if case .opened = tr { anyOpen = true }
-                if case .absenceWindowSatisfied = tr { absenceSatisfiedCount += 1 }
-            }
-
-            check(
-                "T5 Walk Away (+ Stand-Up Face Sweep) -> Stays Locked Indefinitely",
-                !anyOpen && absenceSatisfiedCount == 1 && gate.isAbsenceSatisfied && !gate.isAllowed,
-                "anyOpen=\(anyOpen) absenceSatisfiedCount=\(absenceSatisfiedCount) state=\(gate.state)"
-            )
-        }
-
-        // -------------------------------------------------------------------------
-        // T6: Pre-lock frames & pre-lock input strictly discarded
+        // T6: Pre-lock input strictly discarded
         // -------------------------------------------------------------------------
         do {
             var gate = LockScreenUnlockGate()
             let lockT: TimeInterval = 500.0
             gate.beginCycle(lockTime: lockT, entryMode: .strictObservation)
 
-            var allPreLockIgnored = true
-            for i in 0..<50 {
-                let t = 495.0 + Double(i) * 0.1 // 495.0 ... 499.9 < 500.0
-                let tr = gate.ingestObservationFrame(facePresent: false, timestamp: t)
-                if tr != .ignoredPreLockFrame {
-                    allPreLockIgnored = false
-                }
-            }
             let preLockInput = gate.recordUserIntentInput(kind: .keyDown, eventMediaTime: 499.95)
-            let postLockFace = gate.ingestObservationFrame(facePresent: true, timestamp: 500.1)
+            let preLockWakeInput = gate.recordWakeIntentInput(kind: .leftMouseDown, eventMediaTime: 499.90)
 
             check(
-                "T6 Pre-Lock Frames & Pre-Lock Input Strictly Discarded",
-                allPreLockIgnored
-                    && preLockInput == .unchanged
-                    && postLockFace == .unchanged
+                "T6 Pre-Lock Input Strictly Discarded",
+                preLockInput == .unchanged
+                    && preLockWakeInput == .unchanged
                     && !gate.isAllowed
-                    && !gate.isAbsenceSatisfied,
-                "allPreLockIgnored=\(allPreLockIgnored) state=\(gate.state)"
+                    && gate.isObserving,
+                "state=\(gate.state)"
             )
         }
 
@@ -516,10 +354,9 @@ private struct UnlockGateVerificationRunner {
                 "k=\(String(describing: kHit?.kind)) l=\(String(describing: lHit?.kind)) r=\(String(describing: rHit?.kind)) o=\(String(describing: oHit?.kind))"
             )
 
-            // 7d: Feeding Trigger B into LockScreenUnlockGate opens immediately even while sitting motionless!
+            // 7d: Feeding Trigger B into LockScreenUnlockGate opens immediately while observing!
             var gate = LockScreenUnlockGate()
             gate.beginCycle(lockTime: 300.0, entryMode: .strictObservation)
-            _ = gate.ingestObservationFrame(facePresent: true, timestamp: 300.5)
             let openedByKey = gate.recordUserIntentInput(kind: .keyDown, eventMediaTime: 301.48)
             check(
                 "T7d Trigger B Opens Gate Immediately Without Waiting for Absence",
@@ -856,56 +693,11 @@ private struct UnlockGateVerificationRunner {
         }
 
         // -------------------------------------------------------------------------
-        // T11: VisionLockScreenFacePresenceDetector Warm-Up, Blank Frame & Optional Real Face
-        // -------------------------------------------------------------------------
-        do {
-            let cs = CGColorSpaceCreateDeviceRGB()
-            var blankImage: CGImage? = nil
-            if let ctx = CGContext(
-                data: nil,
-                width: 320,
-                height: 240,
-                bitsPerComponent: 8,
-                bytesPerRow: 320 * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) {
-                ctx.setFillColor(CGColor(red: 0.45, green: 0.45, blue: 0.45, alpha: 1.0))
-                ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 240))
-                blankImage = ctx.makeImage()
-            }
-            let detector = VisionLockScreenFacePresenceDetector()
-            detector.warmUpIfNeeded()
-            let t0 = CACurrentMediaTime()
-            let detectedOnBlank = blankImage.map { detector.detectFacePresent(in: $0) } ?? true
-            let warmLatencyMs = (CACurrentMediaTime() - t0) * 1000.0
-            let maxWarmLatencyMs = (ProcessInfo.processInfo.environment["CI"] == "true") ? 1000.0 : 150.0
-            check(
-                "T11a VisionLockScreenFacePresenceDetector Warmed Blank Frame -> False & Fast",
-                blankImage != nil && !detectedOnBlank && warmLatencyMs < maxWarmLatencyMs,
-                String(format: "detectedOnBlank=%@ warmLatencyMs=%.2f limitMs=%.0f", "\(detectedOnBlank)", warmLatencyMs, maxWarmLatencyMs)
-            )
-
-            if let facePath = CommandLine.arguments.dropFirst().first,
-               let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: facePath) as CFURL, nil),
-               let faceImg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                let t1 = CACurrentMediaTime()
-                let detectedOnFace = detector.detectFacePresent(in: faceImg)
-                let faceLatencyMs = (CACurrentMediaTime() - t1) * 1000.0
-                check(
-                    "T11b VisionLockScreenFacePresenceDetector Real Face Image -> True & Fast",
-                    detectedOnFace && faceLatencyMs < 150.0,
-                    String(format: "detectedOnFace=%@ latencyMs=%.2f", "\(detectedOnFace)", faceLatencyMs)
-                )
-            }
-        }
-
-        // -------------------------------------------------------------------------
         // T12: `delayUnlockAfterLock` Setting Backwards-Compatible Decode & Gate Disabled Mode
         // -------------------------------------------------------------------------
         do {
-            // Legacy v1.0.0 settings.json lacking `delayUnlockAfterLock` must default it to `true`
-            // while preserving all other user-configured values.
+            // Legacy v1.0.0 settings.json lacking `delayUnlockAfterLock` (and carrying removed `idleTimeoutSeconds`)
+            // must default `delayUnlockAfterLock` to `true` while preserving all other user-configured values.
             let legacyJSON = """
             {
               "schemaVersion": 1,
@@ -935,7 +727,6 @@ private struct UnlockGateVerificationRunner {
                 legacyDecoded?.delayUnlockAfterLock == true
                     && legacyDecoded?.maxFailedAttempts == 8
                     && legacyDecoded?.templateEvolutionEnabled == false
-                    && legacyDecoded?.idleTimeoutSeconds == 300
                     && roundTripped?.delayUnlockAfterLock == false
                     && tDisabled == .opened(.gateDisabled)
                     && disabledGate.isAllowed
@@ -2050,7 +1841,6 @@ private struct UnlockGateVerificationRunner {
                     publishSystemStatusSnapshots: false,
                     muteAudio: true,
                     maxFailedAttempts: 5,
-                    attemptTimeoutSeconds: 120.0,
                     reauthTimeoutSeconds: 2700.0,
                     eventLogURL: agentTmp.appendingPathComponent("agent-events.jsonl")
                 )
@@ -2137,7 +1927,6 @@ private struct UnlockGateVerificationRunner {
                         publishSystemStatusSnapshots: false,
                         muteAudio: true,
                         maxFailedAttempts: 5,
-                        attemptTimeoutSeconds: 120.0,
                         reauthTimeoutSeconds: 0.0,
                         eventLogURL: raceTmp.appendingPathComponent("fail-mig-events.jsonl")
                     ),
@@ -2242,7 +2031,6 @@ private struct UnlockGateVerificationRunner {
                         publishSystemStatusSnapshots: false,
                         muteAudio: true,
                         maxFailedAttempts: 5,
-                        attemptTimeoutSeconds: 120.0,
                         reauthTimeoutSeconds: 2700.0,
                         eventLogURL: raceTmp.appendingPathComponent("restart-events.jsonl")
                     ),
@@ -3099,7 +2887,6 @@ private struct UnlockGateVerificationRunner {
                         publishSystemStatusSnapshots: false,
                         muteAudio: true,
                         maxFailedAttempts: 5,
-                        attemptTimeoutSeconds: 120.0,
                         reauthTimeoutSeconds: 0.0,
                         eventLogURL: eventLogURL
                     ),
@@ -3151,7 +2938,6 @@ private struct UnlockGateVerificationRunner {
                         publishSystemStatusSnapshots: false,
                         muteAudio: true,
                         maxFailedAttempts: 5,
-                        attemptTimeoutSeconds: 120.0,
                         reauthTimeoutSeconds: 0.0,
                         eventLogURL: lockedLogURL
                     ),
@@ -3515,7 +3301,6 @@ private struct UnlockGateVerificationRunner {
                         publishSystemStatusSnapshots: false,
                         muteAudio: true,
                         maxFailedAttempts: 5,
-                        attemptTimeoutSeconds: 120.0,
                         reauthTimeoutSeconds: 2700.0,
                         eventLogURL: graceLogURL
                     ),
@@ -3663,7 +3448,6 @@ private struct UnlockGateVerificationRunner {
                 let thresholdOrderOK = UnlockDistancePreset.close.minFaceSpanRatio > UnlockDistancePreset.normal.minFaceSpanRatio
                     && UnlockDistancePreset.normal.minFaceSpanRatio > UnlockDistancePreset.any.minFaceSpanRatio
                     && UnlockDistancePreset.any.minFaceSpanRatio == 0.0
-                    && UnlockDistancePreset.normal.absenceExitFaceSpanRatio < UnlockDistancePreset.normal.minFaceSpanRatio
 
                 check(
                     "T27 UnlockDistancePreset Settings Compatibility & FaceProximityGeometry Invariance",
@@ -3675,65 +3459,6 @@ private struct UnlockGateVerificationRunner {
                         && spansInvariant
                         && thresholdOrderOK,
                     "default=\(defaultSettings.unlockDistance) legacy=\(String(describing: legacyDecoded?.unlockDistance)) corrupt=\(String(describing: corruptDecoded?.unlockDistance)) closeRT=\(String(describing: closeRT?.unlockDistance)) anyRT=\(String(describing: anyRT?.unlockDistance)) spans=(\(span720),\(span1080),\(span480),\(spanPortrait)) enroll=\(enrollSpan720)"
-                )
-            }
-
-            // ---------------------------------------------------------------------
-            // T28: FaceProximityHysteresis + LockScreenUnlockGate Boundary & Passerby Immunity
-            // ---------------------------------------------------------------------
-            do {
-                var hyst = FaceProximityHysteresis(preset: .normal) // enter=0.22, exit=0.187
-                var gate = LockScreenUnlockGate(absenceThresholdSeconds: 1.5)
-                _ = gate.beginCycle(lockTime: 100.0, entryMode: .strictObservation)
-
-                // 1. User seated at Mac (span=0.30 >= 0.22) -> present.
-                let seatedPresent = hyst.evaluate(maxFaceSpanRatio: 0.30)
-                _ = gate.ingestObservationFrame(facePresent: seatedPresent, timestamp: 100.2)
-
-                // 2. User leans back slightly into hysteresis band (0.20, between 0.187 and 0.22) for 2.0 s:
-                //    MUST stay latched as present so minor posture wobble never triggers absence -> arrival!
-                var stayedPresentDuringWobble = true
-                for step in 1...20 {
-                    let p = hyst.evaluate(maxFaceSpanRatio: 0.20)
-                    stayedPresentDuringWobble = stayedPresentDuringWobble && p
-                    let t = gate.ingestObservationFrame(facePresent: p, timestamp: 100.2 + Double(step) * 0.1)
-                    if case .opened = t { stayedPresentDuringWobble = false }
-                }
-                let stillObservingAfterWobble = gate.isObserving && !gate.isAbsenceSatisfied
-
-                // 3. User steps back ~1 m (span=0.16 < 0.187) -> drops out of presence and completes 1.5 s absence!
-                var absenceSatisfied = false
-                for step in 0...18 {
-                    let p = hyst.evaluate(maxFaceSpanRatio: 0.16)
-                    let t = gate.ingestObservationFrame(facePresent: p, timestamp: 103.0 + Double(step) * 0.1)
-                    if case .absenceWindowSatisfied = t {
-                        absenceSatisfied = true
-                    }
-                }
-
-                // 4. Passerby walks past at ~1 m (span=0.19 < 0.22 enter threshold) -> MUST NOT open gate!
-                let passerbyPresent = hyst.evaluate(maxFaceSpanRatio: 0.19)
-                let passerbyTransition = gate.ingestObservationFrame(facePresent: passerbyPresent, timestamp: 106.0)
-                let passerbyBlocked = !passerbyPresent && !gate.isAllowed && passerbyTransition == .unchanged
-
-                // 5. Owner sits back down (span=0.29 >= 0.22) -> opens gate cleanly via Trigger A!
-                let ownerPresent = hyst.evaluate(maxFaceSpanRatio: 0.29)
-                let ownerTransition = gate.ingestObservationFrame(facePresent: ownerPresent, timestamp: 107.0)
-                var openedOnOwnerReturn = false
-                if case .opened(.arrivalAfterAbsence) = ownerTransition {
-                    openedOnOwnerReturn = true
-                }
-
-                check(
-                    "T28 FaceProximityHysteresis + LockScreenUnlockGate Boundary Wobble & Passerby Immunity",
-                    seatedPresent
-                        && stayedPresentDuringWobble
-                        && stillObservingAfterWobble
-                        && absenceSatisfied
-                        && passerbyBlocked
-                        && ownerPresent
-                        && openedOnOwnerReturn,
-                    "seated=\(seatedPresent) wobbleOK=\(stayedPresentDuringWobble) stillObs=\(stillObservingAfterWobble) absOK=\(absenceSatisfied) passerbyBlocked=\(passerbyBlocked) ownerOpened=\(openedOnOwnerReturn)"
                 )
             }
 

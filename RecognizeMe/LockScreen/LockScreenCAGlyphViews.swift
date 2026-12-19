@@ -1021,7 +1021,7 @@ final class BiometricGlyphStageNSView: NSView {
             startLiveTimer()
 
         case .fingerprintOnly:
-            // Terminal Touch ID fingerprint only (after max face failures, idle timeout, or unavailable Face ID).
+            // Terminal Touch ID fingerprint only (after max face failures, reauthentication timeout, or unavailable Face ID).
             let crossfadeDur = BiometricCarouselTiming.faceToFingerprintDuration
             if previousMode == .hidden || faceSlotContainer.opacity <= 0.01 {
                 fingerprintOnlyTransitionElapsed = crossfadeDur

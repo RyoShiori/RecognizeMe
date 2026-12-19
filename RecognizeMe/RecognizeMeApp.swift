@@ -68,7 +68,6 @@ private nonisolated struct AgentLaunchOptions: Sendable {
     var spaceLevel: Int32 = LockScreenSpaceManager.defaultAbsoluteLevel
     var badgeText: String? = nil
     var maxFailedAttemptsOverride: Int? = nil
-    var attemptTimeoutOverride: TimeInterval? = nil
     var reauthTimeoutOverride: TimeInterval? = nil
     var muteAudio: Bool? = nil
 
@@ -155,11 +154,6 @@ private nonisolated struct AgentLaunchOptions: Sendable {
             case "--max-failures":
                 if i + 1 < args.count, let val = Int(args[i + 1]), val >= 1 {
                     opts.maxFailedAttemptsOverride = val
-                    i += 1
-                }
-            case "--attempt-timeout":
-                if i + 1 < args.count, let val = TimeInterval(args[i + 1]), val > 0.5 {
-                    opts.attemptTimeoutOverride = val
                     i += 1
                 }
             case "--reauth-timeout":
@@ -276,7 +270,6 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             diagnosticBadgeText: options.badgeText,
             muteAudio: options.muteAudio,
             maxFailedAttempts: options.maxFailedAttemptsOverride ?? persistedSettings.maxFailedAttempts,
-            attemptTimeoutSeconds: options.attemptTimeoutOverride ?? persistedSettings.idleTimeoutSeconds,
             reauthTimeoutSeconds: options.reauthTimeoutOverride ?? persistedSettings.reauthTimeoutSeconds
         )
         let unlockAgent = LockScreenUnlockAgent(

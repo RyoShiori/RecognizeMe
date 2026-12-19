@@ -125,12 +125,6 @@ nonisolated enum UnlockDistancePreset: String, Codable, Equatable, Hashable, Sen
         case .any: return 0.0
         }
     }
-
-    /// Hysteresis exit threshold for `LockScreenUnlockGate` absence tracking (85% of enter threshold).
-    /// Prevents tiny bounding-box jitter right at the boundary from falsely triggering absence -> arrival.
-    var absenceExitFaceSpanRatio: Double {
-        minFaceSpanRatio * 0.85
-    }
 }
 
 /// Single-pass physical measurement of a Vision normalized face bounding box.
@@ -225,8 +219,8 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     var schemaVersion: Int = 1
     /// Master enable/disable switch for the lock-screen recognition agent.
     var agentEnabled: Bool = true
-    /// Prevents instant self-unlock after manual lock by requiring either absence->arrival (>= 1.5 s)
-    /// or explicit key/click intent before releasing unlock (default `true`).
+    /// Prevents instant self-unlock after manual lock by holding zero-camera standby until either
+    /// ALS confirms departure -> return or explicit user input wakes the camera (default `true`).
     var delayUnlockAfterLock: Bool = true
     /// Minimum lock-screen face proximity preset (`close` / `normal` / `any`, default `.normal`).
     var unlockDistance: UnlockDistancePreset = .normal
@@ -237,8 +231,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     /// Master switch for dynamic observation template evolution (`false` = neither confirmation nor
     /// donation path writes, and no per-attempt RAM update window is opened).
     var templateEvolutionEnabled: Bool = true
-    /// Safety idle timeout on unattended awake lock screen in seconds (`30...600`, default `120`).
-    var idleTimeoutSeconds: TimeInterval = 120.0
     /// Optional reauthentication timeout in seconds since the last manual Touch ID / password unlock
     /// (`0` = disabled by default; presets `900`, `1800`, `2700` [45 min], `3600`, `14400`).
     /// Face unlocks never reset this timer; once elapsed, Touch ID or login password is required again.
@@ -262,7 +254,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         edgeLightEnabled: Bool = true,
         maxFailedAttempts: Int = 5,
         templateEvolutionEnabled: Bool = true,
-        idleTimeoutSeconds: TimeInterval = 120.0,
         reauthTimeoutSeconds: TimeInterval = 0.0,
         receivePrereleaseUpdates: Bool = false,
         lastSeenAppVersion: String? = nil,
@@ -275,7 +266,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         self.edgeLightEnabled = edgeLightEnabled
         self.maxFailedAttempts = maxFailedAttempts
         self.templateEvolutionEnabled = templateEvolutionEnabled
-        self.idleTimeoutSeconds = idleTimeoutSeconds
         self.reauthTimeoutSeconds = reauthTimeoutSeconds
         self.receivePrereleaseUpdates = receivePrereleaseUpdates
         self.lastSeenAppVersion = lastSeenAppVersion
@@ -284,7 +274,7 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, agentEnabled, delayUnlockAfterLock, unlockDistance, edgeLightEnabled, maxFailedAttempts
-        case templateEvolutionEnabled, idleTimeoutSeconds
+        case templateEvolutionEnabled
         case reauthTimeoutSeconds, receivePrereleaseUpdates, lastSeenAppVersion, updatedAtISO8601
     }
 
@@ -302,7 +292,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
         edgeLightEnabled = try c.decodeIfPresent(Bool.self, forKey: .edgeLightEnabled) ?? true
         maxFailedAttempts = try c.decodeIfPresent(Int.self, forKey: .maxFailedAttempts) ?? 5
         templateEvolutionEnabled = try c.decodeIfPresent(Bool.self, forKey: .templateEvolutionEnabled) ?? true
-        idleTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idleTimeoutSeconds) ?? 120.0
         reauthTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .reauthTimeoutSeconds) ?? 0.0
         // Fault-tolerant decode: an invalid value type (e.g. `"true"` or `1`) falls back to `false`
         // without invalidating the rest of the user's persisted settings.
@@ -314,7 +303,6 @@ nonisolated struct RecognizeMeSettings: Codable, Equatable, Sendable {
     mutating func sanitize() {
         schemaVersion = 1
         maxFailedAttempts = max(1, min(10, maxFailedAttempts))
-        idleTimeoutSeconds = max(30.0, min(600.0, idleTimeoutSeconds))
         if !reauthTimeoutSeconds.isFinite || reauthTimeoutSeconds <= 0.0 {
             reauthTimeoutSeconds = 0.0
         } else {

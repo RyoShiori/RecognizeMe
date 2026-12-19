@@ -5,7 +5,7 @@
 //
 //  Covers all tasks in `presence-sensing-neon-task-2026-12-16.md`:
 //    P1 (Task 1): Live hardware CIE XYZ (fields 7-9) readability, EnableSecureEventInput, fallback safety
-//    P2 (Tasks 2-3): 8-condition multi-rep scene discrimination & aligned numeric raw JSONL log export
+//    P2 (Tasks 2-3): Permissive multi-rep scene response & aligned numeric raw JSONL log export
 //    P3 (Task 4): End-to-end LockScreenUnlockAgent ALS integration (zero-camera standby, continuous
 //                 availability past legacy idle timeout, departure shutoff + failure-counter preservation,
 //                 keyboard/click/trackpad wake + Spacebar cleanup, Edge Light isolation, legacy fallback)
@@ -243,6 +243,16 @@ private nonisolated final class ScriptedSessionBox: @unchecked Sendable {
     }
 }
 
+private nonisolated final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+    init(_ value: Bool) { self.value = value }
+    var current: Bool {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
 private nonisolated final class MockFocusChecker: PasswordFocusChecking, @unchecked Sendable {
     func permitsLockScreenControl() -> Bool { true }
     func isSessionLocked() -> Bool { true }
@@ -350,13 +360,20 @@ private nonisolated final class StubLiveAntiSpoofProvider: AntiSpoofingModelProv
 private nonisolated final class ScriptedAuthSession: LockScreenAuthenticationSessionRunning, @unchecked Sendable {
     private let inner: AuthenticationSession
     private let observation: VNFaceObservation?
+    private let presentProvider: (@Sendable () -> Bool)?
     private let lock = NSLock()
     private var _presentFace: Bool
 
-    init(inner: AuthenticationSession, observation: VNFaceObservation?, initiallyPresent: Bool = true) {
+    init(
+        inner: AuthenticationSession,
+        observation: VNFaceObservation?,
+        initiallyPresent: Bool = true,
+        presentProvider: (@Sendable () -> Bool)? = nil
+    ) {
         self.inner = inner
         self.observation = observation
         self._presentFace = initiallyPresent
+        self.presentProvider = presentProvider
     }
 
     func setPresentFace(_ present: Bool) { lock.withLock { _presentFace = present } }
@@ -369,7 +386,7 @@ private nonisolated final class ScriptedAuthSession: LockScreenAuthenticationSes
 
     @discardableResult
     func submitLiveFrame(_ image: CGImage, timestamp: TimeInterval, cameraSource: CameraSourceKind) async -> DualVerdictResult? {
-        let present = lock.withLock { _presentFace }
+        let present = presentProvider?() ?? lock.withLock { _presentFace }
         if !present {
             return nil
         }
@@ -440,6 +457,19 @@ private nonisolated struct SceneLogRecord: Codable, Sendable {
     let stateMachineEvent: String
 }
 
+private nonisolated struct GuidedCaptureRow: Decodable, Sendable {
+    let elapsedMs: Double
+    let resolvedLux: Double
+    let levelLux: Int64
+    let cieY: Double?
+    let cieX: Double?
+    let cieZ: Double?
+    let cctKelvin: Double?
+    let serviceClass: String?
+    let clientType: String?
+    let isBuiltIn: Bool?
+}
+
 private nonisolated func shortState(_ state: ALSPresenceState) -> String {
     switch state {
     case .inactive: return "inactive"
@@ -460,8 +490,6 @@ private nonisolated func shortEvent(_ event: ALSPresenceEvent) -> String {
         return inter.map { String(format: "sit_down_confirmed(interrupted=%.2fs)", $0) } ?? "sit_down_confirmed"
     case .sustainedPresence: return "sustained_presence"
     case .departureConfirmed: return "departure_confirmed"
-    case .passByRejected: return "pass_by_rejected"
-    case .ambientLightingReanchored(let k, _, _): return "ambient_reanchored(\(k.rawValue))"
     case .degradedToUncertain(let r): return "degraded_uncertain(\(r))"
     case .degradedToUnavailable(let r): return "degraded_unavailable(\(r))"
     }
@@ -586,7 +614,7 @@ private final class ALSPresenceVerifier {
     // MARK: - P2: Tasks 2 & 3 Multi-Rep Scene Discrimination & Raw Log Generation
 
     private func runSuiteP2SceneDiscrimination(exportLogsDir: String?) {
-        print("\n--- P2: Multi-Rep Scene Discrimination (Sit/Use/Leave/PassBy/Light/Curtain/Drift/Uncertain) ---")
+        print("\n--- P2: Multi-Rep Permissive Scene Response (Sit/Use/Leave/PassBy/Light/Curtain/Replay) ---")
 
         var rng = SplitMix64(state: 0x20261217A1500001)
         var allRecords: [SceneLogRecord] = []
@@ -767,10 +795,9 @@ private final class ALSPresenceVerifier {
             if gotLeave { darkLeaveConfirmed += 1 }
         }
 
-        // 3. Pass-By (5 reps: 0.3 s, 0.5 s, 0.7 s, 1.0 s, 1.2 s shadow pulses) -> MUST have 0 false sit-downs!
-        let passDurations = [0.30, 0.50, 0.70, 1.00, 1.20]
-        var passFalseTriggers = 0
-        var passRejectedCount = 0
+        // 3. Pass-By (5 reps: 0.5 s, 0.7 s, 1.0 s, 1.2 s, 2.0 s shadow pulses) -> permissive ALS wakes camera!
+        let passDurations = [0.50, 0.70, 1.00, 1.20, 2.00]
+        var passWokeCount = 0
         for (idx, dur) in passDurations.enumerated() {
             var sm = ALSPresenceStateMachine()
             var t = 0.0
@@ -781,7 +808,7 @@ private final class ALSPresenceVerifier {
                 t += dt
                 _ = sm.ingest(reading: sampleWithNoise(t: t, baseY: base, xRatio: 1.036, zRatio: 0.730, cct: 4620), timestamp: t)
             }
-            var rejected = false
+            var woke = false
             let totalSteps = Int(((dur + 1.0) / dt).rounded())
             for step in 1...totalSteps {
                 t += dt
@@ -795,19 +822,17 @@ private final class ALSPresenceVerifier {
                 }
                 let r = sampleWithNoise(t: t, baseY: base * (1.0 - dropFrac), xRatio: 1.036, zRatio: 0.730, cct: 4620)
                 let ev = sm.ingest(reading: r, timestamp: t)
-                if case .sitDownConfirmed = ev { passFalseTriggers += 1 }
-                if case .passByRejected = ev { rejected = true }
+                if case .sitDownConfirmed = ev { woke = true }
                 appendLog(trialID: "pass_by_\(idx + 1)", label: "pass_by", t: t, r: r, hidActive: false, sm: sm, ev: ev)
             }
-            if rejected { passRejectedCount += 1 }
+            if woke { passWokeCount += 1 }
         }
 
-        // 4. Light ON & Light OFF (4 reps each) -> MUST have 0 false sit-downs and re-anchor baseline!
+        // 4. Light ON & Light OFF (4 reps each) -> permissive ALS treats obvious change as presence!
         let lightOnCases: [(base: Double, target: Double)] = [
             (2.0, 320.0), (40.0, 420.0), (180.0, 520.0), (300.0, 460.0),
         ]
-        var lightOnFalseTriggers = 0
-        var lightOnReanchored = 0
+        var lightOnWoke = 0
         for (idx, c) in lightOnCases.enumerated() {
             var sm = ALSPresenceStateMachine()
             var t = 0.0
@@ -816,24 +841,22 @@ private final class ALSPresenceVerifier {
                 t += dt
                 _ = sm.ingest(reading: sampleWithNoise(t: t, baseY: c.base, xRatio: 1.03, zRatio: 0.73, cct: 4600), timestamp: t)
             }
-            var reanchored = false
+            var woke = false
             for step in 1...18 {
                 t += dt
                 let curY = (step == 1) ? (c.base + 0.85 * (c.target - c.base)) : c.target
                 let r = sampleWithNoise(t: t, baseY: curY, xRatio: 1.08, zRatio: 0.62, cct: 3500)
                 let ev = sm.ingest(reading: r, timestamp: t)
-                if case .sitDownConfirmed = ev { lightOnFalseTriggers += 1 }
-                if case .ambientLightingReanchored = ev { reanchored = true }
+                if case .sitDownConfirmed = ev { woke = true }
                 appendLog(trialID: "light_on_\(idx + 1)", label: "light_on", t: t, r: r, hidActive: false, sm: sm, ev: ev)
             }
-            if reanchored { lightOnReanchored += 1 }
+            if woke { lightOnWoke += 1 }
         }
 
         let lightOffCases: [(base: Double, target: Double)] = [
             (420.0, 12.0), (350.0, 2.0), (260.0, 90.0), (450.0, 260.0),
         ]
-        var lightOffFalseTriggers = 0
-        var lightOffReanchored = 0
+        var lightOffWoke = 0
         for (idx, c) in lightOffCases.enumerated() {
             var sm = ALSPresenceStateMachine()
             var t = 0.0
@@ -842,23 +865,20 @@ private final class ALSPresenceVerifier {
                 t += dt
                 _ = sm.ingest(reading: sampleWithNoise(t: t, baseY: c.base, xRatio: 1.08, zRatio: 0.62, cct: 3500), timestamp: t)
             }
-            var reanchored = false
+            var woke = false
             for step in 1...18 {
                 t += dt
-                // Electronic wall switch collapses >= 90% within 1 frame (100 ms) into dead-flat plateau.
                 let curY = (step == 1) ? (c.base + 0.92 * (c.target - c.base)) : c.target
                 let r = makeXYZReading(lux: curY, xRatio: 0.98, zRatio: 0.85, cct: 5200)
                 let ev = sm.ingest(reading: r, timestamp: t)
-                if case .sitDownConfirmed = ev { lightOffFalseTriggers += 1 }
-                if case .ambientLightingReanchored = ev { reanchored = true }
+                if case .sitDownConfirmed = ev { woke = true }
                 appendLog(trialID: "light_off_\(idx + 1)", label: "light_off", t: t, r: r, hidActive: false, sm: sm, ev: ev)
             }
-            if reanchored { lightOffReanchored += 1 }
+            if woke { lightOffWoke += 1 }
         }
 
-        // 5. Curtain Open & Curtain Close (3 reps each, 1.8-2.6 s smooth ramps) -> MUST have 0 false sit-downs!
-        var curtainFalseTriggers = 0
-        var curtainReanchored = 0
+        // 5. Curtain Open & Curtain Close (3 reps each, 1.5-2.4 s smooth ramps) -> permissive ALS treats as presence!
+        var curtainWoke = 0
         let curtainCases: [(id: String, label: String, base: Double, target: Double, rampSec: Double)] = [
             ("curtain_open_1", "curtain_open", 120.0, 480.0, 1.8),
             ("curtain_open_2", "curtain_open", 200.0, 620.0, 2.2),
@@ -875,7 +895,7 @@ private final class ALSPresenceVerifier {
                 t += dt
                 _ = sm.ingest(reading: makeXYZReading(lux: c.base, xRatio: 0.98, zRatio: 0.95, cct: 5800), timestamp: t)
             }
-            var reanchored = false
+            var woke = false
             let steps = Int(((c.rampSec + 1.2) / dt).rounded())
             for step in 1...steps {
                 t += dt
@@ -883,14 +903,13 @@ private final class ALSPresenceVerifier {
                 let curY = c.base + (c.target - c.base) * frac
                 let r = makeXYZReading(lux: curY, xRatio: 1.00, zRatio: 0.92, cct: 5600)
                 let ev = sm.ingest(reading: r, timestamp: t)
-                if case .sitDownConfirmed = ev { curtainFalseTriggers += 1 }
-                if case .ambientLightingReanchored = ev { reanchored = true }
+                if case .sitDownConfirmed = ev { woke = true }
                 appendLog(trialID: c.id, label: c.label, t: t, r: r, hidActive: false, sm: sm, ev: ev)
             }
-            if reanchored { curtainReanchored += 1 }
+            if woke { curtainWoke += 1 }
         }
 
-        // 6. Interruption -> Resumption detection (suspected person-swap gap tracking) + Erratic strobe `.uncertain` fallback
+        // 6. Interruption -> Resumption detection (suspected person-swap gap tracking)
         var swapSM = ALSPresenceStateMachine()
         var ts = 0.0
         swapSM.beginCycle(timestamp: ts, initialReading: makeXYZReading(lux: 400.0), entryMode: .strictObservation, userPresentAtLockOnset: false)
@@ -903,21 +922,6 @@ private final class ALSPresenceVerifier {
             ts += dt
             if case .sitDownConfirmed(_, _, _, _, let gap) = swapSM.ingest(reading: makeXYZReading(lux: 325.0), timestamp: ts) {
                 detectedInterruptionGap = gap
-            }
-        }
-
-        // Erratic strobe lamp -> degrades to `.uncertain`
-        var erraticSM = ALSPresenceStateMachine()
-        var te = 0.0
-        erraticSM.beginCycle(timestamp: te, initialReading: makeXYZReading(lux: 100.0), entryMode: .strictObservation, userPresentAtLockOnset: false)
-        var enteredUncertain = false
-        for burst in 0..<8 {
-            let level = (burst % 2 == 0) ? 500.0 : 50.0
-            for _ in 0..<12 {
-                te += dt
-                if case .degradedToUncertain = erraticSM.ingest(reading: makeXYZReading(lux: level), timestamp: te) {
-                    enteredUncertain = true
-                }
             }
         }
 
@@ -946,21 +950,120 @@ private final class ALSPresenceVerifier {
                    litSitConfirmed, avgSitMs, litUseSpuriousLeaves, litLeaveConfirmed, avgLeaveMs, darkSitConfirmed, darkLeaveConfirmed)
         )
         check(
-            "P2b Pass-By Rejection (0.3 s - 1.2 s Shadows -> 0 False Opens)",
-            passFalseTriggers == 0 && passRejectedCount == 5,
-            "falseOpens=\(passFalseTriggers) rejected=\(passRejectedCount)/5"
+            "P2b Pass-By Shadows Wake Camera (Permissive, 0.5–2.0 s)",
+            passWokeCount == 5,
+            "woke=\(passWokeCount)/5"
         )
         check(
-            "P2c Light ON/OFF & Curtain Open/Close Discrimination (0 False Opens)",
-            lightOnFalseTriggers == 0 && lightOnReanchored == 4
-                && lightOffFalseTriggers == 0 && lightOffReanchored == 4
-                && curtainFalseTriggers == 0 && curtainReanchored == 6,
-            "lightOn=(false:\(lightOnFalseTriggers),reanch:\(lightOnReanchored)/4) lightOff=(false:\(lightOffFalseTriggers),reanch:\(lightOffReanchored)/4) curtain=(false:\(curtainFalseTriggers),reanch:\(curtainReanchored)/6)"
+            "P2c Light ON/OFF & Curtain Open/Close Treated As Presence (Permissive)",
+            lightOnWoke == 4 && lightOffWoke == 4 && curtainWoke == 6,
+            "lightOn=\(lightOnWoke)/4 lightOff=\(lightOffWoke)/4 curtain=\(curtainWoke)/6"
         )
         check(
-            "P2d Presence Interruption->Resumption Detection & Erratic Signal Uncertain Fallback",
-            (detectedInterruptionGap ?? 0.0) >= 14.0 && swapSM.presenceResumptionCount == 1 && enteredUncertain && !erraticSM.isConfidentMode,
-            "interruptionGap=\(detectedInterruptionGap.map { String(format: "%.2fs", $0) } ?? "nil") resumptions=\(swapSM.presenceResumptionCount) uncertainFallback=\(enteredUncertain)"
+            "P2d Presence Interruption->Resumption Detection",
+            (detectedInterruptionGap ?? 0.0) >= 14.0 && swapSM.presenceResumptionCount == 1,
+            "interruptionGap=\(detectedInterruptionGap.map { String(format: "%.2fs", $0) } ?? "nil") resumptions=\(swapSM.presenceResumptionCount)"
+        )
+
+        // 7. Real Hardware Guided Capture Replay (AppleSPUVD6286 @550 lx, 2026-12-19, permissive)
+        let captureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("docs/als-presence-experiment/logs/real_guided_capture_2026-12-19.jsonl")
+
+        var captureSamples: [(t: Double, reading: ALSReading)] = []
+        if let rawText = try? String(contentsOf: captureURL, encoding: .utf8) {
+            let dec = JSONDecoder()
+            for line in rawText.split(whereSeparator: \.isNewline) {
+                guard let data = line.data(using: .utf8),
+                      let row = try? dec.decode(GuidedCaptureRow.self, from: data) else {
+                    continue
+                }
+                let t = row.elapsedMs / 1000.0
+                let reading = ALSReading(
+                    lux: row.resolvedLux,
+                    levelLux: row.levelLux,
+                    cieYLux: row.cieY ?? row.resolvedLux,
+                    timestampTicks: UInt64(max(0.0, t) * 24_000_000.0),
+                    serviceClass: row.serviceClass ?? "AppleSPUVD6286",
+                    clientTypeName: row.clientType ?? "RateControlled",
+                    isBuiltIn: row.isBuiltIn ?? true,
+                    cieX: row.cieX,
+                    cieZ: row.cieZ,
+                    colorTemperatureKelvin: row.cctKelvin
+                )
+                captureSamples.append((t: t, reading: reading))
+            }
+        }
+
+        struct ReplaySegmentOutcome {
+            var sitTimes: [Double] = []
+            var postLockDepTimes: [Double] = []
+            var depTimes: [Double] = []
+            var totalEvents: Int = 0
+        }
+
+        func replayCaptureSegment(
+            startT: Double,
+            endT: Double,
+            userPresentAtLockOnset: Bool,
+            config: ALSPresenceConfiguration = ALSPresenceConfiguration()
+        ) -> ReplaySegmentOutcome {
+            var out = ReplaySegmentOutcome()
+            let slice = captureSamples.filter { $0.t >= startT && $0.t <= endT }
+            guard let first = slice.first else { return out }
+            var sm = ALSPresenceStateMachine(configuration: config)
+            sm.beginCycle(
+                timestamp: first.t,
+                initialReading: first.reading,
+                entryMode: .strictObservation,
+                userPresentAtLockOnset: userPresentAtLockOnset
+            )
+            for sample in slice.dropFirst() {
+                let ev = sm.ingest(reading: sample.reading, timestamp: sample.t, recentHIDActivity: false)
+                switch ev {
+                case .sitDownConfirmed:
+                    out.sitTimes.append(sample.t)
+                    out.totalEvents += 1
+                case .postLockDepartureConfirmed:
+                    out.postLockDepTimes.append(sample.t)
+                    out.totalEvents += 1
+                case .departureConfirmed:
+                    out.depTimes.append(sample.t)
+                    out.totalEvents += 1
+                case .degradedToUncertain, .degradedToUnavailable:
+                    out.totalEvents += 1
+                case .none, .sustainedPresence:
+                    break
+                }
+            }
+            return out
+        }
+
+        func fmtTimes(_ times: [Double]) -> String {
+            if times.isEmpty { return "[]" }
+            return "[" + times.map { String(format: "%.2fs", $0) }.joined(separator: ",") + "]"
+        }
+
+        let segA = replayCaptureSegment(startT: 24.0, endT: 100.0, userPresentAtLockOnset: false)
+        let segB = replayCaptureSegment(startT: 116.0, endT: 200.0, userPresentAtLockOnset: true)
+        let segC = replayCaptureSegment(startT: 176.0, endT: 232.0, userPresentAtLockOnset: false)
+        let segD = replayCaptureSegment(startT: 176.0, endT: 316.0, userPresentAtLockOnset: false)
+
+        let p2eLoaded = !captureSamples.isEmpty
+        let segAOK = segA.sitTimes.contains(where: { $0 >= 64.0 && $0 <= 82.0 })
+            && !segA.sitTimes.contains(where: { $0 < 64.0 })
+        let segBAllEvents = segB.postLockDepTimes + segB.depTimes + segB.sitTimes
+        let segBOK = segBAllEvents.contains(where: { $0 >= 161.0 && $0 <= 190.0 })
+        let segCOK = segC.sitTimes.isEmpty
+        let segDOK = segD.sitTimes.contains(where: { $0 >= 240.0 && $0 <= 316.0 })
+            && !segD.sitTimes.contains(where: { $0 < 232.0 })
+
+        check(
+            "P2e Real Hardware Guided Capture Replay (AppleSPUVD6286 @550 lx, permissive)",
+            p2eLoaded && segAOK && segBOK && segCOK && segDOK,
+            "samples=\(captureSamples.count) A(sit=\(fmtTimes(segA.sitTimes)),dep=\(fmtTimes(segA.depTimes))) B(postLockDep=\(fmtTimes(segB.postLockDepTimes)),dep=\(fmtTimes(segB.depTimes)),sit=\(fmtTimes(segB.sitTimes))) C(sit=\(fmtTimes(segC.sitTimes)),dep=\(fmtTimes(segC.depTimes))) D(sit=\(fmtTimes(segD.sitTimes)),dep=\(fmtTimes(segD.depTimes)))"
         )
     }
 
@@ -1002,13 +1105,13 @@ private final class ALSPresenceVerifier {
             vecProvider: StubFacePrintProvider,
             sessionBox: ScriptedSessionBox,
             enableALS: Bool = true,
-            attemptTimeoutSeconds: TimeInterval = 0.60,
             alsAbsenceSec: TimeInterval = 0.30,
             alsSitDwellSec: TimeInterval = 0.25,
             alsLeaveDwellSec: TimeInterval = 0.30,
-            noFaceParkSec: TimeInterval = 0.50,
+            interactionWindowSec: TimeInterval = 0.50,
             maxFailedAttempts: Int = 5,
-            delayUnlockAfterLock: Bool = true
+            delayUnlockAfterLock: Bool = true,
+            facePresentFlag: (@Sendable () -> Bool)? = nil
         ) async throws -> (agent: LockScreenUnlockAgent, monitor: LockScreenSessionMonitor, logURL: URL, adjudicator: UnlockAdjudicator) {
             let sub = tmpRoot.appendingPathComponent(tag, isDirectory: true)
             try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
@@ -1072,7 +1175,7 @@ private final class ALSPresenceVerifier {
             )
             var alsCfg = ALSPresenceConfiguration()
             alsCfg.absenceThresholdSeconds = alsAbsenceSec
-            alsCfg.sitConfirmDwellSeconds = alsSitDwellSec
+            alsCfg.changeConfirmDwellSeconds = alsSitDwellSec
             alsCfg.leaveConfirmDwellSeconds = alsLeaveDwellSec
             let logURL = sub.appendingPathComponent("events.jsonl")
             let cfg = LockScreenUnlockAgentConfiguration(
@@ -1081,14 +1184,13 @@ private final class ALSPresenceVerifier {
                 publishSystemStatusSnapshots: false,
                 muteAudio: true,
                 maxFailedAttempts: maxFailedAttempts,
-                attemptTimeoutSeconds: attemptTimeoutSeconds,
                 reauthTimeoutSeconds: 0.0,
                 failureShakeDurationSeconds: 0.08,
                 lockAppearSettleSeconds: 0.01,
                 absenceThresholdSeconds: alsAbsenceSec,
                 enableALSPresenceSensing: enableALS,
                 alsPollIntervalSeconds: 0.05,
-                alsNoFaceCameraParkSeconds: noFaceParkSec,
+                interactionVerificationWindowSeconds: interactionWindowSec,
                 alsPresenceConfiguration: alsCfg,
                 eventLogURL: logURL
             )
@@ -1126,7 +1228,12 @@ private final class ALSPresenceVerifier {
                         minFaceSpanRatio: minSpan,
                         minDetectionConfidence: FaceProximityGeometry.defaultMinDetectionConfidence
                     )
-                    return ScriptedAuthSession(inner: inner, observation: nil)
+                    return ScriptedAuthSession(
+                        inner: inner,
+                        observation: nil,
+                        initiallyPresent: facePresentFlag?() ?? true,
+                        presentProvider: facePresentFlag
+                    )
                 }
             )
             return (agent, monitor, logURL, adj)
@@ -1134,7 +1241,7 @@ private final class ALSPresenceVerifier {
 
         // -----------------------------------------------------------------
         // P3a: Zero-camera standby -> walk-away -> pass-by -> light switch ->
-        //      survives past legacy idleTimeoutSeconds -> return & unlock!
+        //      continuous ALS availability (> 1 s standby) -> return & unlock!
         // -----------------------------------------------------------------
         do {
             let als = ScriptedALSReader(initialReading: makeXYZReading(lux: 340.0))
@@ -1153,8 +1260,7 @@ private final class ALSPresenceVerifier {
                 poster: poster,
                 vecProvider: vec,
                 sessionBox: box,
-                enableALS: true,
-                attemptTimeoutSeconds: 0.50 // Short legacy timeout to prove ALS never yields to idle timeout!
+                enableALS: true
             )
             defer {
                 fix.agent.stop()
@@ -1178,22 +1284,45 @@ private final class ALSPresenceVerifier {
             try? await Task.sleep(for: .milliseconds(550))
             let camStillOffAfterDeparture = (!cam.isRunning && cam.startCount == 0)
 
-            // 3. Pass-by pulse (420 -> 330 for 0.15 s -> back to 420) + Light ON (420 -> 700) + wait 0.70 s (> 0.50 s legacy timeout!)
-            als.setReading(makeXYZReading(lux: 330.0))
-            try? await Task.sleep(for: .milliseconds(150))
-            als.setReading(makeXYZReading(lux: 420.0))
-            try? await Task.sleep(for: .milliseconds(200))
-            als.setReading(makeXYZReading(lux: 700.0))
-            try? await Task.sleep(for: .milliseconds(950))
+            // 3. Keep 420 lx stable for 1.55 s (clears 1.5 s recentHID + 0.3 s absence and exceeds 0.50 s legacy timeout) -> must remain in zero-camera standby!
+            try? await Task.sleep(for: .milliseconds(1550))
             let survivedPastLegacyTimeout = (fix.agent.phase == .sensingPresence && !cam.isRunning && cam.startCount == 0)
 
-            // 4. User finally returns & sits down (700 -> 560 lx, -20%) -> ALS wakes camera -> unlocks!
+            // 4. Pass-by pulse (420 -> 330 for 0.50 s -> back to 420): permissive ALS wakes camera, then parks with no face.
+            als.setReading(makeXYZReading(lux: 330.0))
+            try? await Task.sleep(for: .milliseconds(500))
+            als.setReading(makeXYZReading(lux: 420.0))
+            for _ in 0..<80 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let passByWoke = (cam.isRunning && cam.startCount == 1)
+            for _ in 0..<160 {
+                if fix.agent.phase == .sensingPresence && !cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let passByParked = (fix.agent.phase == .sensingPresence && !cam.isRunning)
+
+            // 5. Light ON (420 -> 700 lx): permissive ALS wakes camera, then no-face verification window parks & re-anchors to 700 lx.
+            als.setReading(makeXYZReading(lux: 700.0))
+            for _ in 0..<80 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let lightWoke = (cam.isRunning && cam.startCount == 2)
+            for _ in 0..<160 {
+                if fix.agent.phase == .sensingPresence && !cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let lightParked = (fix.agent.phase == .sensingPresence && !cam.isRunning)
+
+            // 6. User finally returns & sits down (700 -> 560 lx, -20%) -> ALS wakes camera -> unlocks!
             als.setReading(makeXYZReading(lux: 560.0))
             for _ in 0..<100 {
                 if cam.isRunning { break }
                 try? await Task.sleep(for: .milliseconds(25))
             }
-            let camWokeOnSitDown = cam.isRunning && cam.startCount == 1
+            let camWokeOnSitDown = cam.isRunning && cam.startCount == 3
             for idx in 0..<40 {
                 if poster.submittedPassword != nil { break }
                 _ = cam.emitFrame(dummyFrame, index: idx)
@@ -1205,17 +1334,23 @@ private final class ALSPresenceVerifier {
             let logText = (try? String(contentsOf: fix.logURL, encoding: .utf8)) ?? ""
             let noIdleTimeoutYield = !logText.contains("\"event\":\"unattended_idle_yield\"")
             let loggedSitWake = logText.contains("\"event\":\"als_presence_sit_down_wake\"")
+            let loggedTrace = logText.contains("\"event\":\"als_presence_state\"")
 
             check(
-                "P3a Zero-Camera Standby, Pass-By/Light Immunity, Survives Past Legacy Timeout & Unlocks on Sit-Down",
+                "P3a Zero-Camera Standby, Post-Lock Departure, Pass-By & Light Changes Wake Then Park, Sit-Down Unlocks",
                 enteredStandbyCamOff
                     && camStillOffAfterDeparture
                     && survivedPastLegacyTimeout
+                    && passByWoke
+                    && passByParked
+                    && lightWoke
+                    && lightParked
                     && camWokeOnSitDown
                     && unlockedAfterReturn
                     && noIdleTimeoutYield
-                    && loggedSitWake,
-                "standbyOff=\(enteredStandbyCamOff) depOff=\(camStillOffAfterDeparture) survivedTimeout=\(survivedPastLegacyTimeout) woke=\(camWokeOnSitDown)(starts=\(cam.startCount)) unlocked=\(unlockedAfterReturn) noYield=\(noIdleTimeoutYield)"
+                    && loggedSitWake
+                    && loggedTrace,
+                "standbyOff=\(enteredStandbyCamOff) depOff=\(camStillOffAfterDeparture) survivedTimeout=\(survivedPastLegacyTimeout) passBy=(woke:\(passByWoke),parked:\(passByParked)) light=(woke:\(lightWoke),parked:\(lightParked)) sitWoke=\(camWokeOnSitDown)(starts=\(cam.startCount)) unlocked=\(unlockedAfterReturn) noYield=\(noIdleTimeoutYield) trace=\(loggedTrace)"
             )
         } catch {
             check("P3a fixture", false, String(describing: error))
@@ -1244,7 +1379,7 @@ private final class ALSPresenceVerifier {
                 alsAbsenceSec: 0.25,
                 alsSitDwellSec: 0.20,
                 alsLeaveDwellSec: 0.25,
-                noFaceParkSec: 5.0,
+                interactionWindowSec: 5.0,
                 maxFailedAttempts: 3,
                 delayUnlockAfterLock: true
             )
@@ -1332,7 +1467,7 @@ private final class ALSPresenceVerifier {
                 vecProvider: vec,
                 sessionBox: box,
                 enableALS: true,
-                noFaceParkSec: 0.40,
+                interactionWindowSec: 0.40,
                 delayUnlockAfterLock: false // Opens immediately, then parks to ALS standby when no face is fed!
             )
             defer {
@@ -1393,7 +1528,7 @@ private final class ALSPresenceVerifier {
         }
 
         // -----------------------------------------------------------------
-        // P3d: Unavailable ALS Degrades Gracefully to Legacy Camera + Timeout Fallback
+        // P3d: Unavailable ALS -> Interaction-Only Standby (Camera Never Opens Until HID Wake, Zero Timeout Yield)
         // -----------------------------------------------------------------
         do {
             let disabledALS = DisabledAmbientLightSensorReader(reason: .sensorServiceNotFound)
@@ -1412,7 +1547,7 @@ private final class ALSPresenceVerifier {
                 vecProvider: vec,
                 sessionBox: box,
                 enableALS: true,
-                attemptTimeoutSeconds: 0.55,
+                interactionWindowSec: 0.40,
                 delayUnlockAfterLock: true
             )
             defer {
@@ -1427,30 +1562,286 @@ private final class ALSPresenceVerifier {
             fix.monitor.recalibrateNow()
 
             for _ in 0..<40 {
+                if fix.agent.phase == .sensingPresence { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let enteredInteractionOnlyStandby = (fix.agent.phase == .sensingPresence && !cam.isRunning && cam.startCount == 0)
+
+            // Wait > 3x interaction window -> MUST stay in `.sensingPresence`, NEVER start camera, NEVER yield to passcode!
+            try? await Task.sleep(for: .milliseconds(1300))
+            let stayedInStandbyWithoutCameraOrYield = (fix.agent.phase == .sensingPresence
+                && !cam.isRunning
+                && cam.startCount == 0
+                && fix.agent.phase != .yieldedToPasscode)
+
+            // Explicit HID keyDown wakes camera and unlocks cleanly.
+            hid.triggerKeyDown()
+            for _ in 0..<40 {
                 if cam.isRunning { break }
                 try? await Task.sleep(for: .milliseconds(25))
             }
-            let fellBackToLegacyCamera = (cam.isRunning && fix.agent.phase == .observingUnlockGate)
-
-            // Legacy idle timeout should now yield cleanly when ALS is unavailable.
-            for _ in 0..<60 {
-                if fix.agent.phase == .yieldedToPasscode { break }
-                try? await Task.sleep(for: .milliseconds(25))
+            let wokeOnKeyDown = (cam.isRunning && cam.startCount == 1)
+            for idx in 0..<30 {
+                if poster.submittedPassword != nil { break }
+                _ = cam.emitFrame(dummyFrame, index: idx)
+                try? await Task.sleep(for: .milliseconds(20))
             }
-            let legacyTimeoutYielded = (fix.agent.phase == .yieldedToPasscode && !cam.isRunning)
+            let unlockedAfterHIDWake = (poster.submittedPassword == expectedPasscode)
 
             RecognizeMeJSONLLogger.flush()
             let logText = (try? String(contentsOf: fix.logURL, encoding: .utf8)) ?? ""
             let loggedFallback = logText.contains("\"event\":\"als_presence_unavailable_fallback\"")
-            let loggedIdleYield = logText.contains("\"event\":\"unattended_idle_yield\"")
+                && logText.contains("interaction_only")
+            let noIdleYield = !logText.contains("\"event\":\"unattended_idle_yield\"")
 
             check(
-                "P3d Unavailable ALS Falls Back Gracefully to Legacy Camera Observation & Timeout",
-                fellBackToLegacyCamera && legacyTimeoutYielded && loggedFallback && loggedIdleYield,
-                "legacyCam=\(fellBackToLegacyCamera) yielded=\(legacyTimeoutYielded) logFallback=\(loggedFallback) logYield=\(loggedIdleYield)"
+                "P3d Unavailable ALS Enters Zero-Camera Interaction-Only Standby (No Timeout Yield) & Unlocks on HID Wake",
+                enteredInteractionOnlyStandby
+                    && stayedInStandbyWithoutCameraOrYield
+                    && wokeOnKeyDown
+                    && unlockedAfterHIDWake
+                    && loggedFallback
+                    && noIdleYield,
+                "standby=\(enteredInteractionOnlyStandby) stayedOff=\(stayedInStandbyWithoutCameraOrYield) woke=\(wokeOnKeyDown)(starts=\(cam.startCount)) unlocked=\(unlockedAfterHIDWake) logFallback=\(loggedFallback) noIdleYield=\(noIdleYield)"
             )
         } catch {
             check("P3d fixture", false, String(describing: error))
+        }
+
+        // -----------------------------------------------------------------
+        // P3e: ALS-Woken Session Without Face Parks After Verification Window, Re-Anchors & Re-Wakes On Next Change
+        // -----------------------------------------------------------------
+        do {
+            let faceFlag = AtomicFlag(false)
+            let als = ScriptedALSReader(initialReading: makeXYZReading(lux: 400.0))
+            let hid = ScriptedHIDReader()
+            let cam = MockLockCameraFeed()
+            let poster = RecordingPoster()
+            let vec = StubFacePrintProvider(vec: enrolledVec)
+            let box = ScriptedSessionBox()
+
+            let fix = try await makeHeadlessActiveAgent(
+                tag: "p3e",
+                alsReader: als,
+                hidReader: hid,
+                camera: cam,
+                poster: poster,
+                vecProvider: vec,
+                sessionBox: box,
+                enableALS: true,
+                alsAbsenceSec: 0.25,
+                alsSitDwellSec: 0.20,
+                alsLeaveDwellSec: 0.25,
+                interactionWindowSec: 0.35,
+                delayUnlockAfterLock: true,
+                facePresentFlag: { faceFlag.current }
+            )
+            defer {
+                fix.agent.stop()
+                fix.agent.islandController.stop()
+            }
+            fix.agent.start()
+            await fix.agent.waitForStartupReady()
+
+            // a. Lock into empty desk (400 lx -> `.absent`).
+            box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: Date().timeIntervalSince1970, isOnConsole: true)
+            box.uiShown = true
+            fix.monitor.recalibrateNow()
+            for _ in 0..<40 {
+                if fix.agent.phase == .sensingPresence { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            // b. ALS change (400 -> 310 lx, e.g. curtain pull) wakes camera as `.alsPresence`.
+            als.setReading(makeXYZReading(lux: 310.0))
+            for _ in 0..<40 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let wokeByALS = (cam.isRunning && cam.startCount == 1)
+
+            // c. Keep 310 lx constant and emit no-face frames -> verification window MUST park camera & re-anchor baseline!
+            for idx in 0..<60 {
+                _ = cam.emitFrame(dummyFrame, index: idx)
+                try? await Task.sleep(for: .milliseconds(50))
+                if fix.agent.phase == .sensingPresence && !cam.isRunning { break }
+            }
+            let parkedByWindow = (fix.agent.phase == .sensingPresence && !cam.isRunning)
+            RecognizeMeJSONLLogger.flush()
+            let logText = (try? String(contentsOf: fix.logURL, encoding: .utf8)) ?? ""
+            let loggedWindowPark = logText.contains("interaction_window_elapsed")
+
+            // d. Keep 310 lx steady for 0.6 s -> MUST stay parked (re-anchored baseline does not re-trigger)!
+            try? await Task.sleep(for: .milliseconds(600))
+            let stayedParked = (fix.agent.phase == .sensingPresence && !cam.isRunning && cam.startCount == 1)
+
+            // e. Next obvious light change (310 -> 400 lx) -> MUST re-wake camera!
+            als.setReading(makeXYZReading(lux: 400.0))
+            for _ in 0..<80 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let rewoke = (cam.isRunning && cam.startCount == 2)
+
+            check(
+                "P3e ALS-Woken Session Without Face Parks After Verification Window, Re-Anchors & Re-Wakes On Next Change",
+                wokeByALS && parkedByWindow && loggedWindowPark && stayedParked && rewoke,
+                "woke=\(wokeByALS) parkedByWindow=\(parkedByWindow) loggedWindow=\(loggedWindowPark) stayedParked=\(stayedParked) rewoke=\(rewoke)(starts=\(cam.startCount))"
+            )
+        } catch {
+            check("P3e fixture", false, String(describing: error))
+        }
+
+        // -----------------------------------------------------------------
+        // P3f: Wake Passthrough Into Empty Room -> Interaction Window Parks -> ALS Sit-Down Wakes & Unlocks
+        // -----------------------------------------------------------------
+        do {
+            let faceFlag = AtomicFlag(false)
+            let als = ScriptedALSReader(initialReading: makeXYZReading(lux: 400.0))
+            let hid = ScriptedHIDReader()
+            let cam = MockLockCameraFeed()
+            let poster = RecordingPoster()
+            let vec = StubFacePrintProvider(vec: enrolledVec)
+            let box = ScriptedSessionBox()
+
+            let fix = try await makeHeadlessActiveAgent(
+                tag: "p3f",
+                alsReader: als,
+                hidReader: hid,
+                camera: cam,
+                poster: poster,
+                vecProvider: vec,
+                sessionBox: box,
+                enableALS: true,
+                alsAbsenceSec: 0.25,
+                alsSitDwellSec: 0.20,
+                alsLeaveDwellSec: 0.25,
+                interactionWindowSec: 0.40,
+                delayUnlockAfterLock: true,
+                facePresentFlag: { faceFlag.current }
+            )
+            defer {
+                fix.agent.stop()
+                fix.agent.islandController.stop()
+            }
+            fix.agent.start()
+            await fix.agent.waitForStartupReady()
+
+            // Simulate display wake directly into locked empty room (`.wakePassthrough` -> `.interaction` session).
+            box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: Date().timeIntervalSince1970, isOnConsole: true)
+            box.uiShown = true
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+            for _ in 0..<40 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let wokeImmediatelyOnDisplayWake = cam.isRunning
+
+            // Emit no-face frames so ISP warm-up is satisfied and interaction window (0.40 s) parks camera cleanly.
+            for idx in 0..<40 {
+                if !cam.isRunning && fix.agent.phase == .sensingPresence { break }
+                _ = cam.emitFrame(dummyFrame, index: idx)
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let parkedToStandbyAfterWindow = (!cam.isRunning && fix.agent.phase == .sensingPresence)
+
+            // User sits down in the previously empty room (400 -> 310 lx) -> ALS wakes camera & unlocks!
+            faceFlag.current = true
+            als.setReading(makeXYZReading(lux: 310.0))
+            for _ in 0..<60 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let alsWokeAfterParking = (cam.isRunning && cam.startCount == 2)
+            for idx in 50..<90 {
+                if poster.submittedPassword != nil { break }
+                _ = cam.emitFrame(dummyFrame, index: idx)
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let unlockedAfterALSWake = (poster.submittedPassword == expectedPasscode)
+
+            check(
+                "P3f Wake Passthrough Into Empty Room Parks After Interaction Window Then Wakes & Unlocks on ALS Sit-Down",
+                wokeImmediatelyOnDisplayWake && parkedToStandbyAfterWindow && alsWokeAfterParking && unlockedAfterALSWake,
+                "wakeOpen=\(wokeImmediatelyOnDisplayWake) parked=\(parkedToStandbyAfterWindow) alsWake=\(alsWokeAfterParking)(starts=\(cam.startCount)) unlocked=\(unlockedAfterALSWake)"
+            )
+        } catch {
+            check("P3f fixture", false, String(describing: error))
+        }
+
+        // -----------------------------------------------------------------
+        // P3g: ALS Late Acquisition After Initial Read Failure Restores Hands-Free Sit-Down Wake
+        // -----------------------------------------------------------------
+        do {
+            let faceFlag = AtomicFlag(false)
+            let als = ScriptedALSReader(initialReading: nil, unavailableReason: .eventReadFailed)
+            let hid = ScriptedHIDReader()
+            let cam = MockLockCameraFeed()
+            let poster = RecordingPoster()
+            let vec = StubFacePrintProvider(vec: enrolledVec)
+            let box = ScriptedSessionBox()
+
+            let fix = try await makeHeadlessActiveAgent(
+                tag: "p3g",
+                alsReader: als,
+                hidReader: hid,
+                camera: cam,
+                poster: poster,
+                vecProvider: vec,
+                sessionBox: box,
+                enableALS: true,
+                alsAbsenceSec: 0.25,
+                alsSitDwellSec: 0.20,
+                delayUnlockAfterLock: true,
+                facePresentFlag: { faceFlag.current }
+            )
+            defer {
+                fix.agent.stop()
+                fix.agent.islandController.stop()
+            }
+            fix.agent.start()
+            await fix.agent.waitForStartupReady()
+
+            box.state = CGSessionLockState(rawScreenIsLocked: true, screenLockedTimeEpoch: Date().timeIntervalSince1970, isOnConsole: true)
+            box.uiShown = true
+            fix.monitor.recalibrateNow()
+
+            for _ in 0..<40 {
+                if fix.agent.phase == .sensingPresence { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let enteredStandbyOff = (fix.agent.phase == .sensingPresence && !cam.isRunning && cam.startCount == 0)
+
+            // Sensor becomes readable after brief post-wake transient failure (~0.3 s).
+            try? await Task.sleep(for: .milliseconds(300))
+            als.setReading(makeXYZReading(lux: 400.0))
+
+            var acquiredALS = false
+            for _ in 0..<80 {
+                RecognizeMeJSONLLogger.flush()
+                let logText = (try? String(contentsOf: fix.logURL, encoding: .utf8)) ?? ""
+                if logText.contains("\"event\":\"als_presence_acquired\"") {
+                    acquiredALS = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            // Sit-down occlusion (400 -> 310 lx) MUST now wake camera hands-free!
+            als.setReading(makeXYZReading(lux: 310.0))
+            for _ in 0..<80 {
+                if cam.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let wokeOnSitDownAfterReacquire = (cam.isRunning && cam.startCount == 1)
+
+            check(
+                "P3g ALS Re-Acquired After Initial Read Failure Restores Hands-Free Sit-Down Wake",
+                enteredStandbyOff && acquiredALS && wokeOnSitDownAfterReacquire,
+                "standbyOff=\(enteredStandbyOff) acquired=\(acquiredALS) woke=\(wokeOnSitDownAfterReacquire)(starts=\(cam.startCount))"
+            )
+        } catch {
+            check("P3g fixture", false, String(describing: error))
         }
     }
 
@@ -1487,7 +1878,7 @@ private final class ALSPresenceVerifier {
         let dt = 0.10
         let legacyIdleTimeout = 120.0
         let authUnlockDuration = 1.20
-        let alsNoFaceParkSec = 4.0
+        let interactionWindowSec = 5.0
 
         var legacy = WorkloadMetrics()
         var alsM = WorkloadMetrics()
@@ -1570,15 +1961,16 @@ private final class ALSPresenceVerifier {
                 _ = impLeave
             }
 
-            // --- 2. ALS Presence State Machine (`exp/als-presence-sensing`) ---
+            // --- 2. Permissive ALS Presence State Machine (no-face verification window parks & re-anchors) ---
             var sm = ALSPresenceStateMachine()
             sm.beginCycle(timestamp: 0.0, initialReading: alsProfile(0.0), entryMode: entryMode, userPresentAtLockOnset: userPresentAtLock)
             var alsCamOn = (entryMode != .strictObservation)
+            var alsSessionIsInteraction = alsCamOn
             var alsCamOpenedAt: Double? = alsCamOn ? 0.0 : nil
             if alsCamOn {
                 alsM.cameraOpenEvents += 1
                 if unlockReturnTime != nil && (unlockReturnTime ?? 0) > 5.0 {
-                    alsM.falseCameraOpens += 1 // Wake passthrough into empty room checks briefly (4 s) then parks
+                    alsM.falseCameraOpens += 1 // Wake passthrough into empty room checks briefly (5 s) then parks
                 }
             }
             var alsUnlocked = false
@@ -1592,6 +1984,7 @@ private final class ALSPresenceVerifier {
                 if let hidT = unlockViaHIDAt, t >= hidT {
                     if !alsCamOn {
                         alsCamOn = true
+                        alsSessionIsInteraction = true
                         alsM.cameraOpenEvents += 1
                     }
                     alsM.unlockAttempts += 1
@@ -1614,20 +2007,30 @@ private final class ALSPresenceVerifier {
                         alsUnlocked = true
                         break
                     }
-                    if case .departureConfirmed = ev {
+                    switch ev {
+                    case .departureConfirmed, .postLockDepartureConfirmed:
                         alsCamOn = false
+                        alsSessionIsInteraction = false
                         alsCamOpenedAt = nil
                         if let impLeave = impostorLeaveTime, !alsLeaveRecorded {
                             alsM.departureShutoffLatenciesSec.append(max(0.0, t - impLeave))
                             alsLeaveRecorded = true
                         }
-                    } else if let openedAt = alsCamOpenedAt,
-                              impostorLeaveTime == nil,
-                              (unlockReturnTime == nil || t < (unlockReturnTime! - 1.0)),
-                              (t - openedAt) >= alsNoFaceParkSec {
-                        alsCamOn = false
-                        alsCamOpenedAt = nil
-                        sm.reanchorAbsentAfterNoFaceCameraCheck(reading: r, timestamp: t)
+                    case .sitDownConfirmed:
+                        alsCamOpenedAt = t
+                        if alsSessionIsInteraction {
+                            alsSessionIsInteraction = false
+                        }
+                    default:
+                        if let openedAt = alsCamOpenedAt,
+                           impostorLeaveTime == nil,
+                           (unlockReturnTime == nil || t < (unlockReturnTime! - 1.0)),
+                           (t - openedAt) >= interactionWindowSec {
+                            alsCamOn = false
+                            alsSessionIsInteraction = false
+                            alsCamOpenedAt = nil
+                            sm.reanchorAbsentAfterInteractionSession(reading: r, timestamp: t)
+                        }
                     }
                 } else {
                     if case .postLockDepartureConfirmed = ev, !alsLeaveRecorded, entryMode == .strictObservation && userPresentAtLock && unlockViaHIDAt == nil {
@@ -1636,6 +2039,7 @@ private final class ALSPresenceVerifier {
                     }
                     if case .sitDownConfirmed = ev {
                         alsCamOn = true
+                        alsSessionIsInteraction = false
                         alsCamOpenedAt = t
                         alsM.cameraOpenEvents += 1
                         if let retT = unlockReturnTime, t < retT - 2.0 {
@@ -1761,15 +2165,15 @@ private final class ALSPresenceVerifier {
         ))
 
         check(
-            "P4 Quantitative Benchmark: >=95% Camera-On Reduction, <=1.5s Departure Shutoff & 100% Post-120s Availability",
-            camReductionPct >= 95.0
+            "P4 Quantitative Benchmark: >=85% Camera-On Reduction (Permissive), <=1.5s Departure Shutoff & 100% Post-120s Availability",
+            camReductionPct >= 85.0
                 && alsM.meanDepartureLatencySec <= 1.5
-                && alsM.falseCameraOpens < legacy.falseCameraOpens
                 && legacy.post120sSuccesses == 0
                 && alsM.post120sSuccesses == alsM.post120sAttempts
                 && alsM.post120sAttempts == 3,
-            String(format: "reduction=%.1f%% alsLeaveAvg=%.2fs legacyLeaveAvg=%.2fs post120s=(als:%d/%d vs legacy:%d/%d)",
+            String(format: "reduction=%.1f%% alsLeaveAvg=%.2fs legacyLeaveAvg=%.2fs alsFalseOpens=%d post120s=(als:%d/%d vs legacy:%d/%d)",
                    camReductionPct, alsM.meanDepartureLatencySec, legacy.meanDepartureLatencySec,
+                   alsM.falseCameraOpens,
                    alsM.post120sSuccesses, alsM.post120sAttempts, legacy.post120sSuccesses, legacy.post120sAttempts)
         )
     }

@@ -76,11 +76,13 @@ Open the setup window (automatically on first install, by opening RecognizeMe, o
 
 ### On the lock screen
 
-When your Mac locks, RecognizeMe checks camera and lock-screen control permissions, the enrolled face template, and the login password stored in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) and starts the front camera.
+When your Mac locks, RecognizeMe checks camera and lock-screen control permissions, the enrolled face template, and the login password stored in Keychain. If everything is ready, a compact HUD drops down from the notch (or top edge on displays without a notch) while keeping the camera off until human presence or device interaction is detected.
 
-By default, **Delay unlock after locking screen** is enabled so locking your Mac manually (via shortcut, Apple menu, or hot corner) while seated does not unlock it right back. RecognizeMe stays locked until either you step away (no face detected continuously for 1.5 seconds) and return, or you press any key or click the mouse to signal unlock intent. Waking from sleep or dismissing the screen saver skips this wait and unlocks immediately. You can disable this option in **System Settings** > **RecognizeMe** if you prefer immediate unlock after every lock.
+On Macs with a readable Ambient Light Sensor (built-in ALS while the MacBook lid is open, or an external display ALS), RecognizeMe continuously monitors presence on the lock screen via the read-only ALS: the camera turns on only when someone arrives in front of the screen and shuts off automatically when you step away, without relying on a continuous-camera idle timeout. On Macs without a readable ALS (or a closed-lid MacBook without an external display ALS), RecognizeMe keeps the camera off in standby and activates face recognition only on keyboard, mouse, or trackpad interaction.
 
-When your face matches, RecognizeMe checks that the loginwindow password field is focused and empty, retrieves your login password from Keychain, types it in character by character as Unicode events, and presses Return. If a non-matching face is detected, the HUD shakes horizontally and keeps scanning until you unlock, the display sleeps, or the failure limit is reached. If no face is in view, scanning does not count as a failed attempt and stops automatically after the idle camera timeout.
+By default, **Delay unlock after locking screen** is enabled so locking your Mac manually (via shortcut, Apple menu, or hot corner) while seated does not unlock it right back. RecognizeMe stays in zero-camera standby until either the Ambient Light Sensor detects you stepping away and returning, or you interact with the keyboard, mouse, or trackpad to signal unlock intent. Waking from sleep or dismissing the screen saver opens the camera immediately for verification. You can disable this option in **System Settings** > **RecognizeMe** if you prefer opening the camera immediately after every lock.
+
+When your face matches, RecognizeMe checks that the loginwindow password field is focused and empty, retrieves your login password from Keychain, types it in character by character as Unicode events, and presses Return. If a non-matching face is detected, the HUD shakes horizontally and keeps scanning until you unlock, you step away, the display sleeps, or the failure limit is reached. If no face is in view, scanning never counts as a failed attempt and the camera turns off automatically when nobody is present.
 
 ### Settings
 
@@ -89,13 +91,12 @@ All day-to-day options live in **System Settings** > **RecognizeMe**:
 | Setting | Behavior |
 |---|---|
 | **Use RecognizeMe to unlock your Mac** | Master switch for the lock-screen agent |
-| **Delay unlock after locking screen** | Enabled by default. After manually locking your Mac, waits until you step away (≥ 1.5 s with no face) and return, or press a key / click the mouse, before unlocking; waking from sleep still unlocks immediately |
+| **Delay unlock after locking screen** | Enabled by default. After manually locking your Mac, holds zero-camera standby until the Ambient Light Sensor detects you stepping away and returning (on ALS-capable setups with an open lid or external display ALS), or until you interact with the keyboard, mouse, or trackpad; waking from sleep still activates verification immediately |
 | **Primary Face / Alternate Face** | Click a face to re-enroll it, or hover and click `×` to remove it. Removing the primary face automatically promotes the alternate face to primary. |
 | **Approved external camera** | Shows the external camera approved during enrollment. Use **Remove** to revoke approval. |
 | **Password** | Update or remove the login password stored in Keychain |
 | **Failed attempts before lockout** | Consecutive non-matching attempts (`1`–`10`, default `5`) before RecognizeMe locks out and yields to manual password entry |
 | **Require Touch ID or password after** | Optional reauthentication window (`Off`, `15` / `30` / `45` minutes, `1` hour, or `4` hours; default `Off`). When enabled, face unlock pauses once this time has elapsed since your last manual Touch ID or password unlock (including login) — face unlocks do not reset the timer, and the lock-screen notch shows the fingerprint icon without turning on the camera until you authenticate with Touch ID or your password again |
-| **Idle camera timeout on lock screen** | Stops the camera on an unattended awake lock screen (`1`, `2`, or `5` minutes; default `2` minutes) |
 | **Gradual template evolution** | Optionally updates a separate evolved template during a short window after a verified unlock to adapt to gradual appearance or lighting changes |
 
 When gradual template evolution is enabled, your original enrolled template is never overwritten. Evolved updates are rejected if their similarity to the original template drops below the configured anti-drift floor (`0.75`–`0.95`, default `0.85`). You can click **Restore Original** at any time to wipe the evolved template and revert bit-for-bit to the original enrollment.

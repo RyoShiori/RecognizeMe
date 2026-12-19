@@ -153,8 +153,6 @@ private nonisolated func eventLabel(_ event: ALSPresenceEvent) -> String {
     case .sitDownConfirmed: return "sit_down_confirmed"
     case .sustainedPresence: return "sustained_presence"
     case .departureConfirmed: return "departure_confirmed"
-    case .passByRejected: return "pass_by_rejected"
-    case .ambientLightingReanchored(let kind, _, _): return "ambient_reanchored(\(kind.rawValue))"
     case .degradedToUncertain(let r): return "degraded_uncertain(\(r))"
     case .degradedToUnavailable(let r): return "degraded_unavailable(\(r))"
     }

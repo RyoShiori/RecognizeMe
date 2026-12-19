@@ -4,33 +4,26 @@
 //  RecognizeMe
 //
 //  Lock-screen unlock release gate preventing instant self-unlock after manual lock:
-//    - Centralizes the post-lock observation policy (`absenceThresholdSeconds = 1.5 s`).
-//    - Strictly discards any frames or events timestamped prior to the current lock moment.
+//    - Centralizes the post-lock observation & wake policy (`absenceThresholdSeconds = 1.5 s` for ALS post-lock absence).
 //    - Releases unlock ONLY via:
-//        A. Arrival after absence: continuous no-face >= `absenceThresholdSeconds`, followed by face presence.
-//        B. Explicit user intent: any hardware key press or mouse click after the lock UI is presented.
+//        A. ALS presence: Ambient Light Sensor confirms human sit-down arrival in front of the device.
+//        B. Explicit user intent: any hardware key press, mouse click, or settled pointer/scroll interaction after lock UI presentation.
 //        C. Sleep / display / screensaver wake passthrough: wake action itself counts as explicit intent.
+//        D. Gate disabled: user disabled "Delay unlock after locking screen" in Settings.
 //    - Pure, deterministic state machine (`LockScreenUnlockGate`) + protocol-backed HID edge detector
-//      (`LockScreenHIDIntentDetector`) + lightweight Vision face-presence detector (`VisionLockScreenFacePresenceDetector`).
+//      (`LockScreenHIDIntentDetector`).
 //
 
 import CoreGraphics
-import CoreVideo
 import Foundation
-import ImageIO
 import QuartzCore
-import Synchronization
-import Vision
 
 // MARK: - Centralized Unlock Gate Constants
 
 nonisolated enum LockScreenUnlockGateDefaults {
-    /// Continuous face-free duration required after manual lock before a returning face
-    /// is allowed to trigger unlock (Trigger A: Arrival after absence).
+    /// Continuous post-lock absence duration required by `ALSPresenceStateMachine` before
+    /// a returning person triggers hands-free ALS wake.
     static let absenceThresholdSeconds: TimeInterval = 1.5
-
-    /// Minimum Vision face-rectangle confidence treated as a present face during observation.
-    static let observationMinFaceConfidence: Double = 0.50
 
     /// Brief post-lock settle window ignoring trailing lock-triggering input
     /// (e.g. `Ctrl+Cmd+Q` keyDown or Apple Menu -> Lock Screen click right at lock onset).
@@ -77,11 +70,9 @@ nonisolated enum LockScreenUserIntentInputKind: String, Equatable, Sendable {
 }
 
 nonisolated enum LockScreenUnlockGateTrigger: Equatable, Sendable {
-    /// Trigger A: Observed continuous post-lock absence >= threshold, then face appeared.
-    case arrivalAfterAbsence(absenceDurationSeconds: TimeInterval)
-    /// Trigger B: User pressed any key, clicked mouse, or intentionally interacted with trackpad/mouse.
+    /// Explicit user input: user pressed any key, clicked mouse, or intentionally interacted with trackpad/mouse.
     case userIntentInput(kind: LockScreenUserIntentInputKind, eventMediaTime: CFTimeInterval)
-    /// Trigger ALS: Ambient Light Sensor detected human sit-down arrival in front of the device.
+    /// ALS presence: Ambient Light Sensor detected human sit-down arrival in front of the device.
     case alsPresence(resumedAfterInterruptionSeconds: TimeInterval?)
     /// Sleep/display wake or screensaver dismissal into lock screen (wake action itself is explicit intent).
     case wakeFromSleep
@@ -90,8 +81,6 @@ nonisolated enum LockScreenUnlockGateTrigger: Equatable, Sendable {
 
     var telemetrySummary: String {
         switch self {
-        case .arrivalAfterAbsence(let absenceSec):
-            return String(format: "arrival_after_absence(absenceSec=%.2f)", absenceSec)
         case .userIntentInput(let kind, _):
             return "user_intent_input(kind=\(kind.rawValue))"
         case .alsPresence(let interruptedSec):
@@ -110,46 +99,27 @@ nonisolated enum LockScreenUnlockGateTrigger: Equatable, Sendable {
 nonisolated enum LockScreenUnlockGateState: Equatable, Sendable {
     /// Not in an active lock cycle.
     case inactive
-    /// Observing post-lock frames for continuous face-free duration >= threshold (or Trigger B input).
-    case observingAbsence(absenceStartTime: TimeInterval?, continuousAbsenceSeconds: TimeInterval)
-    /// Continuous face-free duration >= threshold observed; armed and waiting for face arrival (Trigger A) or input (Trigger B).
-    case absenceSatisfied(observedAbsenceSeconds: TimeInterval, satisfiedAt: TimeInterval)
+    /// Holding lock-screen standby until ALS presence or explicit user intent opens the gate.
+    case observing
     /// Gate is open; normal recognition & Dual-Verdict unlock may proceed.
     case allowed(LockScreenUnlockGateTrigger)
 }
 
 nonisolated enum LockScreenUnlockGateTransition: Equatable, Sendable {
-    case ignoredPreLockFrame
     case ignoredAlreadyAllowed
     case unchanged
-    case absenceWindowSatisfied(observedAbsenceSeconds: TimeInterval)
     case opened(LockScreenUnlockGateTrigger)
 }
 
 /// Deterministic, side-effect-free state machine enforcing the lock-screen unlock release gate.
 nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
-    let absenceThresholdSeconds: TimeInterval
     private(set) var lockTime: TimeInterval?
     private(set) var state: LockScreenUnlockGateState = .inactive
 
-    init(absenceThresholdSeconds: TimeInterval = LockScreenUnlockGateDefaults.absenceThresholdSeconds) {
-        self.absenceThresholdSeconds = max(0.0, absenceThresholdSeconds)
-    }
+    init() {}
 
     var isObserving: Bool {
-        switch state {
-        case .observingAbsence, .absenceSatisfied:
-            return true
-        case .inactive, .allowed:
-            return false
-        }
-    }
-
-    var isAbsenceSatisfied: Bool {
-        if case .absenceSatisfied = state {
-            return true
-        }
-        return false
+        state == .observing
     }
 
     var isAllowed: Bool {
@@ -166,7 +136,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
         return nil
     }
 
-    /// Non-nil strictly when Trigger B opened the gate via a regular `.keyDown` event.
+    /// Non-nil strictly when explicit user intent opened the gate via a regular `.keyDown` event.
     var intentTriggerKeyDownMediaTime: CFTimeInterval? {
         if case .allowed(.userIntentInput(let kind, let eventTime)) = state,
            kind.mayHaveInsertedCharacterIntoPasswordField {
@@ -196,72 +166,12 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
             state = .allowed(trigger)
             return .opened(trigger)
         case .strictObservation:
-            state = .observingAbsence(absenceStartTime: nil, continuousAbsenceSeconds: 0.0)
+            state = .observing
             return .unchanged
         }
     }
 
-    /// Evaluates one camera observation frame captured at monotonic `timestamp`.
-    /// Frames captured prior to `lockTime` are strictly discarded (`.ignoredPreLockFrame`).
-    @discardableResult
-    mutating func ingestObservationFrame(
-        facePresent: Bool,
-        timestamp: TimeInterval
-    ) -> LockScreenUnlockGateTransition {
-        guard let lockTime else {
-            return .unchanged
-        }
-        guard timestamp >= lockTime else {
-            return .ignoredPreLockFrame
-        }
-
-        switch state {
-        case .inactive:
-            return .unchanged
-
-        case .allowed:
-            return .ignoredAlreadyAllowed
-
-        case .observingAbsence(let absenceStart, _):
-            if facePresent {
-                state = .observingAbsence(absenceStartTime: nil, continuousAbsenceSeconds: 0.0)
-                return .unchanged
-            }
-
-            if let start = absenceStart {
-                guard timestamp >= start else {
-                    return .unchanged
-                }
-                let elapsed = timestamp - start
-                if elapsed >= absenceThresholdSeconds {
-                    state = .absenceSatisfied(observedAbsenceSeconds: elapsed, satisfiedAt: timestamp)
-                    return .absenceWindowSatisfied(observedAbsenceSeconds: elapsed)
-                } else {
-                    state = .observingAbsence(absenceStartTime: start, continuousAbsenceSeconds: elapsed)
-                    return .unchanged
-                }
-            } else {
-                if absenceThresholdSeconds <= 0.0 {
-                    state = .absenceSatisfied(observedAbsenceSeconds: 0.0, satisfiedAt: timestamp)
-                    return .absenceWindowSatisfied(observedAbsenceSeconds: 0.0)
-                }
-                state = .observingAbsence(absenceStartTime: timestamp, continuousAbsenceSeconds: 0.0)
-                return .unchanged
-            }
-
-        case .absenceSatisfied(let observedAbsenceSeconds, _):
-            guard facePresent else {
-                return .unchanged
-            }
-            let trigger = LockScreenUnlockGateTrigger.arrivalAfterAbsence(
-                absenceDurationSeconds: observedAbsenceSeconds
-            )
-            state = .allowed(trigger)
-            return .opened(trigger)
-        }
-    }
-
-    /// Records explicit user input (Trigger B: any key press or mouse click after lock UI presentation).
+    /// Records explicit user input (any key press, mouse click, or settled pointer activity after lock UI presentation).
     @discardableResult
     mutating func recordUserIntentInput(
         kind: LockScreenUserIntentInputKind,
@@ -271,7 +181,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
             return .unchanged
         }
         switch state {
-        case .observingAbsence, .absenceSatisfied:
+        case .observing:
             let trigger = LockScreenUnlockGateTrigger.userIntentInput(
                 kind: kind,
                 eventMediaTime: eventMediaTime
@@ -290,7 +200,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
     @discardableResult
     mutating func promoteForWakeFromSleep() -> LockScreenUnlockGateTransition {
         switch state {
-        case .observingAbsence, .absenceSatisfied:
+        case .observing:
             let trigger = LockScreenUnlockGateTrigger.wakeFromSleep
             state = .allowed(trigger)
             return .opened(trigger)
@@ -301,12 +211,12 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
         }
     }
 
-    /// Refreshes trigger to `.wakeFromSleep` when waking from parked ALS standby so any prior
+    /// Refreshes trigger to `.wakeFromSleep` when waking from parked standby so any prior
     /// parked `.keyDown` timestamp does not leak into `LockScreenPasswordInjector`.
     @discardableResult
     mutating func refreshForWakeFromSleep() -> LockScreenUnlockGateTransition {
         switch state {
-        case .observingAbsence, .absenceSatisfied, .allowed:
+        case .observing, .allowed:
             let trigger = LockScreenUnlockGateTrigger.wakeFromSleep
             state = .allowed(trigger)
             return .opened(trigger)
@@ -319,7 +229,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
     @discardableResult
     mutating func openBecauseDisabledInSettings() -> LockScreenUnlockGateTransition {
         switch state {
-        case .observingAbsence, .absenceSatisfied:
+        case .observing:
             let trigger = LockScreenUnlockGateTrigger.gateDisabled
             state = .allowed(trigger)
             return .opened(trigger)
@@ -340,10 +250,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
             resumedAfterInterruptionSeconds: resumedAfterInterruptionSeconds
         )
         switch state {
-        case .observingAbsence, .absenceSatisfied:
-            state = .allowed(trigger)
-            return .opened(trigger)
-        case .allowed:
+        case .observing, .allowed:
             // Refresh trigger so a prior parked keyDown timestamp does not leak into a hands-free ALS wake.
             state = .allowed(trigger)
             return .opened(trigger)
@@ -352,7 +259,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
         }
     }
 
-    /// Records a device-interaction wake from either post-lock observation or parked ALS standby.
+    /// Records a device-interaction wake from either post-lock observation or parked standby.
     /// Ensures a `.keyDown` wake (e.g., pressing Spacebar after camera parked) always updates
     /// `intentTriggerKeyDownMediaTime` for `LockScreenPasswordInjector`'s single-character cleanup.
     @discardableResult
@@ -364,7 +271,7 @@ nonisolated struct LockScreenUnlockGate: Equatable, Sendable {
             return .unchanged
         }
         switch state {
-        case .observingAbsence, .absenceSatisfied, .allowed:
+        case .observing, .allowed:
             let trigger = LockScreenUnlockGateTrigger.userIntentInput(
                 kind: kind,
                 eventMediaTime: eventMediaTime
@@ -708,228 +615,5 @@ nonisolated struct LockScreenHIDIntentDetector: Equatable, Sendable {
             return -.infinity
         }
         return mediaTime - secondsSince
-    }
-}
-
-// MARK: - Hysteretic Face Proximity Tracker (Shared with Observation Presence Detector)
-
-/// Schmitt-trigger hysteresis over normalized face span ratio (`max(bw, bh) / min(W, H)`).
-/// Enters "present" at `enterMinSpanRatio` and only drops back to "absent" below `exitMinSpanRatio`
-/// (`0.85 * enterMinSpanRatio`), preventing bounding-box jitter near the distance boundary from
-/// falsely satisfying absence -> arrival self-unlock while still blocking distant passersby.
-nonisolated struct FaceProximityHysteresis: Equatable, Sendable {
-    var enterMinSpanRatio: Double
-    var exitMinSpanRatio: Double
-    private(set) var isPresent: Bool = false
-
-    init(preset: UnlockDistancePreset = .normal) {
-        self.enterMinSpanRatio = preset.minFaceSpanRatio
-        self.exitMinSpanRatio = preset.absenceExitFaceSpanRatio
-    }
-
-    init(enterMinSpanRatio: Double, exitMinSpanRatio: Double) {
-        let cleanEnter = (enterMinSpanRatio.isFinite && enterMinSpanRatio > 0.0) ? enterMinSpanRatio : 0.0
-        let cleanExit = (exitMinSpanRatio.isFinite && exitMinSpanRatio > 0.0)
-            ? min(cleanEnter, exitMinSpanRatio)
-            : 0.0
-        self.enterMinSpanRatio = cleanEnter
-        self.exitMinSpanRatio = cleanExit
-    }
-
-    mutating func updateThresholds(preset: UnlockDistancePreset) {
-        enterMinSpanRatio = preset.minFaceSpanRatio
-        exitMinSpanRatio = preset.absenceExitFaceSpanRatio
-    }
-
-    mutating func reset() {
-        isPresent = false
-    }
-
-    /// Evaluates the largest valid face's span ratio (`nil` if no confident face meets pixel floor)
-    /// and returns the hysteretic presence state.
-    @discardableResult
-    mutating func evaluate(maxFaceSpanRatio: Double?) -> Bool {
-        guard let span = maxFaceSpanRatio, span.isFinite, span > 0.0 else {
-            isPresent = false
-            return false
-        }
-        guard enterMinSpanRatio > 0.0 else {
-            isPresent = true
-            return true
-        }
-        let threshold = isPresent ? exitMinSpanRatio : enterMinSpanRatio
-        isPresent = (span >= threshold)
-        return isPresent
-    }
-}
-
-// MARK: - Lightweight Observation-Period Face Presence Detector
-
-nonisolated protocol LockScreenFacePresenceDetecting: Sendable {
-    func detectFacePresent(in image: CGImage) -> Bool
-    func detectFacePresent(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Bool
-    func warmUpIfNeeded()
-    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset)
-    func resetPresenceTracking()
-}
-
-nonisolated extension LockScreenFacePresenceDetecting {
-    func detectFacePresent(in pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> Bool {
-        false
-    }
-
-    func warmUpIfNeeded() {}
-    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset) {}
-    func resetPresenceTracking() {}
-}
-
-/// Fast, persistent Vision face-rectangle detector (`VNDetectFaceRectanglesRequestRevision3`)
-/// used strictly during the lock-screen observation period without invoking ArcFace CoreML inference
-/// or creating an `UnlockAdjudicator` operation. Applies the same proximity threshold as active
-/// authentication with Schmitt-trigger hysteresis so distant passersby neither stall absence timing
-/// nor prematurely open the unlock gate / illuminate Edge Light.
-nonisolated final class VisionLockScreenFacePresenceDetector: LockScreenFacePresenceDetecting, Sendable {
-    private struct DetectorState: @unchecked Sendable {
-        let rectRequest: VNDetectFaceRectanglesRequest
-        var hysteresis: FaceProximityHysteresis
-    }
-
-    private let minConfidence: Double
-    private let minFacePixelDimension: Double
-    private let state: Mutex<DetectorState>
-
-    init(
-        minConfidence: Double = LockScreenUnlockGateDefaults.observationMinFaceConfidence,
-        unlockDistancePreset: UnlockDistancePreset = .normal,
-        minFacePixelDimension: Double = FaceProximityGeometry.hardMinFacePixelDimension
-    ) {
-        self.minConfidence = minConfidence
-        self.minFacePixelDimension = max(0.0, minFacePixelDimension)
-        let req = VNDetectFaceRectanglesRequest()
-        req.revision = VNDetectFaceRectanglesRequestRevision3
-        self.state = Mutex(
-            DetectorState(
-                rectRequest: req,
-                hysteresis: FaceProximityHysteresis(preset: unlockDistancePreset)
-            )
-        )
-    }
-
-    func updateUnlockDistancePreset(_ preset: UnlockDistancePreset) {
-        state.withLock { $0.hysteresis.updateThresholds(preset: preset) }
-    }
-
-    func resetPresenceTracking() {
-        state.withLock { $0.hysteresis.reset() }
-    }
-
-    /// Pre-warms Vision's face-rectangle neural network on a tiny offscreen buffer so the
-    /// very first post-lock observation frame runs in ~15 ms instead of ~900 ms cold start.
-    func warmUpIfNeeded() {
-        let cs = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: nil,
-            width: 64,
-            height: 64,
-            bitsPerComponent: 8,
-            bytesPerRow: 64,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ), let dummy = ctx.makeImage() else {
-            return
-        }
-        state.withLock { s in
-            let handler = VNImageRequestHandler(cgImage: dummy, orientation: .up, options: [:])
-            _ = try? handler.perform([s.rectRequest])
-        }
-    }
-
-    func detectFacePresent(in image: CGImage) -> Bool {
-        state.withLock { s in
-            let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-            return performFacePresenceRequest(
-                s.rectRequest,
-                using: handler,
-                imageWidth: image.width,
-                imageHeight: image.height,
-                hysteresis: &s.hysteresis
-            )
-        }
-    }
-
-    private struct PixelBufferRef: @unchecked Sendable {
-        let buffer: CVPixelBuffer
-    }
-
-    func detectFacePresent(
-        in pixelBuffer: CVPixelBuffer,
-        orientation: CGImagePropertyOrientation = .upMirrored
-    ) -> Bool {
-        // `withLock` runs synchronously and never retains `pixelBuffer` past return;
-        // bridging through a local Sendable box keeps `req` disconnected from the caller's region.
-        let bufferRef = PixelBufferRef(buffer: pixelBuffer)
-        let rawW = CVPixelBufferGetWidth(pixelBuffer)
-        let rawH = CVPixelBufferGetHeight(pixelBuffer)
-        let (orientedW, orientedH): (Int, Int) = {
-            switch orientation {
-            case .left, .leftMirrored, .right, .rightMirrored:
-                return (rawH, rawW)
-            default:
-                return (rawW, rawH)
-            }
-        }()
-        return state.withLock { s in
-            let handler = VNImageRequestHandler(
-                cvPixelBuffer: bufferRef.buffer,
-                orientation: orientation,
-                options: [:]
-            )
-            return performFacePresenceRequest(
-                s.rectRequest,
-                using: handler,
-                imageWidth: orientedW,
-                imageHeight: orientedH,
-                hysteresis: &s.hysteresis
-            )
-        }
-    }
-
-    private func performFacePresenceRequest(
-        _ request: VNDetectFaceRectanglesRequest,
-        using handler: VNImageRequestHandler,
-        imageWidth: Int,
-        imageHeight: Int,
-        hysteresis: inout FaceProximityHysteresis
-    ) -> Bool {
-        do {
-            try handler.perform([request])
-        } catch {
-            return hysteresis.evaluate(maxFaceSpanRatio: nil)
-        }
-        guard let observations = request.results, !observations.isEmpty else {
-            return hysteresis.evaluate(maxFaceSpanRatio: nil)
-        }
-        var maxValidSpan: Double? = nil
-        for obs in observations {
-            guard Double(obs.confidence) >= minConfidence,
-                  let metrics = FaceProximityGeometry.measure(
-                      visionBoundingBox: obs.boundingBox,
-                      imageWidth: imageWidth,
-                      imageHeight: imageHeight
-                  ),
-                  FaceProximityGeometry.passesGate(
-                      metrics,
-                      minFaceSpanRatio: 0.0,
-                      minPixelDimension: minFacePixelDimension
-                  ) else {
-                continue
-            }
-            if let existing = maxValidSpan {
-                if metrics.spanRatio > existing { maxValidSpan = metrics.spanRatio }
-            } else {
-                maxValidSpan = metrics.spanRatio
-            }
-        }
-        return hysteresis.evaluate(maxFaceSpanRatio: maxValidSpan)
     }
 }
