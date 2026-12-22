@@ -82,6 +82,7 @@ bash "$ROOT/Tools/SharedTestSupport/compile_suite.sh" "$BIN" none \
     "$ROOT/RecognizeMeShared/RecognizeMeCommandIPC.swift" \
     "$ROOT/RecognizeMeShared/RecognizeMeSettingsStore.swift" \
     "$ROOT/RecognizeMe/LockScreen/LockScreenSessionMonitor.swift" \
+    "$ROOT/RecognizeMe/Platform/HostPlatform.swift" \
     "$ROOT/RecognizeMe/Agent/SparkleUpdateController.swift" \
     "$ROOT/Tools/SparkleUpdateVerification/verify_sparkle_update.swift"
 
@@ -410,6 +411,67 @@ fi
 python3 -B "$ROOT/Tools/SparkleUpdateVerification/verify_feed_properties.py" \
     "$APPCAST_1" "$WORK_DIR" "$SIGN_UPDATE" "${EPHEMERAL_PRIV_FILE:-}" "$EXPECTED_PUB_KEY"
 
+# Step 7g: Per-architecture Sparkle feeds (arm64 with hardwareRequirements=arm64; x86_64 without).
+APPCAST_ARM64="$WORK_DIR/appcast-arm64.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_2" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.7.0/RecognizeMe-1.7.0-arm64.pkg" \
+    --version "202612120000" \
+    --short-version "1.7.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --hardware-requirements "arm64" \
+    --previous-appcast "$APPCAST_4" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_ARM64"
+
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_ARM64" \
+    --expected-version "202612120000" \
+    --expected-short-version "1.7.0" \
+    --expected-channel stable \
+    --expected-download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.7.0/RecognizeMe-1.7.0-arm64.pkg" \
+    --expected-hardware-requirements "arm64" \
+    --previous-appcast "$APPCAST_4" \
+    --require-both-channels \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+APPCAST_X86="$WORK_DIR/appcast-x86_64.xml"
+bash "$ROOT/Packaging/generate_sparkle_appcast.sh" \
+    ${APPCAST_COMMON_ARGS[@]+"${APPCAST_COMMON_ARGS[@]}"} \
+    ${KEY_ARGS[@]+"${KEY_ARGS[@]}"} \
+    --pkg "$PKG_STABLE_2" \
+    --download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.7.0/RecognizeMe-1.7.0-x86_64.pkg" \
+    --version "202612120000" \
+    --short-version "1.7.0" \
+    --channel stable \
+    --min-os "15.0" \
+    --expected-public-key "$EXPECTED_PUB_KEY" \
+    --output "$APPCAST_X86"
+
+python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_X86" \
+    --expected-version "202612120000" \
+    --expected-short-version "1.7.0" \
+    --expected-channel stable \
+    --expected-download-url "https://github.com/RyouDYFZ/RecognizeMe/releases/download/v1.7.0/RecognizeMe-1.7.0-x86_64.pkg" \
+    --expected-hardware-requirements "none" \
+    --sign-update "$SIGN_UPDATE" \
+    ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"}
+
+if python3 "$ROOT/Packaging/verify_sparkle_appcast.py" \
+    --appcast "$APPCAST_X86" \
+    --expected-version "202612120000" \
+    --expected-short-version "1.7.0" \
+    --expected-channel stable \
+    --expected-hardware-requirements "arm64" >/dev/null 2>&1; then
+    echo "FAIL: verify_sparkle_appcast.py unexpectedly accepted x86_64 feed when expecting hardwareRequirements=arm64!" >&2
+    exit 1
+fi
+
 # Tamper tests: 1-byte mutation to PKG or appcast.xml MUST fail EdDSA verification!
 SIG_STABLE_2="$(python3 -c 'import re, sys; m=re.search(r"sparkle:edSignature=\"([^\"]+)\"", open(sys.argv[1]).read()); print(m.group(1))' "$APPCAST_4")"
 "$SIGN_UPDATE" ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"} --verify "$PKG_STABLE_2" "$SIG_STABLE_2"
@@ -427,4 +489,4 @@ if "$SIGN_UPDATE" ${VERIFY_SIGN_ARGS[@]+"${VERIFY_SIGN_ARGS[@]}"} --verify "$WOR
     exit 1
 fi
 
-echo "[PASS] T7: Dual-channel EdDSA PKG/appcast generation, release-notes templates, channel/monotonicity gates, and 1-byte tamper rejection verified."
+echo "[PASS] T7: Dual-channel & per-arch (arm64/x86_64) EdDSA PKG/appcast generation, release-notes templates, channel/monotonicity gates, and 1-byte tamper rejection verified."

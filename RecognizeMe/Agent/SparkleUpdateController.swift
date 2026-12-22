@@ -100,9 +100,29 @@ nonisolated struct SparkleUpdateAuditLog: Sendable {
 nonisolated enum SparkleUpdatePolicy {
     static let policyErrorDomain = "ryo.RecognizeMe.updater"
     static let betaChannelName = "beta"
+    static let intelFeedFileName = "appcast-x86_64.xml"
     static let deferredWhileLockedErrorCode = 100
     static let rejectedFeedSigningErrorCode = 101
     static let rejectedInsecureURLErrorCode = 102
+
+    /// Returns the Intel-specific Sparkle feed URL when running natively on Intel hardware so
+    /// Intel Macs receive `-x86_64.pkg` updates via `appcast-x86_64.xml`. On Apple Silicon Macs
+    /// (including Rosetta), returns `nil` so Sparkle reads `SUFeedURL` (`appcast.xml`, whose
+    /// items declare `<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>` and
+    /// deliver `-arm64.pkg`).
+    static func architectureFeedURLString(
+        baseFeedURLString: String?,
+        isIntelHardware: Bool
+    ) -> String? {
+        guard isIntelHardware,
+              let base = baseFeedURLString,
+              let url = URL(string: base),
+              url.scheme == "https",
+              url.lastPathComponent == "appcast.xml" else {
+            return nil
+        }
+        return url.deletingLastPathComponent().appendingPathComponent(intelFeedFileName).absoluteString
+    }
 
     /// Returns the Sparkle 2 allowed channels set for the current `receivePrereleaseUpdates` setting.
     /// Sparkle always includes the default (stable) channel implicitly; returning `["beta"]` opts into
@@ -612,7 +632,10 @@ final class SparkleUpdateController: NSObject, SPUUpdaterDelegate, @preconcurren
             return override
         }
         #endif
-        return nil
+        return SparkleUpdatePolicy.architectureFeedURLString(
+            baseFeedURLString: Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
+            isIntelHardware: HostPlatform.current.isIntelHardware
+        )
     }
 
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {

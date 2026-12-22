@@ -84,8 +84,8 @@ nonisolated final class LockScreenCameraFeed: NSObject, LockScreenCameraFeeding,
     private let minFrameIntervalSeconds: TimeInterval
     /// Minimum initial frames skipped after `startRunning()`.
     private let warmupFramesToSkip: Int
-    /// Minimum wall-clock duration skipped after the first sample buffer arrives so Apple Silicon
-    /// camera ISP auto-exposure, white balance, and temporal noise reduction converge before PAD.
+    /// Minimum wall-clock duration skipped after the first sample buffer arrives so camera
+    /// ISP auto-exposure, white balance, and temporal noise reduction converge before PAD.
     private let minWarmupDurationSeconds: TimeInterval
     /// Hard upper bound for waiting on `isAdjustingExposure` / `isAdjustingWhiteBalance` convergence.
     private let maxExposureSettleDurationSeconds: TimeInterval
@@ -135,7 +135,7 @@ nonisolated final class LockScreenCameraFeed: NSObject, LockScreenCameraFeeding,
         minFrameIntervalSeconds: TimeInterval = 0.10,
         warmupFramesToSkip: Int = 2,
         minWarmupDurationSeconds: TimeInterval = 0.75,
-        maxExposureSettleDurationSeconds: TimeInterval = 1.10
+        maxExposureSettleDurationSeconds: TimeInterval = HostPlatform.current.cameraExposureSettleCapSeconds
     ) {
         self.minFrameIntervalSeconds = max(0.03, minFrameIntervalSeconds)
         self.warmupFramesToSkip = max(0, warmupFramesToSkip)

@@ -14,6 +14,7 @@
 
 import CoreGraphics
 import Foundation
+import QuartzCore
 import Synchronization
 import Vision
 
@@ -64,9 +65,15 @@ nonisolated final class IdentityMatcher: Sendable {
         var lastResponse: AdjudicationFrameResponse?
         var didReportFirstFace: Bool = false
         var lastAcceptedFrameTimestamp: TimeInterval? = nil
+        var lastAcceptedFrameProcessingSeconds: TimeInterval = 0.0
         var firstAbsenceTimestamp: TimeInterval? = nil
         var pendingApproachSettle: Bool = false
     }
+
+    /// Upper bound on latency compensation added to `maxQuorumInterFrameGapSeconds` so slow
+    /// CPU/GPU inference never counts pipeline busy time as user absence while keeping stale
+    /// quorum expiration bounded.
+    static let maxPipelineLatencyCompensationSeconds: TimeInterval = 1.5
 
     let provider: any FacePrintModelProvider
     let aligner: FaceAligner
@@ -118,9 +125,38 @@ nonisolated final class IdentityMatcher: Sendable {
         state.withLock { $0.minFaceSpanRatio = clean }
     }
 
+    /// Evaluates whether the inter-frame gap since the last accepted quorum frame is stale.
+    /// Keeps the base `maxGapSeconds` (default 1.5 s) unchanged while stretching the window only
+    /// by the measured inference duration of the previous accepted frame (capped at
+    /// `maxPipelineLatencyCompensationSeconds = 1.5 s`) so pipeline busy time is not mistaken for
+    /// user absence on slower CPU/GPU hosts.
+    static func isQuorumGapStale(
+        frameTimestamp: TimeInterval,
+        lastAcceptedTimestamp: TimeInterval,
+        lastAcceptedProcessingSeconds: TimeInterval,
+        maxGapSeconds: TimeInterval
+    ) -> Bool {
+        guard maxGapSeconds > 0.0,
+              frameTimestamp.isFinite,
+              lastAcceptedTimestamp.isFinite else {
+            return false
+        }
+        if frameTimestamp < lastAcceptedTimestamp {
+            return true
+        }
+        let compensation: TimeInterval
+        if lastAcceptedProcessingSeconds.isFinite && lastAcceptedProcessingSeconds > 0.0 {
+            compensation = min(lastAcceptedProcessingSeconds, maxPipelineLatencyCompensationSeconds)
+        } else {
+            compensation = 0.0
+        }
+        return (frameTimestamp - lastAcceptedTimestamp) > (maxGapSeconds + compensation)
+    }
+
     /// Returns `true` when an in-progress partial quorum has gone stale (`> maxQuorumInterFrameGapSeconds`
-    /// since the last accepted frame, or non-monotonic clock regression), so the caller can silently recycle
-    /// the operation without contaminating a fresh arrival with stale frames or burning a failed attempt.
+    /// plus bounded previous-frame processing compensation since the last accepted frame, or
+    /// non-monotonic clock regression), so the caller can silently recycle the operation without
+    /// contaminating a fresh arrival with stale frames or burning a failed attempt.
     func isPartialQuorumStale(at timestamp: TimeInterval) -> Bool {
         guard maxQuorumInterFrameGapSeconds > 0.0, timestamp.isFinite else { return false }
         return state.withLock { s in
@@ -129,7 +165,12 @@ nonisolated final class IdentityMatcher: Sendable {
                   let lastAccepted = s.lastAcceptedFrameTimestamp else {
                 return false
             }
-            return timestamp < lastAccepted || (timestamp - lastAccepted) > maxQuorumInterFrameGapSeconds
+            return Self.isQuorumGapStale(
+                frameTimestamp: timestamp,
+                lastAcceptedTimestamp: lastAccepted,
+                lastAcceptedProcessingSeconds: s.lastAcceptedFrameProcessingSeconds,
+                maxGapSeconds: maxQuorumInterFrameGapSeconds
+            )
         }
     }
 
@@ -148,6 +189,7 @@ nonisolated final class IdentityMatcher: Sendable {
         s.lastResponse = nil
         s.didReportFirstFace = false
         s.lastAcceptedFrameTimestamp = nil
+        s.lastAcceptedFrameProcessingSeconds = 0.0
         s.firstAbsenceTimestamp = nil
         s.pendingApproachSettle = false
     }
@@ -176,6 +218,7 @@ nonisolated final class IdentityMatcher: Sendable {
         precomputedFaceCount: Int = 1,
         cameraSource: CameraSourceKind = .builtIn
     ) async throws -> MatcherProbeStepResult {
+        let processingStartedAt = CACurrentMediaTime()
         let activeConfig: (operationID: UUID, minFaceSpanRatio: Double, minDetectionConfidence: Double)? = state.withLock { s in
             guard let opID = s.activeOperationID else { return nil }
             return (opID, s.minFaceSpanRatio, s.minDetectionConfidence)
@@ -438,10 +481,12 @@ nonisolated final class IdentityMatcher: Sendable {
 
         let response = try await adjudicator.submitProbeFrame(probeFrame)
 
+        let processingDuration = max(0.0, CACurrentMediaTime() - processingStartedAt)
         let isFirstFace: Bool? = state.withLock { s in
             guard s.activeOperationID == operationID else { return nil }
             s.lastResponse = response
             s.lastAcceptedFrameTimestamp = timestamp
+            s.lastAcceptedFrameProcessingSeconds = processingDuration
             let first = !s.didReportFirstFace
             s.didReportFirstFace = true
             return first

@@ -3,7 +3,8 @@
 # Single compile entry point for every verification suite, so no suite keeps a hand-maintained
 # source list that silently drifts from the app (a missing file used to break EdgeLight).
 #
-# Usage: compile_suite.sh <output-binary> <app|settings|none> [extra swiftc args / .swift files...]
+# Usage: [SUITE_ARCH=arm64|x86_64] compile_suite.sh <output-binary> <app|settings|none> [extra swiftc args / .swift files...]
+#   SUITE_ARCH Target architecture slice (`arm64` default, or `x86_64` for cross-compile / Rosetta tests).
 #   app       RecognizeMeShared + every agent source except the @main entry and the Sparkle
 #             controller (which needs the Sparkle framework), plus Tools/SharedTestSupport.
 #   settings  RecognizeMeShared + RecognizeMeSettingsUI.
@@ -40,7 +41,7 @@ xcrun swiftc \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -warnings-as-errors \
     -parse-as-library \
-    -target arm64-apple-macos15.0 \
+    -target "${SUITE_ARCH:-arm64}-apple-macos15.0" \
     ${SOURCES[@]+"${SOURCES[@]}"} \
     "$@" \
     -o "$BIN"

@@ -2,7 +2,7 @@
 <installer-gui-script minSpecVersion="2">
     <title>RecognizeMe</title>
     <organization>ryo.RecognizeMe</organization>
-    <options customize="allow" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+    <options customize="allow" require-scripts="false" hostArchitectures="__HOST_ARCHITECTURES__" rootVolumeOnly="true"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
 
     <background file="background-light.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>

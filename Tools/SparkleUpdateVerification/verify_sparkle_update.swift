@@ -201,7 +201,37 @@ private nonisolated func testT2PolicyRules() throws {
     try check(SparkleUpdatePolicy.channelsAuditLabel([]) == "default", "Empty channels audit label must be default")
     try check(SparkleUpdatePolicy.channelsAuditLabel(["beta"]) == "default+beta", "Beta channels audit label must be default+beta")
 
-    print("[PASS] T2: SparkleUpdatePolicy fail-closed verification, HTTPS enforcement, channels policy, lock-screen deferral, and PKG relaunch rules verified.")
+    // Per-architecture Sparkle feed URL routing (Intel -> appcast-x86_64.xml; Apple Silicon -> default SUFeedURL).
+    let prodFeed = "https://github.com/RyouDYFZ/RecognizeMe/releases/latest/download/appcast.xml"
+    try check(
+        SparkleUpdatePolicy.architectureFeedURLString(baseFeedURLString: prodFeed, isIntelHardware: true)
+            == "https://github.com/RyouDYFZ/RecognizeMe/releases/latest/download/appcast-x86_64.xml",
+        "Intel hardware must map production appcast.xml to appcast-x86_64.xml"
+    )
+    try check(
+        SparkleUpdatePolicy.architectureFeedURLString(baseFeedURLString: prodFeed, isIntelHardware: false) == nil,
+        "Non-Intel hardware must return nil to keep default SUFeedURL"
+    )
+    try check(
+        SparkleUpdatePolicy.architectureFeedURLString(
+            baseFeedURLString: "http://github.com/RyouDYFZ/RecognizeMe/releases/latest/download/appcast.xml",
+            isIntelHardware: true
+        ) == nil,
+        "Insecure http:// base feed URL must not be rewritten"
+    )
+    try check(
+        SparkleUpdatePolicy.architectureFeedURLString(
+            baseFeedURLString: "https://github.com/RyouDYFZ/RecognizeMe/releases/latest/download/other.xml",
+            isIntelHardware: true
+        ) == nil,
+        "Base feed URL not ending in appcast.xml must not be rewritten"
+    )
+    try check(
+        SparkleUpdatePolicy.architectureFeedURLString(baseFeedURLString: nil, isIntelHardware: true) == nil,
+        "Nil base feed URL must return nil"
+    )
+
+    print("[PASS] T2: SparkleUpdatePolicy fail-closed verification, HTTPS enforcement, per-arch feed routing, channels policy, lock-screen deferral, and PKG relaunch rules verified.")
 }
 
 // MARK: - T3: Audit Log Persistence & Schema Integrity

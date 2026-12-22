@@ -16,6 +16,7 @@
 #     --output <path-to-appcast.xml> \
 #     [--channel stable|beta] \
 #     [--min-os 15.0] \
+#     [--hardware-requirements arm64] \
 #     [--release-notes-url <https://github.com/.../releases/tag/vX.Y.Z>] \
 #     [--release-notes-markdown <path-to-md-file>] \
 #     [--previous-appcast <path-to-previous-appcast.xml>] \
@@ -37,6 +38,7 @@ BUILD_VERSION=""
 SHORT_VERSION=""
 CHANNEL="stable"
 MIN_OS="15.0"
+HARDWARE_REQUIREMENTS=""
 RELEASE_NOTES_URL=""
 RELEASE_NOTES_MD=""
 PREVIOUS_APPCAST=""
@@ -49,7 +51,7 @@ SPARKLE_BIN_DIR=""
 ALLOW_HTTP=0
 
 usage() {
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -82,6 +84,11 @@ while [ $# -gt 0 ]; do
         --min-os)
             [ $# -ge 2 ] || { echo "ERROR: --min-os requires a value." >&2; exit 2; }
             MIN_OS="$2"
+            shift 2
+            ;;
+        --hardware-requirements)
+            [ $# -ge 2 ] || { echo "ERROR: --hardware-requirements requires a value." >&2; exit 2; }
+            HARDWARE_REQUIREMENTS="$2"
             shift 2
             ;;
         --release-notes-url)
@@ -168,6 +175,13 @@ case "$CHANNEL" in
         exit 2
         ;;
 esac
+
+if [ -n "$HARDWARE_REQUIREMENTS" ]; then
+    if [[ ! "$HARDWARE_REQUIREMENTS" =~ ^[a-z0-9_,]+$ ]]; then
+        echo "ERROR: Invalid --hardware-requirements '$HARDWARE_REQUIREMENTS' (allowed pattern: ^[a-z0-9_,]+$)." >&2
+        exit 2
+    fi
+fi
 
 if [ "$ALLOW_HTTP" -eq 0 ]; then
     if [[ "$DOWNLOAD_URL" != https://* ]]; then
@@ -303,7 +317,8 @@ PYTHONPATH="$(cd "$(dirname "$0")" && pwd)" python3 -B - \
     "$RELEASE_NOTES_URL" \
     "$RELEASE_NOTES_MD" \
     "$PREVIOUS_APPCAST" \
-    "$MAX_ITEMS" <<'PY'
+    "$MAX_ITEMS" \
+    "$HARDWARE_REQUIREMENTS" <<'PY'
 import email.utils
 import html
 import re
@@ -325,6 +340,7 @@ from sparkle_history import SPARKLE_NS, item_value, previous_items, validate_ed2
     release_notes_md_path,
     previous_appcast_path,
     max_items_raw,
+    hardware_requirements,
 ) = sys.argv[1:]
 
 max_items = max(1, int(max_items_raw))
@@ -432,6 +448,10 @@ new_item_lines = [
     f"      <sparkle:shortVersionString>{xml_escape(short_version)}</sparkle:shortVersionString>",
     f"      <sparkle:minimumSystemVersion>{xml_escape(min_os)}</sparkle:minimumSystemVersion>",
 ]
+if hardware_requirements:
+    new_item_lines.append(
+        f"      <sparkle:hardwareRequirements>{xml_escape(hardware_requirements)}</sparkle:hardwareRequirements>"
+    )
 if release_channel == "beta":
     new_item_lines.append("      <sparkle:channel>beta</sparkle:channel>")
 if release_notes_url:

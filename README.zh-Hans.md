@@ -18,7 +18,7 @@
   </p>
 </div>
 
-RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别应用。
+RecognizeMe 是一款运行在 Mac（支持 Apple Silicon 与 Intel 机型）上的本地锁屏面容识别应用。
 
 ## 界面预览
 
@@ -40,13 +40,29 @@ RecognizeMe 是一款运行在 Apple Silicon Mac 上的本地锁屏面容识别�
 
 ## 系统要求
 
-RecognizeMe 需要运行 **macOS 15 或更高版本**的 Apple Silicon Mac。优先使用内置摄像头（或 Apple 外接显示器摄像头）；在没有可用内置或 Apple 显示器摄像头的 Mac 上，可在应用内确认后使用受支持的物理外接摄像头。
+RecognizeMe 以 Universal 通用二进制形式原生支持 **Apple Silicon Mac（macOS 15 及以上）** 与 **Intel Mac（macOS 15–26；macOS 27 仅支持 Apple Silicon）**。优先使用内置摄像头（或 Apple 外接显示器摄像头）；在没有可用内置或 Apple 显示器摄像头的 Mac 上，可在应用内确认后使用受支持的物理外接摄像头。
 
 在 macOS 26 及以上版本中，录入光环与引导按钮会使用原生 Liquid Glass 样式；macOS 15 会自动回退为视觉一致的半透明样式。
 
+### 在 Intel Mac 上运行
+
+Intel Mac 支持完整的人脸录入、双裁决锁屏解锁、神经网络活体防伪及双宿主设置界面；受硬件差异影响，部分行为与 Apple Silicon 存在如下区别（性能设计与真机验收清单详见 [Intel Mac 支持与验证指南](docs/intel-mac-support.md)）：
+
+- **无神经网络引擎（ANE），使用 CPU/GPU 推理**：ArcFace 与 AntiSpoof 模型保持 `.all` 计算单元（Intel 上由 CPU + GPU 执行），配合锁屏预热、解锁态后台一次性计算缓存预编译（消除首次使用时的 GPU 着色器编译卡顿）、双显卡 Intel MacBook Pro 优先集显，以及有界的仲裁帧间隔延迟补偿与推理中宽限期，保障解锁体验流畅。
+- **无 Apple Silicon SPU 环境光传感器（ALS）**：锁屏在场检测自动降级为仅交互唤醒（`interactionOnly`），摄像头保持关闭直至操作键盘、鼠标或触控板；开启 **锁屏后延迟解锁** 时同样需通过交互唤醒，不触发 ALS“离开→返回”检测。
+- **暗光检测与 Edge Light**：录入亮度反馈与 Edge Light 暗光检测自动回退为摄像头曝光/帧亮度路径（出帧时生效）；若当前系统或机型缺少私有 `DisplayServices` 亮度符号，Edge Light 仍正常显示补光边框，仅跳过屏幕亮度临时拉升。
+- **无物理刘海**：自动采用顶部悬浮胶囊（`floatingTopPill`）HUD 形态。
+- **内置与外接摄像头**：内置 FaceTime HD 摄像头通过 `AppleCamera` DAL 或仅限 Intel 且严格限定 `'bltn'` 传输类型的 UVC/VDC 规则识别，建议通过 **导出日志…** 在 `diagnostics-summary.json` 中确认本机摄像头识别状态；同时支持经确认的物理外接摄像头。
+
 ## 安装
 
-可以从 [Releases 页面](https://github.com/RyouDYFZ/RecognizeMe/releases) 下载最新的 `.pkg` 安装包。
+可以从 [Releases 页面](https://github.com/RyouDYFZ/RecognizeMe/releases) 下载最新的 `.pkg` 安装包。每个版本均提供三种安装包产物（均附带同名 `.sha256` 校验文件）：
+
+- `RecognizeMe-<version>-universal.pkg` — 通用安装包（支持 Apple Silicon 与 Intel Mac）
+- `RecognizeMe-<version>-arm64.pkg` — Apple Silicon 专用安装包（设置宿主保留 `arm64e` 指针认证）
+- `RecognizeMe-<version>-x86_64.pkg` — Intel 专用安装包（`x86_64`）
+
+通过 Sparkle 自动更新时会自动匹配本机架构（Apple Silicon 通过 `appcast.xml` 推送 `-arm64.pkg`，Intel 通过 `appcast-x86_64.xml` 推送 `-x86_64.pkg`）。
 
 安装包会同时安装以下两项内容：
 
@@ -213,7 +229,7 @@ git lfs pull
 git submodule update --init --recursive
 ```
 
-`RecognizeMe.xcodeproj/project.xcproj` 使用 Xcode 27 JSON 工程格式和 macOS 26/27 SDK API，本地编译需要 Xcode 27 及以上版本：
+`RecognizeMe.xcodeproj/project.xcproj` 使用 Xcode 27 JSON 工程格式和 macOS 26/27 SDK API，因此从源码编译需要运行 **Xcode 27 及以上版本的 Apple Silicon 构建机**（Xcode 27 仅支持在 Apple Silicon 上安装运行）。构建产物为 **Universal 通用二进制**（`RecognizeMe.app` 包含 `arm64 + x86_64`；`RecognizeMe.prefPane` 与 `RecognizeMe Settings.app` 包含 `arm64 + arm64e + x86_64`）。Intel 真机测试与交叉编译基准工具流程见 [Intel Mac 支持与验证指南](docs/intel-mac-support.md)：
 
 ```bash
 xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release build

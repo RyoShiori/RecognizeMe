@@ -56,7 +56,9 @@ private nonisolated final class DisplayServicesSymbols: @unchecked Sendable {
     }
 }
 
-/// Live Apple Silicon / macOS display brightness driver backed by `DisplayServices.framework`.
+/// Live macOS display brightness driver backed by `DisplayServices.framework`.
+/// If private framework symbols are absent on a given host or OS version, `isAvailable`
+/// evaluates to `false` and Edge Light operates without display brightness boost.
 @MainActor
 final class SystemDisplayBrightnessDriver: DisplayBrightnessControlling {
     private let symbols: DisplayServicesSymbols
@@ -94,7 +96,7 @@ final class SystemDisplayBrightnessDriver: DisplayBrightnessControlling {
         _ = smooth
         guard value.isFinite else { return false }
         let clamped = min(1.0, max(0.0, value))
-        // Empirical macOS 27.3 Apple Silicon check: `DisplayServicesSetBrightnessSmooth` can silently no-op
+        // Empirical macOS 27.3 check: `DisplayServicesSetBrightnessSmooth` can silently no-op
         // while `DisplayServicesSetBrightness` applies deterministically in ~0.006 ms (smoothness is driven
         // by our synchronized 60 Hz S-curve ramp in `LockScreenEdgeLightBrightnessController`).
         if let setBrightnessFn = symbols.setBrightnessFn, setBrightnessFn(displayID, clamped) == 0 {

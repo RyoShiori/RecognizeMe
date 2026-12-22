@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # RecognizeMe Unified PKG Builder
 #
-# Builds `RecognizeMe.app`, `RecognizeMe.prefPane`, and `RecognizeMe Settings.app` in Release mode,
-# verifies strict 3-way version parity and signing consistency, attaches bilingual (zh-Hans / en)
-# Light & Dark installer UI resources (Welcome, ReadMe, Component Licenses, Conclusion, Retina watermarks),
-# and produces a single customizable macOS installer package:
+# Builds `RecognizeMe.app`, `RecognizeMe.prefPane`, and `RecognizeMe Settings.app` once as
+# Universal binaries in Release mode, optionally thins staged bundles into architecture-specific
+# variants (`universal` | `arm64` | `x86_64`) prior to signing, verifies strict 3-way version
+# parity, exact Mach-O slices, and signing consistency, attaches bilingual (zh-Hans / en) Light &
+# Dark installer UI resources (Welcome, ReadMe, Component Licenses, Conclusion, Retina watermarks),
+# and produces a customizable macOS installer package:
 #   - `/Applications/RecognizeMe.app` (required core agent)
 #   - `/Library/PreferencePanes/RecognizeMe.prefPane` (Host A — selected by default)
 #   - `/Applications/RecognizeMe Settings.app` (Host B — optional via Customize)
@@ -17,11 +19,15 @@
 #   --stage <stage>      Run a specific pipeline stage instead of all stages:
 #                          all (default) | build | sign | package | notarize | verify
 #   --channel <chan>     Release channel: stable (default) | beta
-#                          (beta compiles RecognizeMeBeta.icon and auto-generates beta prefPane icns)
+#                          (beta compiles RecognizeMeBeta.icon and auto-generated beta prefPane icns)
+#   --arch <variant>     Target installer architecture variant:
+#                          universal (default: arm64+x86_64 app, arm64+arm64e+x86_64 settings)
+#                          arm64     (Apple Silicon: arm64 app, arm64+arm64e settings)
+#                          x86_64    (Intel: x86_64 app & settings)
 #   --pkg <path>         Explicit path to an existing `.pkg` (for `--stage notarize` or `verify`)
 #   --version <ver>      Override MARKETING_VERSION (stable: X.Y[.Z]; beta: X.Y[.Z]-beta.N)
 #   --build <num>        Override CFBundleVersion / build number (default: timestamp YYYYMMDDHHMM)
-#   --pkg-name <file>    Override output PKG filename (default: RecognizeMe-<version>.pkg)
+#   --pkg-name <file>    Override output PKG filename (default: RecognizeMe-<version>-<arch>.pkg)
 #   --write-icon-hashes <path>            Write reference icon SHA-256 values during `--stage build`
 #   --ref-stable-app-icns-sha256 <hex>    Expected stable app `.icns` SHA-256 for cross-runner verify
 #   --ref-beta-app-icns-sha256 <hex>      Expected beta app `.icns` SHA-256 for cross-runner verify
@@ -45,11 +51,12 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 STAGE="all"
 CHANNEL=""
+ARCH_VARIANT="universal"
 EXPLICIT_PKG_PATH=""
 OVERRIDE_VERSION=""
 OVERRIDE_BUILD=""
@@ -75,6 +82,11 @@ while [ $# -gt 0 ]; do
         --channel)
             [ $# -ge 2 ] || { echo "ERROR: --channel requires a value." >&2; exit 2; }
             CHANNEL="$2"
+            shift 2
+            ;;
+        --arch)
+            [ $# -ge 2 ] || { echo "ERROR: --arch requires a value." >&2; exit 2; }
+            ARCH_VARIANT="$2"
             shift 2
             ;;
         --pkg)
@@ -158,6 +170,28 @@ case "$STAGE" in
         ;;
     *)
         echo "ERROR: Unknown --stage '$STAGE'. Expected one of: all, build, sign, package, notarize, verify." >&2
+        exit 2
+        ;;
+esac
+
+case "$ARCH_VARIANT" in
+    universal)
+        APP_EXPECTED_ARCHS=(arm64 x86_64)
+        SETTINGS_EXPECTED_ARCHS=(arm64 arm64e x86_64)
+        HOST_ARCHITECTURES="arm64,x86_64"
+        ;;
+    arm64)
+        APP_EXPECTED_ARCHS=(arm64)
+        SETTINGS_EXPECTED_ARCHS=(arm64 arm64e)
+        HOST_ARCHITECTURES="arm64"
+        ;;
+    x86_64)
+        APP_EXPECTED_ARCHS=(x86_64)
+        SETTINGS_EXPECTED_ARCHS=(x86_64)
+        HOST_ARCHITECTURES="x86_64"
+        ;;
+    *)
+        echo "ERROR: Unknown --arch '$ARCH_VARIANT'. Expected one of: universal, arm64, x86_64." >&2
         exit 2
         ;;
 esac
@@ -414,6 +448,13 @@ verify_bundle_metadata() {
         fi
     fi
 
+    local app_requires_native
+    app_requires_native=$(/usr/libexec/PlistBuddy -c "Print :LSRequiresNativeExecution" "$app_bundle/Contents/Info.plist" 2>/dev/null || true)
+    if [ "$app_requires_native" != "true" ]; then
+        echo "ERROR: RecognizeMe.app must set LSRequiresNativeExecution=true in Info.plist (got: '$app_requires_native')" >&2
+        exit 1
+    fi
+
     local app_su_feed app_su_pubkey app_su_autocheck app_su_interval app_su_autodownload app_su_signed_feed
     app_su_feed=$(/usr/libexec/PlistBuddy -c "Print :SUFeedURL" "$app_bundle/Contents/Info.plist" 2>/dev/null || true)
     app_su_pubkey=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$app_bundle/Contents/Info.plist" 2>/dev/null || true)
@@ -515,6 +556,73 @@ verify_bundle_metadata() {
         exit 1
     fi
     echo "    3-way version parity OK: ${APP_SHORT_VER} (${APP_BUILD_VER}) | channel=${CHANNEL} | icon=${APP_ICON_NAME} | minOS=${APP_MIN_OS} | BNDL:${pane_principal} | APPL:${settings_app_id}"
+}
+
+require_exact_archs() {
+    local binary="$1"
+    local label="$2"
+    shift 2
+    if [ ! -f "$binary" ]; then
+        echo "ERROR: Binary not found for architecture check ($label): $binary" >&2
+        exit 1
+    fi
+    local actual_sorted expected_sorted
+    actual_sorted="$(lipo -archs "$binary" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
+    expected_sorted="$(printf '%s\n' "$@" | sort | paste -sd ' ' -)"
+    if [ "$actual_sorted" != "$expected_sorted" ]; then
+        echo "ERROR: $label architecture slice mismatch (got: '$actual_sorted'; expected exact: '$expected_sorted')" >&2
+        exit 1
+    fi
+}
+
+verify_bundle_architectures() {
+    local variant="$1"
+    local app_bundle="$2"
+    local prefpane_bundle="$3"
+    local settings_app_bundle="$4"
+
+    local variant_label=""
+    local app_archs=()
+    local settings_archs=()
+    case "$variant" in
+        universal)
+            variant_label="Universal"
+            app_archs=(arm64 x86_64)
+            settings_archs=(arm64 arm64e x86_64)
+            ;;
+        arm64)
+            variant_label="arm64"
+            app_archs=(arm64)
+            settings_archs=(arm64 arm64e)
+            ;;
+        x86_64)
+            variant_label="x86_64"
+            app_archs=(x86_64)
+            settings_archs=(x86_64)
+            ;;
+        *)
+            echo "ERROR: Unknown architecture variant '$variant' in verify_bundle_architectures." >&2
+            exit 1
+            ;;
+    esac
+
+    require_exact_archs "$app_bundle/Contents/MacOS/RecognizeMe" "RecognizeMe.app" "${app_archs[@]}"
+    local sparkle_ver="$app_bundle/Contents/Frameworks/Sparkle.framework/Versions/B"
+    local sparkle_rel sparkle_bin
+    for sparkle_rel in \
+        "Sparkle" \
+        "Autoupdate" \
+        "Updater.app/Contents/MacOS/Updater" \
+        "XPCServices/Downloader.xpc/Contents/MacOS/Downloader" \
+        "XPCServices/Installer.xpc/Contents/MacOS/Installer"; do
+        sparkle_bin="$sparkle_ver/$sparkle_rel"
+        if [ "$sparkle_rel" = "Sparkle" ] || [ -f "$sparkle_bin" ]; then
+            require_exact_archs "$sparkle_bin" "Sparkle.framework/$sparkle_rel" "${app_archs[@]}"
+        fi
+    done
+    require_exact_archs "$prefpane_bundle/Contents/MacOS/RecognizeMe" "RecognizeMe.prefPane" "${settings_archs[@]}"
+    require_exact_archs "$settings_app_bundle/Contents/MacOS/RecognizeMe Settings" "RecognizeMe Settings.app" "${settings_archs[@]}"
+    echo "    ${variant_label} architectures OK: App(${app_archs[*]}) | Sparkle(${app_archs[*]}) | PrefPane(${settings_archs[*]}) | SettingsApp(${settings_archs[*]})"
 }
 
 compute_reference_icon_hashes() {
@@ -686,9 +794,9 @@ resolve_final_pkg_path() {
     elif [ -n "$OVERRIDE_PKG_NAME" ]; then
         FINAL_PKG="$OUT_DIR/$OVERRIDE_PKG_NAME"
     elif [ -n "$APP_SHORT_VER" ]; then
-        FINAL_PKG="$OUT_DIR/RecognizeMe-${APP_SHORT_VER}.pkg"
+        FINAL_PKG="$OUT_DIR/RecognizeMe-${APP_SHORT_VER}-${ARCH_VARIANT}.pkg"
     elif [ -n "$RESOLVED_VERSION" ]; then
-        FINAL_PKG="$OUT_DIR/RecognizeMe-${RESOLVED_VERSION}.pkg"
+        FINAL_PKG="$OUT_DIR/RecognizeMe-${RESOLVED_VERSION}-${ARCH_VARIANT}.pkg"
     else
         echo "ERROR: Could not determine PKG path. Pass --pkg <path> or --pkg-name <filename>." >&2
         exit 2
@@ -752,15 +860,18 @@ stage_build() {
         )
     fi
 
-    echo "==> [1/6] Building Release RecognizeMe.app, RecognizeMe.prefPane, & RecognizeMe Settings.app (channel $CHANNEL, icon $EXPECTED_APP_ICON_NAME, version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
-    # RecognizeMe embeds Sparkle.xcframework (arm64 + x86_64; no arm64e slice), while both
-    # settings hosts link only Apple system frameworks and retain arm64 + arm64e pointer authentication.
-    run_xcodebuild RecognizeMe "arm64"
-    run_xcodebuild RecognizeMeSettings "arm64 arm64e"
-    run_xcodebuild RecognizeMeSettingsApp "arm64 arm64e"
+    echo "==> [1/6] Building Release Universal RecognizeMe.app, RecognizeMe.prefPane, & RecognizeMe Settings.app (channel $CHANNEL, target arch $ARCH_VARIANT, icon $EXPECTED_APP_ICON_NAME, version ${RESOLVED_VERSION:-project-default}, build $BUILD_NUM, source: $VERSION_SOURCE)..."
+    # Compile once as Universal binaries (`arm64 + x86_64` for RecognizeMe.app / Sparkle;
+    # `arm64 + arm64e + x86_64` for both settings hosts, keeping arm64e pointer authentication on
+    # Apple Silicon). Thin variants (`--arch arm64` / `--arch x86_64`) are derived via `ditto --arch`
+    # prior to signing so all three installer variants share identical compiled code.
+    run_xcodebuild RecognizeMe "arm64 x86_64"
+    run_xcodebuild RecognizeMeSettings "arm64 arm64e x86_64"
+    run_xcodebuild RecognizeMeSettingsApp "arm64 arm64e x86_64"
 
-    echo "==> [2/6] Verifying 3-way version parity, minimum OS, compiled localizations, & required bundle Info.plist keys..."
+    echo "==> [2/6] Verifying 3-way version parity, Universal architectures, minimum OS, compiled localizations, & required bundle Info.plist keys..."
     verify_bundle_metadata "$APP_SRC" "$PREFPANE_SRC" "$SETTINGS_APP_SRC" 1
+    verify_bundle_architectures universal "$APP_SRC" "$PREFPANE_SRC" "$SETTINGS_APP_SRC"
     python3 "$ROOT/Tools/verify_localization.py" \
       --skip-source-checks \
       --verify-bundle "$APP_SRC" \
@@ -839,12 +950,43 @@ sign_sparkle_framework() {
     codesign "${common_args[@]}" "$sparkle_fw"
 }
 
+thin_bundle_in_place() {
+    local src="$1"
+    shift
+    local tmp="${src}.thin.$$"
+    rm -rf "$tmp"
+    ditto --norsrc --noextattr "$@" "$src" "$tmp"
+    rm -rf "$src"
+    mv "$tmp" "$src"
+    xattr -cr "$src"
+}
+
+thin_staged_bundles_for_variant() {
+    if [ "$ARCH_VARIANT" = "universal" ]; then
+        return 0
+    fi
+    echo "    Thinning staged bundles for architecture variant '$ARCH_VARIANT' via ditto --arch..."
+    local app_ditto_args=()
+    local settings_ditto_args=()
+    local a
+    for a in "${APP_EXPECTED_ARCHS[@]}"; do
+        app_ditto_args+=(--arch "$a")
+    done
+    for a in "${SETTINGS_EXPECTED_ARCHS[@]}"; do
+        settings_ditto_args+=(--arch "$a")
+    done
+    thin_bundle_in_place "$STAGE_APP/RecognizeMe.app" "${app_ditto_args[@]}"
+    thin_bundle_in_place "$STAGE_PREFPANE/RecognizeMe.prefPane" "${settings_ditto_args[@]}"
+    thin_bundle_in_place "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" "${settings_ditto_args[@]}"
+}
+
 stage_sign() {
-    echo "==> [3/6] Code signing check & TCC/Keychain identity consistency guard..."
+    echo "==> [3/6] Code signing check & TCC/Keychain identity consistency guard (arch: $ARCH_VARIANT)..."
     if [ ! -d "$STAGE_APP/RecognizeMe.app" ] || [ ! -d "$STAGE_PREFPANE/RecognizeMe.prefPane" ] || [ ! -d "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" ]; then
         echo "ERROR: Staged bundles not found under $STAGE_APP / $STAGE_PREFPANE / $STAGE_SETTINGS_APP. Run --stage build first." >&2
         exit 1
     fi
+    thin_staged_bundles_for_variant
     xattr -cr "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
 
     CODESIGN_KEYCHAIN_ARGS=()
@@ -958,6 +1100,11 @@ PY_ENT
     codesign --verify --deep --strict "$STAGE_PREFPANE/RecognizeMe.prefPane"
     codesign --verify --deep --strict "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
 
+    verify_bundle_architectures "$ARCH_VARIANT" \
+      "$STAGE_APP/RecognizeMe.app" \
+      "$STAGE_PREFPANE/RecognizeMe.prefPane" \
+      "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
+
     if [ "$ACTIVE_SIGN_LABEL" != "ad-hoc (--allow-adhoc)" ]; then
         local app_team_id sparkle_team_id pane_team_id settings_app_team_id
         app_team_id="$(codesign -dvv "$STAGE_APP/RecognizeMe.app" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2; exit}')"
@@ -981,6 +1128,10 @@ stage_package() {
     if [ -z "$APP_SHORT_VER" ] || [ -z "$APP_BUILD_VER" ] || [ -z "$APP_MIN_OS" ]; then
         verify_bundle_metadata "$STAGE_APP/RecognizeMe.app" "$STAGE_PREFPANE/RecognizeMe.prefPane" "$STAGE_SETTINGS_APP/RecognizeMe Settings.app" 0
     fi
+    verify_bundle_architectures "$ARCH_VARIANT" \
+      "$STAGE_APP/RecognizeMe.app" \
+      "$STAGE_PREFPANE/RecognizeMe.prefPane" \
+      "$STAGE_SETTINGS_APP/RecognizeMe Settings.app"
 
     mkdir -p "$STAGE_RESOURCES" "$SCRIPTS_APP" "$SCRIPTS_PREFPANE" "$SCRIPTS_SETTINGS_APP" "$COMP_DIR" "$OUT_DIR"
 
@@ -1112,6 +1263,7 @@ EOF_SETTINGS_APP_PLIST
     sed \
       -e "s/__VERSION__/${app_pkg_ver}/g" \
       -e "s/__MIN_OS_VERSION__/${APP_MIN_OS}/g" \
+      -e "s/__HOST_ARCHITECTURES__/${HOST_ARCHITECTURES}/g" \
       "$PACKAGING_DIR/distribution.xml" > "$dist_xml"
 
     resolve_final_pkg_path
@@ -1226,6 +1378,7 @@ stage_verify() {
     local expanded_settings_app="$expand_dir/RecognizeMeSettingsApp.pkg/Payload/RecognizeMe Settings.app"
 
     verify_bundle_metadata "$expanded_app" "$expanded_prefpane" "$expanded_settings_app" 0
+    verify_bundle_architectures "$ARCH_VARIANT" "$expanded_app" "$expanded_prefpane" "$expanded_settings_app"
     verify_bundle_icons "$expanded_app" "$expanded_prefpane" "$expanded_settings_app"
     python3 "$ROOT/Tools/verify_localization.py" \
       --skip-source-checks \
@@ -1261,12 +1414,7 @@ stage_verify() {
     test -f "$expanded_settings_app/Contents/Resources/manifest.json"
     test ! -e "$expanded_settings_app/Contents/Frameworks/Sparkle.framework"
 
-    local settings_app_archs settings_app_entitlements_xml
-    settings_app_archs="$(lipo -archs "$expanded_settings_app/Contents/MacOS/RecognizeMe Settings")"
-    if [[ " $settings_app_archs " != *" arm64 "* ]] || [[ " $settings_app_archs " != *" arm64e "* ]]; then
-        echo "ERROR: RecognizeMe Settings.app must contain both arm64 and arm64e slices (got: $settings_app_archs)" >&2
-        exit 1
-    fi
+    local settings_app_entitlements_xml
     settings_app_entitlements_xml="$(codesign -d --entitlements :- "$expanded_settings_app" 2>/dev/null || true)"
     if printf '%s' "$settings_app_entitlements_xml" | grep -q "com.apple.security.device.camera"; then
         echo "ERROR: RecognizeMe Settings.app must NOT carry com.apple.security.device.camera entitlement" >&2
@@ -1299,6 +1447,7 @@ stage_verify() {
         done
     done
     grep -q 'customize="allow"' "$expand_dir/Distribution"
+    grep -q "hostArchitectures=\"${HOST_ARCHITECTURES}\"" "$expand_dir/Distribution"
     grep -q "pm_install_check" "$expand_dir/Distribution"
     grep -q "pm_default_select_prefpane" "$expand_dir/Distribution"
     grep -q "pm_default_select_settings_app" "$expand_dir/Distribution"
@@ -1308,7 +1457,7 @@ stage_verify() {
     grep -q "choice_prefpane" "$expand_dir/Distribution"
     grep -q "choice_settings_app" "$expand_dir/Distribution"
     grep -q "os-version min=\"${APP_MIN_OS}\"" "$expand_dir/Distribution"
-    if grep -qE "__VERSION__|__MIN_OS_VERSION__" "$expand_dir/Distribution"; then
+    if grep -qE "__VERSION__|__MIN_OS_VERSION__|__HOST_ARCHITECTURES__" "$expand_dir/Distribution"; then
         echo "ERROR: Unsubstituted placeholder found in Distribution XML!" >&2
         exit 1
     fi
@@ -1324,6 +1473,7 @@ print_summary() {
     echo "================================================================"
     echo "PKG_BUILD_AND_VERIFY_OK"
     echo "  Installer : $FINAL_PKG ($pkg_size)"
+    echo "  Arch      : ${ARCH_VARIANT} (hostArchitectures=${HOST_ARCHITECTURES})"
     echo "  Channel   : ${CHANNEL} (icon: ${EXPECTED_APP_ICON_NAME})"
     echo "  Version   : ${APP_SHORT_VER} (build ${APP_BUILD_VER}, minOS ${APP_MIN_OS})"
     echo "  Signing   : ${ACTIVE_SIGN_LABEL:-unknown}"

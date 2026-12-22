@@ -91,6 +91,13 @@ jobs:
           set -euo pipefail
           bash Tools/DualHostSettingsVerification/run_verify_dual_host.sh
 
+      - name: Platform Compatibility Verification (run_verify_platform_compat.sh)
+        id: platform_compat
+        if: ${{ !cancelled() && (success() || failure()) && steps.select_xcode.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          bash Tools/PlatformCompatibilityVerification/run_verify_platform_compat.sh
+
       - name: Write verification summary
         if: always()
         env:
@@ -101,6 +108,7 @@ jobs:
           OUTCOME_CORE_SECURITY: ${{ steps.core_security.outcome }}
           OUTCOME_EDGE_LIGHT: ${{ steps.edge_light.outcome }}
           OUTCOME_DUAL_HOST: ${{ steps.dual_host.outcome }}
+          OUTCOME_PLATFORM_COMPAT: ${{ steps.platform_compat.outcome }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ### Verification Suites (\`${XCODE_VERSION:-unknown}\`)
@@ -113,6 +121,7 @@ jobs:
           | Core Security | \`Tools/CoreSecurityVerification/run_verify_core_security.sh\` | \`${OUTCOME_CORE_SECURITY:-skipped}\` |
           | Edge Light | \`Tools/EdgeLightVerification/run_verify_edge_light.sh\` | \`${OUTCOME_EDGE_LIGHT:-skipped}\` |
           | Dual-Host Settings | \`Tools/DualHostSettingsVerification/run_verify_dual_host.sh\` | \`${OUTCOME_DUAL_HOST:-skipped}\` |
+          | Platform Compatibility | \`Tools/PlatformCompatibilityVerification/run_verify_platform_compat.sh\` | \`${OUTCOME_PLATFORM_COMPAT:-skipped}\` |
           EOF
 
   localization:

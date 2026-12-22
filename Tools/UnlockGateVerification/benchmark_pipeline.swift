@@ -7,6 +7,7 @@ import Synchronization
 /// compute using synthetic pixels and temporary stores (zero real camera/Keychain mutations).
 @MainActor
 func benchmarkPipeline(appURL: URL) async throws {
+    print("platform \(HostPlatform.current.telemetrySummary)")
     guard let bundle = Bundle(url: appURL) else { throw CocoaError(.fileReadNoSuchFile) }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("recognizeme-benchmark-\(UUID())")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -88,6 +89,12 @@ func benchmarkPipeline(appURL: URL) async throws {
         configurationDisplayAngle: 0, effectivePitchOffsetDegrees: 0, samplesByDirection: samples
     )
 
+    guard let padRect = AntiSpoofCropSpec.cropRect(
+        visionBoundingBox: faceBBox720,
+        imageWidth: CGFloat(width720),
+        imageHeight: CGFloat(height720)
+    ) else { throw CocoaError(.coderInvalidValue) }
+
     // 1. Startup, cold model loads, and cold-after-evict 25-crop enrollment (1 warmup + 9 measured).
     for iteration in 0..<10 {
         let firstCalibration = Mutex<UInt64?>(nil)
@@ -152,12 +159,35 @@ func benchmarkPipeline(appURL: URL) async throws {
         await runtime.preloadModels()
         let preloadEnd = now()
 
+        let firstFrameStart = now()
+        let postPreloadFP = try runtime.resolveProvider()
+        let postPreloadPAD = try runtime.resolveAntiSpoofingProvider()
+        let postPreloadAligner = runtime.resolveAligner()
+        let postPreloadEvaluator = AntiSpoofingEvaluator(
+            modelProvider: postPreloadPAD,
+            auditLogURL: dir.appendingPathComponent("pad-first-frame.jsonl")
+        )
+        let firstPadTask = Task.detached(priority: .userInitiated) {
+            let crop = AntiSpoofCropExtractor.extractGrayscaleCrop(
+                from: image720, cropRectTopLeft: padRect, targetSideLength: 384
+            )
+            return postPreloadEvaluator.evaluateFrameLivenessPure(grayscaleCrop384: crop, landmarks: landmarks720)
+        }
+        guard let firstAligned = postPreloadAligner.alignAndExtractGrayscale(
+            from: image720, targetSideLength: 112, precomputedFivePoints: landmarks720
+        ) else { throw CocoaError(.coderInvalidValue) }
+        let firstFPOut = try postPreloadFP.extractFacePrint(from: firstAligned)
+        let firstPadEval = await firstPadTask.value
+        _ = postPreloadEvaluator.commitPrecomputedFrame(firstPadEval, embedding: firstFPOut.embedding, landmarks: landmarks720)
+        let firstFrameEnd = now()
+
         if iteration > 0 {
             durations["start_to_listener_calibration", default: []].append(listening - start)
             durations["start_to_startup_ready_mock", default: []].append(fullStartupDone - start)
             durations["start_to_startup_ready_real", default: []].append(realDone - realStart)
             durations["two_concurrent_faceprint_loads", default: []].append(loaded - loading)
             durations["model_preload_both_concurrent", default: []].append(preloadEnd - preloadStart)
+            durations["first_frame_after_preload", default: []].append(firstFrameEnd - firstFrameStart)
             durations["enroll_25_crops", default: []].append(saved - saving)
             durations["enroll_25_crops_warm", default: []].append(warmSaved - warmSaving)
         }
@@ -167,11 +197,6 @@ func benchmarkPipeline(appURL: URL) async throws {
     let fpProvider = try runtime.resolveProvider()
     let padProvider = try runtime.resolveAntiSpoofingProvider()
     let aligner = runtime.resolveAligner()
-    guard let padRect = AntiSpoofCropSpec.cropRect(
-        visionBoundingBox: faceBBox720,
-        imageWidth: CGFloat(width720),
-        imageHeight: CGFloat(height720)
-    ) else { throw CocoaError(.coderInvalidValue) }
 
     // Warm up CoreML plans once before steady-state timing.
     if let warmAlign = aligner.alignAndExtractGrayscale(from: image720, targetSideLength: 112, precomputedFivePoints: landmarks720),

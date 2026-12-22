@@ -7,7 +7,7 @@
 //  Dual-Verdict Recognition Pipeline:
 //    - Owns the isolated `UnlockAdjudicator` (encrypted `TemplateVault` + Keychain `EscrowSecretVault`
 //      + private self-calibrated `ProbabilityCalibrator`)
-//    - Lazily loads `ArcFaceCoreMLProvider` (CoreML fp16 on Apple Silicon ANE)
+//    - Lazily loads `ArcFaceCoreMLProvider` (CoreML fp16: ANE on Apple Silicon; CPU/GPU on Intel)
 //    - Produces `EnrollmentSession` (`FaceEnrollmentSampleConsumer` bridging directly
 //      to `FaceCaptureEngine` so in-memory enrollment crops are discarded upon template creation)
 //      and `AuthenticationSession` (full Dual-Verdict unlock resolution).
@@ -19,7 +19,31 @@
 
 import CoreML
 import Foundation
+import QuartzCore
 import Synchronization
+
+/// Telemetry summary returned by `RecognitionPipelineRuntime.preloadModels()` and
+/// `RecognitionPipelineRuntime.warmComputeCaches()`.
+nonisolated struct ModelPrewarmReport: Equatable, Sendable {
+    let facePrintLoadMs: Double
+    let facePrintWarmMs: Double
+    let facePrintSucceeded: Bool
+    let antiSpoofLoadMs: Double
+    let antiSpoofWarmMs: Double
+    let antiSpoofSucceeded: Bool
+
+    var telemetryDetail: String {
+        String(
+            format: "arcface(ok=%@ load=%.1fms warm=%.1fms) antispoof(ok=%@ load=%.1fms warm=%.1fms)",
+            String(facePrintSucceeded),
+            facePrintLoadMs,
+            facePrintWarmMs,
+            String(antiSpoofSucceeded),
+            antiSpoofLoadMs,
+            antiSpoofWarmMs
+        )
+    }
+}
 
 nonisolated final class RecognitionPipelineRuntime: Sendable {
     /// Each resource has its own lock so the two networks can load in parallel. A failed
@@ -78,16 +102,105 @@ nonisolated final class RecognitionPipelineRuntime: Sendable {
         cache.withLock { $0.aligner }.get { FaceAligner() }
     }
 
-    /// Concurrently preloads both CoreML models (ArcFace + AntiSpoof) off the caller's actor so
-    /// lock-onset warm-up completes inside the camera ISP warm-up window.
-    func preloadModels() async {
-        async let facePrint: Void = Task.detached(priority: .userInitiated) { [self] in
-            _ = try? self.resolveProvider()
+    /// Concurrently preloads and prewarms both CoreML models (ArcFace + AntiSpoof) off the caller's
+    /// actor so lock-onset warm-up initializes execution plans inside the camera ISP warm-up window.
+    /// Prewarm errors remain non-fatal here; session creation still enforces fail-closed loading.
+    @discardableResult
+    func preloadModels() async -> ModelPrewarmReport {
+        async let facePrintResult: (loadMs: Double, warmMs: Double, ok: Bool) = Task.detached(priority: .userInitiated) { [self] in
+            let start = CACurrentMediaTime()
+            guard let provider = try? self.resolveProvider() else {
+                return ((CACurrentMediaTime() - start) * 1000.0, 0.0, false)
+            }
+            let loadMs = (CACurrentMediaTime() - start) * 1000.0
+            if let prewarmable = provider as? any CoreMLPrewarmable {
+                do {
+                    let warmMs = try prewarmable.prewarm()
+                    return (loadMs, warmMs, true)
+                } catch {
+                    return (loadMs, 0.0, false)
+                }
+            }
+            return (loadMs, 0.0, true)
         }.value
-        async let antiSpoof: Void = Task.detached(priority: .userInitiated) { [self] in
-            _ = try? self.resolveAntiSpoofingProvider()
+
+        async let antiSpoofResult: (loadMs: Double, warmMs: Double, ok: Bool) = Task.detached(priority: .userInitiated) { [self] in
+            let start = CACurrentMediaTime()
+            guard let provider = try? self.resolveAntiSpoofingProvider() else {
+                return ((CACurrentMediaTime() - start) * 1000.0, 0.0, false)
+            }
+            let loadMs = (CACurrentMediaTime() - start) * 1000.0
+            if let prewarmable = provider as? any CoreMLPrewarmable {
+                do {
+                    let warmMs = try prewarmable.prewarm()
+                    return (loadMs, warmMs, true)
+                } catch {
+                    return (loadMs, 0.0, false)
+                }
+            }
+            return (loadMs, 0.0, true)
         }.value
-        _ = await (facePrint, antiSpoof)
+
+        let (fp, pad) = await (facePrintResult, antiSpoofResult)
+        return ModelPrewarmReport(
+            facePrintLoadMs: fp.loadMs,
+            facePrintWarmMs: fp.warmMs,
+            facePrintSucceeded: fp.ok,
+            antiSpoofLoadMs: pad.loadMs,
+            antiSpoofWarmMs: pad.warmMs,
+            antiSpoofSucceeded: pad.ok
+        )
+    }
+
+    /// Populates the OS Core ML / Metal compiled-kernel disk cache using independent, uncached
+    /// provider instances at `.utility` priority and drops them immediately afterward so `cache`
+    /// and resident idle RSS eviction semantics remain untouched.
+    func warmComputeCaches() async -> ModelPrewarmReport {
+        let bundle = self.bundle
+        let computeUnits = self.computeUnits
+        let auditURL = self.antiSpoofAuditLogURL
+
+        async let facePrintResult: (loadMs: Double, warmMs: Double, ok: Bool) = Task.detached(priority: .utility) {
+            let start = CACurrentMediaTime()
+            guard let provider = try? ArcFaceCoreMLProvider(bundle: bundle, computeUnits: computeUnits) else {
+                return ((CACurrentMediaTime() - start) * 1000.0, 0.0, false)
+            }
+            let loadMs = (CACurrentMediaTime() - start) * 1000.0
+            do {
+                let warmMs = try provider.prewarm()
+                return (loadMs, warmMs, true)
+            } catch {
+                return (loadMs, 0.0, false)
+            }
+        }.value
+
+        async let antiSpoofResult: (loadMs: Double, warmMs: Double, ok: Bool) = Task.detached(priority: .utility) {
+            let start = CACurrentMediaTime()
+            guard let provider = try? AntiSpoofCoreMLProvider(
+                bundle: bundle,
+                computeUnits: computeUnits,
+                auditLogURL: auditURL
+            ) else {
+                return ((CACurrentMediaTime() - start) * 1000.0, 0.0, false)
+            }
+            let loadMs = (CACurrentMediaTime() - start) * 1000.0
+            do {
+                let warmMs = try provider.prewarm()
+                return (loadMs, warmMs, true)
+            } catch {
+                return (loadMs, 0.0, false)
+            }
+        }.value
+
+        let (fp, pad) = await (facePrintResult, antiSpoofResult)
+        return ModelPrewarmReport(
+            facePrintLoadMs: fp.loadMs,
+            facePrintWarmMs: fp.warmMs,
+            facePrintSucceeded: fp.ok,
+            antiSpoofLoadMs: pad.loadMs,
+            antiSpoofWarmMs: pad.warmMs,
+            antiSpoofSucceeded: pad.ok
+        )
     }
 
     /// Releases cached CoreML models & shared `FaceAligner` when idle/unlocked so the resident daemon

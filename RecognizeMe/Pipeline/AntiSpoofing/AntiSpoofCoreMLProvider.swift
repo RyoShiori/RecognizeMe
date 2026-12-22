@@ -16,6 +16,7 @@
 //        1. `liveness_score [1, 1]` = raw uncalibrated `clip(0, +inf)(dot(emb, live_center))`
 //        2. `embedding [1, 256]`    = L2-normalized 256-d anti-spoofing embedding
 //        3. `log_cosine [1, 1]`     = Platt-calibrated bonafide probability in `(0, 1)`
+//    - CoreML compute: `.all` compute units (ANE on Apple Silicon; CPU/GPU on Intel).
 //    - Fail-closed discipline: any missing manifest/model, CoreML load error, contract violation,
 //      or runtime inference failure logs a zero-image JSONL audit event and fails closed.
 //
@@ -25,6 +26,7 @@ import AVFoundation
 import CoreGraphics
 import CoreML
 import Foundation
+import os
 import QuartzCore
 import Vision
 
@@ -117,18 +119,84 @@ nonisolated enum AntiSpoofCropExtractor {
         }
         guard drawn else { return nil }
 
-        // Bit-exact Rec.601 luminance matching OpenCV `cv2.COLOR_BGR2GRAY` via Accelerate NEON SIMD:
+        // Bit-exact Rec.601 luminance matching OpenCV `cv2.COLOR_BGR2GRAY` via Accelerate vImage
+        // SIMD (NEON on arm64, SSE/AVX on x86_64), verified bit-exact at runtime:
         // Y = (9798 * R + 19235 * G + 3735 * B + 16384) >> 15 (divisor 32768, post_bias 16384).
+        let gray: [UInt8]
+        if Self.isVImageRec601BitExact,
+           let simdGray = Self.rec601LumaVImage(rgbx: rgbx, side: side, bytesPerRow: bytesPerRow) {
+            gray = simdGray
+        } else {
+            gray = Self.rec601LumaScalar(rgbx: rgbx, side: side, bytesPerRow: bytesPerRow)
+        }
+
+        return GrayscaleFaceCrop(
+            sideLength: side,
+            pixels: gray,
+            usedFivePointAlignment: false
+        )
+    }
+
+    private static let logger = Logger(subsystem: "ryo.RecognizeMe", category: "AntiSpoofCropExtractor")
+
+    /// One-time runtime verification confirming that `vImageMatrixMultiply_ARGB8888ToPlanar8`
+    /// produces bit-identical Rec.601 luma bytes to the reference scalar formula on this host CPU.
+    static let isVImageRec601BitExact: Bool = {
+        let side = 64
+        let bytesPerRow = side * 4
         let pixelCount = side * side
-        var gray = [UInt8](repeating: 0, count: pixelCount)
+        var tile = [UInt8](repeating: 0, count: pixelCount * 4)
+        for i in 0..<pixelCount {
+            let offset = i * 4
+            tile[offset] = UInt8(i & 255)
+            tile[offset + 1] = UInt8((i * 7 + 13) & 255)
+            tile[offset + 2] = UInt8((i * 31 + 101) & 255)
+            tile[offset + 3] = 255
+        }
+        let scalar = rec601LumaScalar(rgbx: tile, side: side, bytesPerRow: bytesPerRow)
+        if let simd = rec601LumaVImage(rgbx: tile, side: side, bytesPerRow: bytesPerRow),
+           simd == scalar {
+            return true
+        }
+        logger.notice("[AntiSpoof] vImage Rec.601 luminance differed from scalar reference; using scalar fallback.")
+        return false
+    }()
+
+    /// Reference scalar Rec.601 luminance matching OpenCV `cv2.COLOR_BGR2GRAY`:
+    /// `Y = (9798 * R + 19235 * G + 3735 * B + 16384) >> 15`.
+    static func rec601LumaScalar(rgbx: [UInt8], side: Int, bytesPerRow: Int) -> [UInt8] {
+        var gray = [UInt8](repeating: 0, count: side * side)
+        rgbx.withUnsafeBufferPointer { src in
+            gray.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                for y in 0..<side {
+                    let rowStart = y * bytesPerRow
+                    let dstRowStart = y * side
+                    for x in 0..<side {
+                        let srcIdx = rowStart + x * 4
+                        let r = Int(s[srcIdx])
+                        let g = Int(s[srcIdx + 1])
+                        let b = Int(s[srcIdx + 2])
+                        d[dstRowStart + x] = UInt8((9798 * r + 19235 * g + 3735 * b + 16384) >> 15)
+                    }
+                }
+            }
+        }
+        return gray
+    }
+
+    /// SIMD Rec.601 luminance via `vImageMatrixMultiply_ARGB8888ToPlanar8` (NEON on arm64,
+    /// SSE/AVX on x86_64). Returns `nil` if `vImage` reports an error.
+    static func rec601LumaVImage(rgbx: [UInt8], side: Int, bytesPerRow: Int) -> [UInt8]? {
+        var gray = [UInt8](repeating: 0, count: side * side)
         var rec601Matrix: [Int16] = [9798, 19235, 3735, 0]
-        let simdError: vImage_Error = rgbx.withUnsafeMutableBytes { srcBuf in
+        let simdError: vImage_Error = rgbx.withUnsafeBytes { srcBuf in
             gray.withUnsafeMutableBytes { dstBuf in
                 guard let srcPtr = srcBuf.baseAddress, let dstPtr = dstBuf.baseAddress else {
                     return kvImageNullPointerArgument
                 }
                 var srcVImage = vImage_Buffer(
-                    data: srcPtr,
+                    data: UnsafeMutableRawPointer(mutating: srcPtr),
                     height: vImagePixelCount(side),
                     width: vImagePixelCount(side),
                     rowBytes: bytesPerRow
@@ -150,27 +218,7 @@ nonisolated enum AntiSpoofCropExtractor {
                 )
             }
         }
-        if simdError != kvImageNoError {
-            rgbx.withUnsafeBufferPointer { src in
-                gray.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                    var srcIdx = 0
-                    for i in 0..<pixelCount {
-                        let r = Int(s[srcIdx])
-                        let g = Int(s[srcIdx + 1])
-                        let b = Int(s[srcIdx + 2])
-                        d[i] = UInt8((9798 * r + 19235 * g + 3735 * b + 16384) >> 15)
-                        srcIdx += 4
-                    }
-                }
-            }
-        }
-
-        return GrayscaleFaceCrop(
-            sideLength: side,
-            pixels: gray,
-            usedFivePointAlignment: false
-        )
+        return simdError == kvImageNoError ? gray : nil
     }
 
     /// Convenience wrapper computing `AntiSpoofCropSpec.cropRect` from `visionBoundingBox` and
@@ -302,7 +350,7 @@ nonisolated enum AntiSpoofProviderError: Error, LocalizedError, Equatable, Senda
 
 // MARK: - Native Swift CoreML 3-Port PAD Provider
 
-nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unchecked Sendable {
+nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, CoreMLPrewarmable, @unchecked Sendable {
     static let expectedEmbeddingDimension: Int = 256
     static let inputFeatureName: String = "facecrop"
     static let livenessScoreFeatureName: String = "liveness_score"
@@ -404,7 +452,7 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
             throw err
         }
 
-        // 3. Load CoreML model with `.all` compute units (ANE + GPU + CPU).
+        // 3. Load CoreML model with `.all` compute units (ANE + GPU + CPU on Apple Silicon; GPU + CPU on Intel).
         let loadedModel: MLModel
         do {
             loadedModel = try GrayscaleCoreMLModelRunner.loadModel(at: resolvedURL, computeUnits: computeUnits)
@@ -456,6 +504,13 @@ nonisolated final class AntiSpoofCoreMLProvider: AntiSpoofingModelProvider, @unc
             )
             throw err
         }
+    }
+
+    /// Warms the underlying Core ML execution plan directly without running `evaluateLiveness`
+    /// or writing PAD audit log records.
+    @discardableResult
+    func prewarm() throws -> Double {
+        try runner.warmUp()
     }
 
     func evaluateLiveness(

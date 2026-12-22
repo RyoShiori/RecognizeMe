@@ -12,6 +12,8 @@ import Accelerate
 import CoreGraphics
 import CoreML
 import Foundation
+import Metal
+import QuartzCore
 import Synchronization
 
 /// Single-channel 8-bit grayscale square image (`[1, 1, side, side]`) aligned for FacePrint inference.
@@ -177,7 +179,7 @@ nonisolated enum CoreMLMultiArrayBuffer {
                         }
                     }
                 }
-            case .float16: write(Float16.self, converting: Float16.init)
+            case .float16: write(UInt16.self, converting: { HalfPrecision.uint8ToHalfBits[Int($0)] })
             case .int32: write(Int32.self, converting: Int32.init)
             case .double: write(Double.self, converting: Double.init)
             default: throw FacePrintProviderError.predictionFailed("Unsupported grayscale input type.")
@@ -198,9 +200,10 @@ nonisolated enum CoreMLMultiArrayBuffer {
                 return array.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(count)) }
             case .float16:
                 return array.withUnsafeBytes { bytes in
-                    let halves = bytes.bindMemory(to: Float16.self)
+                    let halves = bytes.bindMemory(to: UInt16.self)
+                    let source = UnsafeBufferPointer(start: halves.baseAddress, count: count)
                     return Array(unsafeUninitializedCapacity: count) { output, initialized in
-                        for i in 0..<count { output.initializeElement(at: i, to: Float(halves[i])) }
+                        HalfPrecision.decode(source, into: output)
                         initialized = count
                     }
                 }
@@ -246,12 +249,19 @@ nonisolated enum CoreMLMultiArrayBuffer {
 
         switch array.dataType {
         case .float32: return unpack(Float.self) { $0 }
-        case .float16: return unpack(Float16.self, converting: Float.init)
+        case .float16: return unpack(UInt16.self, converting: HalfPrecision.float(fromHalfBits:))
         case .double: return unpack(Double.self, converting: Float.init)
         case .int32: return unpack(Int32.self, converting: Float.init)
         default: return MLShapedArray<Float>(converting: array).scalars
         }
     }
+}
+
+/// Opt-in warmup contract for Core ML providers so lock-onset preload and background
+/// compute-cache warmup can initialize backend execution plans without recording audit events.
+nonisolated protocol CoreMLPrewarmable: AnyObject, Sendable {
+    @discardableResult
+    func prewarm() throws -> Double
 }
 
 /// Shared thread-safe CoreML model loader & reusable `[1, 1, side, side]` grayscale input runner
@@ -279,6 +289,9 @@ nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
     static func loadModel(at url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
         let config = MLModelConfiguration()
         config.computeUnits = computeUnits
+        if let preferredMetalDevice = HostPlatform.preferredCoreMLMetalDevice() {
+            config.preferredMetalDevice = preferredMetalDevice
+        }
         let finalURL: URL
         if url.pathExtension == "mlpackage" || url.pathExtension == "mlmodel" {
             finalURL = try MLModel.compileModel(at: url)
@@ -314,6 +327,15 @@ nonisolated final class GrayscaleCoreMLModelRunner: @unchecked Sendable {
             try CoreMLMultiArrayBuffer.fillGrayscaleInputArray(buf.inputArray, pixels: grayscalePixels, sideLength: inputSideLength)
             return FeatureProviderBox(value: try model.prediction(from: buf.featureProvider))
         }.value
+    }
+
+    /// Runs a throwaway zero-frame prediction to initialize backend execution plans and OS
+    /// Core ML / Metal shader caches before live authentication frames arrive.
+    @discardableResult
+    func warmUp() throws -> Double {
+        let start = CACurrentMediaTime()
+        _ = try predict(grayscalePixels: [UInt8](repeating: 0, count: inputSideLength * inputSideLength))
+        return (CACurrentMediaTime() - start) * 1000.0
     }
 
     /// Executes a batch of `[1, 1, side, side]` crops via CoreML `predictions(fromBatch:)` for

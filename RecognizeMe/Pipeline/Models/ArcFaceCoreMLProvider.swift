@@ -4,8 +4,8 @@
 //  RecognizeMe
 //
 //  Default production FacePrint provider: native Swift CoreML harness (`MLModel`, `.all` compute
-//  units -> Apple Silicon ANE + GPU + CPU) executing open-source ArcFace-family `AdaFace IR-50`
-//  converted to MLProgram fp16 (`FacePrintArcFace.mlmodelc`).
+//  units -> ANE + GPU + CPU on Apple Silicon; GPU + CPU on Intel) executing open-source
+//  ArcFace-family `AdaFace IR-50` converted to MLProgram fp16 (`FacePrintArcFace.mlmodelc`).
 //
 //  FacePrint I/O contract:
 //    - Input:  `facecrop`: Float32 `[1, 1, 112, 112]` in `[0, 255]` (single-channel grayscale square;
@@ -14,14 +14,14 @@
 //              `confidence`: fp16/fp32 `[1, 1]` raw feature-magnitude quality score
 //
 //  IMPORTANT: Always executes via native Swift `MLModel` (never Python `coremltools`) so macOS
-//  ANE compilation caches and hardware dispatch behave identically to production runtime.
+//  Core ML compilation caches and hardware dispatch behave identically to production runtime.
 //
 
 import CoreML
 import Foundation
 import QuartzCore
 
-nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecked Sendable {
+nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, CoreMLPrewarmable, @unchecked Sendable {
     let kind: FacePrintProviderKind = .coreMLArcFace
     let providerIdentifier: String = "coreml.adaface_ir50_webface4m_fp16"
     let inputSideLength: Int = 112
@@ -33,7 +33,7 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
     var isAvailable: Bool { true }
 
     /// Loads the compiled CoreML model (`FacePrintArcFace.mlmodelc` or `.mlpackage`) using
-    /// `.all` compute units so Apple Silicon ANE acceleration is enabled natively.
+    /// `.all` compute units (ANE on Apple Silicon; CPU/GPU on Intel).
     init(
         modelURL: URL? = nil,
         bundle: Bundle = .main,
@@ -73,6 +73,11 @@ nonisolated final class ArcFaceCoreMLProvider: FacePrintModelProvider, @unchecke
         } catch {
             throw FacePrintProviderError.modelLoadFailed("Reusable MLMultiArray allocation failed: \(error.localizedDescription)")
         }
+    }
+
+    @discardableResult
+    func prewarm() throws -> Double {
+        try runner.warmUp()
     }
 
     func extractFacePrint(from crop: GrayscaleFaceCrop) throws -> FacePrintOutput {

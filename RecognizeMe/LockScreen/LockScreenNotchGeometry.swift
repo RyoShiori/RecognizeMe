@@ -585,16 +585,27 @@ nonisolated struct LockScreenIslandMetrics: Equatable, Sendable {
         return cutoutW > 0.0 && cutoutW <= screen.frame.width * 0.5
     }
 
+    /// Verifies that an Objective-C method type encoding returns `CGRect` / `NSRect` before
+    /// casting its resolved `IMP` to `(AnyObject, Selector) -> NSRect`.
+    nonisolated static func isRectReturningTypeEncoding(_ encoding: String) -> Bool {
+        encoding.hasPrefix("{CGRect=")
+    }
+
     /// Safely queries optional macOS 27+ `NSScreen` Center HUD (Dynamic Island) frames when exposed by AppKit.
-    /// Uses `responds(to:)` + typed arm64 C-ABI `IMP` (`(AnyObject, Selector) -> NSRect`) and validates
-    /// that any returned rect is finite, non-empty, and intersects `screen.frame`.
+    /// Calls the resolved method `IMP` directly through a typed `@convention(c) (AnyObject, Selector) -> NSRect`
+    /// pointer after verifying `method_getTypeEncoding` starts with `"{CGRect="`. Direct `IMP` invocation
+    /// is ABI-correct on both `arm64` and `x86_64` (the compiler emits the hidden `sret` return convention
+    /// automatically, avoiding `objc_msgSend_stret`), and returned rects are validated for finiteness,
+    /// non-empty bounds, and intersection with `screen.frame`.
     @MainActor
     static func queryCenterHUDFrames(on screen: NSScreen) -> CenterHUDDisplayFrames {
         func readOptionalRect(selectorName: String) -> CGRect? {
             let sel = NSSelectorFromString(selectorName)
             guard screen.responds(to: sel),
                   let cls: AnyClass = object_getClass(screen),
-                  let method = class_getInstanceMethod(cls, sel) else {
+                  let method = class_getInstanceMethod(cls, sel),
+                  let rawEncoding = method_getTypeEncoding(method),
+                  isRectReturningTypeEncoding(String(cString: rawEncoding)) else {
                 return nil
             }
             typealias RectGetter = @convention(c) (AnyObject, Selector) -> NSRect

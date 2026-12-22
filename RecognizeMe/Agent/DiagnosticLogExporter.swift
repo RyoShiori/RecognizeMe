@@ -110,6 +110,13 @@ nonisolated struct DiagnosticExportedFileEntry: Codable, Equatable, Sendable {
     let lineCount: Int?
 }
 
+nonisolated struct DiagnosticPlatformInfo: Codable, Equatable, Sendable {
+    let processArchitecture: String
+    let isTranslated: Bool
+    let hasNeuralEngine: Bool
+    let cpuBrand: String?
+}
+
 nonisolated struct DiagnosticEnvironmentSummary: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let exportedAtISO8601: String
@@ -120,6 +127,7 @@ nonisolated struct DiagnosticEnvironmentSummary: Codable, Equatable, Sendable {
     let macOSVersion: String
     let hardwareModel: String?
     let architecture: String
+    let platform: DiagnosticPlatformInfo?
     let uptimeSeconds: Int
     let displays: [DiagnosticDisplayInfo]
     let cameras: [DiagnosticCameraInfo]
@@ -399,7 +407,13 @@ nonisolated enum RecognizeMeDiagnosticExporter {
             antiSpoofModelVersion: antiSpoofManifest?.displayVersionString,
             macOSVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             hardwareModel: readSysctlString("hw.model"),
-            architecture: readSysctlString("hw.machine") ?? "arm64",
+            architecture: readSysctlString("hw.machine") ?? HostPlatform.current.processArchitecture.rawValue,
+            platform: DiagnosticPlatformInfo(
+                processArchitecture: HostPlatform.current.processArchitecture.rawValue,
+                isTranslated: HostPlatform.current.isTranslated,
+                hasNeuralEngine: HostPlatform.current.hasNeuralEngine,
+                cpuBrand: readSysctlString("machdep.cpu.brand_string")
+            ),
             uptimeSeconds: Int(ProcessInfo.processInfo.systemUptime.rounded()),
             displays: options.displaysSnapshot,
             cameras: cameras,

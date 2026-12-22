@@ -21,7 +21,7 @@ def build_beta_header(version: str) -> str:
 > 2. Change `"receivePrereleaseUpdates"` from `false` to `true` (or add `"receivePrereleaseUpdates": true` inside the JSON object) and save the file.
 > 3. Click **Check for Updates…** in RecognizeMe Settings (or wait for the next automatic check).
 >
-> You can also download and install the `.pkg` from this page directly.
+> You can also download and install a `.pkg` from this page directly: `-universal.pkg` (all Macs), `-arm64.pkg` (Apple Silicon), or `-x86_64.pkg` (Intel). Sparkle updates automatically install the package matching your Mac's architecture.
 >
 > **How to return to the stable channel:**
 > Set `"receivePrereleaseUpdates"` back to `false` in `~/Library/Application Support/RecognizeMe/settings.json`. RecognizeMe will **not** downgrade — you stay on the current beta build and will automatically upgrade back to the stable release (with the standard icon restored) as soon as the next stable version is published.
@@ -37,7 +37,7 @@ def build_beta_header(version: str) -> str:
 > 2. 将其中的 `"receivePrereleaseUpdates"` 从 `false` 改为 `true`（如文件里尚无该键，可在 JSON 对象中新增 `"receivePrereleaseUpdates": true`）并保存。
 > 3. 在 RecognizeMe 设置中点击 **检查更新…**（或等待下一次自动检查）即可通过 Sparkle 更新。
 >
-> 也可以直接下载下方 `.pkg` 安装包手动安装。
+> 也可以直接下载下方 `.pkg` 安装包手动安装：`-universal.pkg`（通用，适用于所有 Mac）、`-arm64.pkg`（Apple Silicon）或 `-x86_64.pkg`（Intel）；通过 Sparkle 自动更新时会自动安装与本机架构匹配的安装包。
 >
 > **如何切回正式版渠道：**
 > 将 `~/Library/Application Support/RecognizeMe/settings.json` 中的 `"receivePrereleaseUpdates"` 改回 `false`。应用**不会降级**，将继续停留在当前 beta 版本，并在下一个正式版发布后自动升级回正式版（图标同步自动恢复为正式版）。

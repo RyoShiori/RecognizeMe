@@ -339,9 +339,12 @@ nonisolated enum CameraDeviceSelector {
 
     /// Apple-signed built-in Mac camera CMIO providers across Apple Silicon ISP generations
     /// (`appleh13camerad` on H13/M1/M2/M3 Macs, `appleh16camerad` on H16 ISP Macs, `cameracaptured`
-    /// on Exclaves-backed Macs) and legacy built-in `AppleCamera` DAL.
-    /// Intentionally excludes USB UVC / external-display DAL plug-ins (`uvcassistantextension`, `DAL.VDC-4`)
-    /// so external cameras can never inherit built-in-only privileges (e.g. `inferredDynamic` evolution).
+    /// on Exclaves-backed Macs) and legacy built-in `AppleCamera` DAL (covering Intel FaceTime HD).
+    /// On Apple Silicon, USB UVC / external-display DAL plug-ins (`uvcassistantextension`, `DAL.VDC-4`)
+    /// are excluded so external cameras never inherit built-in-only privileges. On Intel Macs, an
+    /// internal FaceTime HD camera exposed over UVC/VDC is additionally permitted only when its
+    /// transport is strictly `'bltn'`, its Apple signature verifies, and it is not a known Apple
+    /// external display USB model ID.
     private static let approvedBuiltInPlugInPathsByBundleID: [String: [URL]] = [
         "com.apple.cameracaptured": [
             URL(fileURLWithPath: "/usr/libexec/cameracaptured"),
@@ -376,6 +379,13 @@ nonisolated enum CameraDeviceSelector {
     ]
 
     private static let approvedExternalPlugInBundleIDs: Set<String> = Set(approvedExternalPlugInPathsByBundleID.keys)
+
+    /// Apple-signed UVC/VDC CMIO plug-ins that may back an internal FaceTime HD camera on Intel
+    /// Macs when macOS reports built-in transport (`'bltn'`). Never used on Apple Silicon.
+    private static let intelBuiltInUVCPlugInBundleIDs: Set<String> = [
+        "com.apple.cmio.uvcassistantextension",
+        "com.apple.cmio.DAL.VDC-4",
+    ]
 
     /// Device types queried when discovering Apple external display cameras and third-party external cameras.
     /// On macOS, `AVCaptureDALDevice.deviceType` reports `.builtInWideAngleCamera` (not `.external`) whenever
@@ -430,7 +440,8 @@ nonisolated enum CameraDeviceSelector {
     /// Matches Apple Silicon H-series built-in ISP camera daemon bundle IDs
     /// (`com.apple.appleh<digits>camerad`, e.g. `com.apple.appleh13camerad`, `com.apple.appleh16camerad`,
     /// or future generations) using strict non-zero-prefixed ASCII digits so candidate path lookup has
-    /// zero traversal surface.
+    /// zero traversal surface. Intel built-in cameras are covered separately by `AppleCamera` DAL and
+    /// the Intel-only `'bltn'` UVC/VDC rule.
     static func isAppleSiliconBuiltInCameraDaemonBundleID(_ bundleID: String) -> Bool {
         let prefix = "com.apple.appleh"
         let suffix = "camerad"
@@ -539,13 +550,17 @@ nonisolated enum CameraDeviceSelector {
               let plugInBundleID else {
             return false
         }
+        let hasValidSignature = hasValidBuiltInPlugInSignature(bundleID: plugInBundleID)
+            || (HostPlatform.current.isIntelHardware
+                && intelBuiltInUVCPlugInBundleIDs.contains(plugInBundleID)
+                && hasValidExternalPlugInSignature(bundleID: plugInBundleID))
         return isUsableBuiltInCamera(
             deviceType: device.deviceType,
             isConnected: device.isConnected,
             isSuspended: device.isSuspended,
             transportType: device.transportType,
             plugInBundleID: plugInBundleID,
-            hasValidPluginSignature: hasValidBuiltInPlugInSignature(bundleID: plugInBundleID),
+            hasValidPluginSignature: hasValidSignature,
             modelID: device.modelID,
             localizedName: device.localizedName
         )
@@ -559,7 +574,8 @@ nonisolated enum CameraDeviceSelector {
         plugInBundleID: String?,
         hasValidPluginSignature: Bool,
         modelID: String,
-        localizedName: String
+        localizedName: String,
+        isIntelHost: Bool = HostPlatform.current.isIntelHardware
     ) -> Bool {
         guard isConnected,
               !isSuspended,
@@ -575,10 +591,17 @@ nonisolated enum CameraDeviceSelector {
               let plugInBundleID else {
             return false
         }
-        return isAllowedBuiltInPlugIn(
+        if isAllowedBuiltInPlugIn(
             bundleID: plugInBundleID,
             hasValidAppleSignature: hasValidPluginSignature
-        )
+        ) {
+            return true
+        }
+        return isIntelHost
+            && transportType == builtInTransportType
+            && intelBuiltInUVCPlugInBundleIDs.contains(plugInBundleID)
+            && hasValidPluginSignature
+            && !isKnownAppleDisplayUSBModelID(modelID)
     }
 
     static func isKnownAppleDisplayUSBModelID(_ modelID: String) -> Bool {

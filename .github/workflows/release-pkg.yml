@@ -12,10 +12,10 @@ name: Build and Upload Release PKG
 #
 # Pipeline Stages (strictly sequential via `needs:` with per-stage secret & runner isolation):
 #   1. Prepare Release         (ubuntu-latest) : Resolve tag, commit SHA, channel, monotonic build & signing mode
-#   2. Build & Verify          (xcode-27)      : Localization, model, security/gate/Sparkle tests, Release build & icon hashes
-#   3. Sign & Package          (macos-latest)  : Developer ID / ad-hoc signing + unified PKG assembly
-#   4. Notarize & Verify       (macos-latest)  : Apple Notary, stapling, Gatekeeper, structural & icon hash verify, SHA-256
-#   5. Publish Sparkle Release (macos-latest)  : Release notes, EdDSA signing, dual-channel appcast verify & GitHub Release publish
+#   2. Build & Verify          (xcode-27)      : Localization, model, security/gate/Sparkle tests, Universal Release build & icon hashes
+#   3. Sign & Package          (macos-latest)  : Thin via `ditto --arch`, sign & package `universal`, `arm64`, and `x86_64` PKGs
+#   4. Notarize & Verify       (macos-latest)  : Apple Notary, stapling, Gatekeeper, structural/arch/icon verify & SHA-256 for all 3 PKGs
+#   5. Publish Sparkle Release (macos-latest)  : Release notes, per-arch EdDSA feeds (`appcast.xml` [arm64] + `appcast-x86_64.xml` [Intel]) & publish
 #
 # Signing & Notarization Policy:
 #   - When Developer ID + Notarization secrets are configured: performs full Developer ID
@@ -105,7 +105,7 @@ jobs:
       channel: ${{ steps.release.outputs.channel }}
       marketing_version: ${{ steps.release.outputs.marketing_version }}
       build_number: ${{ steps.release.outputs.build_number }}
-      pkg_name: ${{ steps.release.outputs.pkg_name }}
+      pkg_basename: ${{ steps.release.outputs.pkg_basename }}
       release_exists: ${{ steps.release.outputs.release_exists }}
       latest_stable_tag: ${{ steps.release.outputs.latest_stable_tag }}
       signing_mode: ${{ steps.signing_config.outputs.signing_mode }}
@@ -239,7 +239,7 @@ jobs:
 
           MARKETING_VERSION="$VERSION_RAW"
           SAFE_VERSION_LABEL="$(printf '%s' "$MARKETING_VERSION" | tr -c 'A-Za-z0-9._-' '-')"
-          PKG_NAME="RecognizeMe-${SAFE_VERSION_LABEL}.pkg"
+          PKG_BASENAME="RecognizeMe-${SAFE_VERSION_LABEL}"
 
           # Resolve the current Latest (stable) GitHub Release tag (owner of /releases/latest/download/appcast.xml).
           LATEST_STABLE_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name // ""' 2>/dev/null || true)"
@@ -282,7 +282,7 @@ jobs:
             echo "channel=$CHANNEL"
             echo "marketing_version=$MARKETING_VERSION"
             echo "build_number=$BUILD_NUMBER"
-            echo "pkg_name=$PKG_NAME"
+            echo "pkg_basename=$PKG_BASENAME"
             echo "release_exists=$RELEASE_EXISTS"
             echo "latest_stable_tag=$LATEST_STABLE_TAG"
           } >> "$GITHUB_OUTPUT"
@@ -293,7 +293,7 @@ jobs:
           echo "  Channel           : $CHANNEL"
           echo "  MARKETING_VERSION : $MARKETING_VERSION"
           echo "  CFBundleVersion   : $BUILD_NUMBER (prev max=$MAX_PREV_BUILD)"
-          echo "  PKG asset name    : $PKG_NAME"
+          echo "  PKG asset base    : $PKG_BASENAME (-universal / -arm64 / -x86_64 .pkg)"
           echo "  Latest stable tag : ${LATEST_STABLE_TAG:-none}"
 
       - name: Resolve signing, notarization, and Sparkle mode
@@ -398,7 +398,7 @@ jobs:
       channel: ${{ needs.prepare.outputs.channel }}
       marketing_version: ${{ needs.prepare.outputs.marketing_version }}
       build_number: ${{ needs.prepare.outputs.build_number }}
-      pkg_name: ${{ needs.prepare.outputs.pkg_name }}
+      pkg_basename: ${{ needs.prepare.outputs.pkg_basename }}
       release_exists: ${{ needs.prepare.outputs.release_exists }}
       latest_stable_tag: ${{ needs.prepare.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.prepare.outputs.signing_mode }}
@@ -475,7 +475,6 @@ jobs:
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           MARKETING_VERSION: ${{ needs.prepare.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
-          PKG_NAME: ${{ needs.prepare.outputs.pkg_name }}
         run: |
           set -euo pipefail
           ICON_HASH_FILE="$RUNNER_TEMP/icon-hashes.env"
@@ -485,7 +484,6 @@ jobs:
             --channel "$CHANNEL" \
             --version "$MARKETING_VERSION" \
             --build "$BUILD_NUMBER" \
-            --pkg-name "$PKG_NAME" \
             --write-icon-hashes "$ICON_HASH_FILE" \
             --no-xcode-signing
 
@@ -566,14 +564,14 @@ jobs:
     name: Sign & Package
     needs: build
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     outputs:
       tag: ${{ needs.build.outputs.tag }}
       commit_sha: ${{ needs.build.outputs.commit_sha }}
       channel: ${{ needs.build.outputs.channel }}
       marketing_version: ${{ needs.build.outputs.marketing_version }}
       build_number: ${{ needs.build.outputs.build_number }}
-      pkg_name: ${{ needs.build.outputs.pkg_name }}
+      pkg_basename: ${{ needs.build.outputs.pkg_basename }}
       release_exists: ${{ needs.build.outputs.release_exists }}
       latest_stable_tag: ${{ needs.build.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.build.outputs.signing_mode }}
@@ -600,23 +598,23 @@ jobs:
 
       - name: Verify and extract unsigned bundles
         env:
-          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          SRC_BUILD_DIR: ${{ runner.temp }}/pkg-build-src
         run: |
           set -euo pipefail
           (
             cd "$RUNNER_TEMP/unsigned-bundles"
             shasum -a 256 -c recognizeme-unsigned-bundles.tar.gz.sha256
           )
-          rm -rf "$RECOGNIZEME_PKG_BUILD_DIR"
-          mkdir -p -m 700 "$RECOGNIZEME_PKG_BUILD_DIR"
-          tar -xzf "$RUNNER_TEMP/unsigned-bundles/recognizeme-unsigned-bundles.tar.gz" -C "$RECOGNIZEME_PKG_BUILD_DIR"
-          test -d "$RECOGNIZEME_PKG_BUILD_DIR/stage_app/RecognizeMe.app"
-          test -d "$RECOGNIZEME_PKG_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane"
-          test -d "$RECOGNIZEME_PKG_BUILD_DIR/stage_settings_app/RecognizeMe Settings.app"
+          rm -rf "$SRC_BUILD_DIR"
+          mkdir -p -m 700 "$SRC_BUILD_DIR"
+          tar -xzf "$RUNNER_TEMP/unsigned-bundles/recognizeme-unsigned-bundles.tar.gz" -C "$SRC_BUILD_DIR"
+          test -d "$SRC_BUILD_DIR/stage_app/RecognizeMe.app"
+          test -d "$SRC_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane"
+          test -d "$SRC_BUILD_DIR/stage_settings_app/RecognizeMe Settings.app"
           xattr -cr \
-            "$RECOGNIZEME_PKG_BUILD_DIR/stage_app/RecognizeMe.app" \
-            "$RECOGNIZEME_PKG_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane" \
-            "$RECOGNIZEME_PKG_BUILD_DIR/stage_settings_app/RecognizeMe Settings.app"
+            "$SRC_BUILD_DIR/stage_app/RecognizeMe.app" \
+            "$SRC_BUILD_DIR/stage_prefpane/RecognizeMe.prefPane" \
+            "$SRC_BUILD_DIR/stage_settings_app/RecognizeMe Settings.app"
 
       - name: Import Developer ID certificates
         if: needs.build.outputs.signing_mode == 'developer-id'
@@ -743,59 +741,70 @@ jobs:
             echo "installer_identity=$DEVELOPER_ID_INSTALLER"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Sign Sparkle, RecognizeMe.app, RecognizeMe.prefPane, and RecognizeMe Settings.app
+      - name: Thin, sign, and package universal, arm64, and x86_64 installers
         env:
-          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
+          SRC_BUILD_DIR: ${{ runner.temp }}/pkg-build-src
+          OUT_DIR: ${{ runner.temp }}/release-artifacts
           CHANNEL: ${{ needs.build.outputs.channel }}
           MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
-          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.build.outputs.pkg_basename }}
           SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          if [ "$SIGNING_MODE" = "developer-id" ] && [ -z "${DEVELOPER_ID_APP:-}" ]; then
-            echo "::error::DEVELOPER_ID_APP is missing in developer-id signing mode."
-            exit 1
+          if [ "$SIGNING_MODE" = "developer-id" ]; then
+            if [ -z "${DEVELOPER_ID_APP:-}" ]; then
+              echo "::error::DEVELOPER_ID_APP is missing in developer-id signing mode."
+              exit 1
+            fi
+            if [ -z "${DEVELOPER_ID_INSTALLER:-}" ]; then
+              echo "::error::DEVELOPER_ID_INSTALLER is missing in developer-id signing mode."
+              exit 1
+            fi
           fi
-          SIGN_ARGS=(
-            --stage sign
-            --channel "$CHANNEL"
-            --version "$MARKETING_VERSION"
-            --build "$BUILD_NUMBER"
-            --pkg-name "$PKG_NAME"
-          )
-          if [ "$SIGNING_MODE" = "adhoc" ]; then
-            SIGN_ARGS+=(--allow-adhoc)
-          fi
-          bash Packaging/build_pkg.sh "${SIGN_ARGS[@]}"
+          rm -rf "$OUT_DIR"
+          mkdir -p -m 700 "$OUT_DIR"
 
-      - name: Package and sign unified installer PKG
-        env:
-          RECOGNIZEME_PKG_BUILD_DIR: ${{ runner.temp }}/pkg-build
-          RECOGNIZEME_PKG_OUT_DIR: ${{ runner.temp }}/release-artifacts
-          CHANNEL: ${{ needs.build.outputs.channel }}
-          MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
-          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
-          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
-          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
-        run: |
-          set -euo pipefail
-          if [ "$SIGNING_MODE" = "developer-id" ] && [ -z "${DEVELOPER_ID_INSTALLER:-}" ]; then
-            echo "::error::DEVELOPER_ID_INSTALLER is missing in developer-id signing mode."
-            exit 1
-          fi
-          bash Packaging/build_pkg.sh \
-            --stage package \
-            --channel "$CHANNEL" \
-            --version "$MARKETING_VERSION" \
-            --build "$BUILD_NUMBER" \
-            --pkg-name "$PKG_NAME"
+          for arch in universal arm64 x86_64; do
+            echo "=== Signing & packaging architecture variant: $arch ==="
+            BUILD_DIR="$RUNNER_TEMP/pkg-build-$arch"
+            rm -rf "$BUILD_DIR"
+            mkdir -p -m 700 "$BUILD_DIR/stage_app" "$BUILD_DIR/stage_prefpane" "$BUILD_DIR/stage_settings_app"
+            ditto --norsrc --noextattr "$SRC_BUILD_DIR/stage_app" "$BUILD_DIR/stage_app"
+            ditto --norsrc --noextattr "$SRC_BUILD_DIR/stage_prefpane" "$BUILD_DIR/stage_prefpane"
+            ditto --norsrc --noextattr "$SRC_BUILD_DIR/stage_settings_app" "$BUILD_DIR/stage_settings_app"
 
-      - name: Upload packaged PKG artifact
+            PKG_FILE="${PKG_BASENAME}-${arch}.pkg"
+            SIGN_ARGS=(
+              --stage sign
+              --arch "$arch"
+              --channel "$CHANNEL"
+              --version "$MARKETING_VERSION"
+              --build "$BUILD_NUMBER"
+              --pkg-name "$PKG_FILE"
+            )
+            if [ "$SIGNING_MODE" = "adhoc" ]; then
+              SIGN_ARGS+=(--allow-adhoc)
+            fi
+            RECOGNIZEME_PKG_BUILD_DIR="$BUILD_DIR" bash Packaging/build_pkg.sh "${SIGN_ARGS[@]}"
+
+            RECOGNIZEME_PKG_BUILD_DIR="$BUILD_DIR" RECOGNIZEME_PKG_OUT_DIR="$OUT_DIR" \
+              bash Packaging/build_pkg.sh \
+                --stage package \
+                --arch "$arch" \
+                --channel "$CHANNEL" \
+                --version "$MARKETING_VERSION" \
+                --build "$BUILD_NUMBER" \
+                --pkg-name "$PKG_FILE"
+
+            rm -rf "$BUILD_DIR"
+          done
+
+      - name: Upload packaged PKG artifacts
         uses: actions/upload-artifact@v7
         with:
           name: packaged-pkg
-          path: ${{ runner.temp }}/release-artifacts/${{ needs.build.outputs.pkg_name }}
+          path: ${{ runner.temp }}/release-artifacts
           retention-days: 7
           compression-level: 0
           if-no-files-found: error
@@ -820,7 +829,7 @@ jobs:
             fi
           fi
           security delete-keychain "$RUNNER_TEMP/recognizeme-signing.keychain-db" >/dev/null 2>&1 || true
-          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/pkg-build" "$RUNNER_TEMP/unsigned-bundles" \
+          rm -rf "$RUNNER_TEMP/signing-tmp" "$RUNNER_TEMP/pkg-build-src" "$RUNNER_TEMP"/pkg-build-* "$RUNNER_TEMP/unsigned-bundles" \
             "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/orig-keychain-list.txt" "$RUNNER_TEMP/orig-default-keychain.txt"
 
   # ============================================================================
@@ -830,21 +839,25 @@ jobs:
     name: Notarize & Verify
     needs: sign
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     outputs:
       tag: ${{ needs.sign.outputs.tag }}
       commit_sha: ${{ needs.sign.outputs.commit_sha }}
       channel: ${{ needs.sign.outputs.channel }}
       marketing_version: ${{ needs.sign.outputs.marketing_version }}
       build_number: ${{ needs.sign.outputs.build_number }}
-      pkg_name: ${{ needs.sign.outputs.pkg_name }}
+      pkg_basename: ${{ needs.sign.outputs.pkg_basename }}
       release_exists: ${{ needs.sign.outputs.release_exists }}
       latest_stable_tag: ${{ needs.sign.outputs.latest_stable_tag }}
       signing_mode: ${{ needs.sign.outputs.signing_mode }}
       app_identity: ${{ needs.sign.outputs.app_identity }}
       installer_identity: ${{ needs.sign.outputs.installer_identity }}
-      sha256: ${{ steps.checksum.outputs.sha256 }}
-      pkg_size: ${{ steps.checksum.outputs.pkg_size }}
+      sha256_universal: ${{ steps.checksum.outputs.sha256_universal }}
+      sha256_arm64: ${{ steps.checksum.outputs.sha256_arm64 }}
+      sha256_x86_64: ${{ steps.checksum.outputs.sha256_x86_64 }}
+      size_universal: ${{ steps.checksum.outputs.size_universal }}
+      size_arm64: ${{ steps.checksum.outputs.size_arm64 }}
+      size_x86_64: ${{ steps.checksum.outputs.size_x86_64 }}
 
     steps:
       - name: Checkout pinned release commit
@@ -936,26 +949,30 @@ jobs:
             echo "NOTARY_PROFILE=$NOTARY_PROFILE"
           } >> "$GITHUB_ENV"
 
-      - name: Notarize, staple, and assess PKG with Gatekeeper
+      - name: Notarize, staple, and assess PKGs with Gatekeeper
         if: needs.sign.outputs.signing_mode == 'developer-id'
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
           CHANNEL: ${{ needs.sign.outputs.channel }}
-          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.sign.outputs.pkg_basename }}
         run: |
           set -euo pipefail
-          bash Packaging/build_pkg.sh \
-            --stage notarize \
-            --channel "$CHANNEL" \
-            --pkg "$OUT_DIR/$PKG_NAME"
+          for arch in universal arm64 x86_64; do
+            echo "=== Notarizing PKG variant: $arch ==="
+            bash Packaging/build_pkg.sh \
+              --stage notarize \
+              --arch "$arch" \
+              --channel "$CHANNEL" \
+              --pkg "$OUT_DIR/${PKG_BASENAME}-${arch}.pkg"
+          done
 
-      - name: Verify PKG payload, scripts, signatures, icons, and installer UI
+      - name: Verify PKG payloads, scripts, signatures, icons, and installer UI
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
           CHANNEL: ${{ needs.sign.outputs.channel }}
           MARKETING_VERSION: ${{ needs.sign.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.sign.outputs.build_number }}
-          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.sign.outputs.pkg_basename }}
           REF_STABLE_APP_ICNS_SHA256: ${{ needs.sign.outputs.ref_stable_app_icns_sha256 }}
           REF_BETA_APP_ICNS_SHA256: ${{ needs.sign.outputs.ref_beta_app_icns_sha256 }}
           REF_STABLE_PREFPANE_ICNS_SHA256: ${{ needs.sign.outputs.ref_stable_prefpane_icns_sha256 }}
@@ -970,30 +987,35 @@ jobs:
           if [ -n "$REF_BETA_PREFPANE_ICNS_SHA256" ]; then
             VERIFY_ICON_ARGS+=(--ref-beta-prefpane-icns-sha256 "$REF_BETA_PREFPANE_ICNS_SHA256")
           fi
-          bash Packaging/build_pkg.sh \
-            --stage verify \
-            --channel "$CHANNEL" \
-            --version "$MARKETING_VERSION" \
-            --build "$BUILD_NUMBER" \
-            "${VERIFY_ICON_ARGS[@]}" \
-            --pkg "$OUT_DIR/$PKG_NAME"
+          for arch in universal arm64 x86_64; do
+            echo "=== Verifying PKG variant: $arch ==="
+            bash Packaging/build_pkg.sh \
+              --stage verify \
+              --arch "$arch" \
+              --channel "$CHANNEL" \
+              --version "$MARKETING_VERSION" \
+              --build "$BUILD_NUMBER" \
+              "${VERIFY_ICON_ARGS[@]}" \
+              --pkg "$OUT_DIR/${PKG_BASENAME}-${arch}.pkg"
+          done
 
-      - name: Generate SHA-256 checksum
+      - name: Generate SHA-256 checksums
         id: checksum
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
-          PKG_NAME: ${{ needs.sign.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.sign.outputs.pkg_basename }}
         run: |
           set -euo pipefail
           cd "$OUT_DIR"
-          shasum -a 256 "$PKG_NAME" > "${PKG_NAME}.sha256"
-          SHA256="$(awk '{print $1}' "${PKG_NAME}.sha256")"
-          PKG_SIZE="$(du -h "$PKG_NAME" | awk '{print $1}')"
-          {
-            echo "sha256=$SHA256"
-            echo "pkg_size=$PKG_SIZE"
-          } >> "$GITHUB_OUTPUT"
-          cat "${PKG_NAME}.sha256"
+          for arch in universal arm64 x86_64; do
+            pkg_file="${PKG_BASENAME}-${arch}.pkg"
+            shasum -a 256 "$pkg_file" > "${pkg_file}.sha256"
+            sha_val="$(awk '{print $1}' "${pkg_file}.sha256")"
+            size_val="$(du -h "$pkg_file" | awk '{print $1}')"
+            echo "sha256_${arch}=${sha_val}" >> "$GITHUB_OUTPUT"
+            echo "size_${arch}=${size_val}" >> "$GITHUB_OUTPUT"
+            cat "${pkg_file}.sha256"
+          done
 
       - name: Upload verified release PKG artifact
         uses: actions/upload-artifact@v7
@@ -1055,19 +1077,29 @@ jobs:
       - name: Verify PKG SHA-256 integrity
         env:
           OUT_DIR: ${{ runner.temp }}/release-artifacts
-          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
-          EXPECTED_SHA256: ${{ needs.notarize.outputs.sha256 }}
+          PKG_BASENAME: ${{ needs.notarize.outputs.pkg_basename }}
+          EXPECTED_SHA256_UNIVERSAL: ${{ needs.notarize.outputs.sha256_universal }}
+          EXPECTED_SHA256_ARM64: ${{ needs.notarize.outputs.sha256_arm64 }}
+          EXPECTED_SHA256_X86_64: ${{ needs.notarize.outputs.sha256_x86_64 }}
         run: |
           set -euo pipefail
           cd "$OUT_DIR"
-          shasum -a 256 -c "${PKG_NAME}.sha256"
-          ACTUAL_SHA256="$(awk '{print $1}' "${PKG_NAME}.sha256")"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::PKG SHA-256 mismatch across jobs! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
-            exit 1
-          fi
+          for arch in universal arm64 x86_64; do
+            pkg_file="${PKG_BASENAME}-${arch}.pkg"
+            shasum -a 256 -c "${pkg_file}.sha256"
+            actual_sha="$(awk '{print $1}' "${pkg_file}.sha256")"
+            case "$arch" in
+              universal) expected_sha="$EXPECTED_SHA256_UNIVERSAL" ;;
+              arm64) expected_sha="$EXPECTED_SHA256_ARM64" ;;
+              x86_64) expected_sha="$EXPECTED_SHA256_X86_64" ;;
+            esac
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "::error::PKG SHA-256 mismatch across jobs for $pkg_file! Expected $expected_sha, got $actual_sha"
+              exit 1
+            fi
+          done
 
-      - name: Generate release notes, EdDSA-sign PKG & dual-channel appcast.xml, and verify gates
+      - name: Generate release notes, EdDSA-sign PKGs & per-arch dual-channel appcasts, and verify gates
         id: appcast
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1077,7 +1109,7 @@ jobs:
           CHANNEL: ${{ needs.notarize.outputs.channel }}
           MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
-          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.notarize.outputs.pkg_basename }}
           RELEASE_EXISTS: ${{ needs.notarize.outputs.release_exists }}
           LATEST_STABLE_TAG: ${{ needs.notarize.outputs.latest_stable_tag }}
           INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
@@ -1127,97 +1159,124 @@ jobs:
             grep -q 'Library/Application Support/RecognizeMe/settings.json' "$FINAL_NOTES_MD"
           fi
 
-          # 2. Fetch live previous appcast.xml (prefer current Latest stable release's feed).
-          PREV_APPCAST="$SIGNING_TMP/previous-appcast.xml"
-          rm -f "$PREV_APPCAST"
-          PREV_APPCAST_URL=""
-          if [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
-            PREV_APPCAST_URL="$(
-              gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${LATEST_STABLE_TAG}" \
-                --jq '[.assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""' \
-                2>/dev/null || true
-            )"
-          fi
-          if [ -z "$PREV_APPCAST_URL" ]; then
-            PREV_APPCAST_URL="$(
-              gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
-                --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == "appcast.xml") | .browser_download_url][0] // ""'
-            )"
-          fi
-          if [ -n "$PREV_APPCAST_URL" ]; then
-            if [[ "$PREV_APPCAST_URL" != https://github.com/* ]]; then
-              echo "::error::Refusing non-GitHub previous appcast URL: $PREV_APPCAST_URL"
-              exit 1
-            fi
-            curl --proto '=https' --tlsv1.2 --max-time 20 -fsSL "$PREV_APPCAST_URL" -o "$PREV_APPCAST"
-          fi
-
-          # Require BOTH stable + beta entries whenever publishing beta after a stable exists,
-          # OR whenever publishing stable after a prior beta already exists in the feed.
-          REQUIRE_BOTH_CHANNELS=0
-          if [ "$CHANNEL" = "beta" ] && [ -n "$LATEST_STABLE_TAG" ]; then
-            REQUIRE_BOTH_CHANNELS=1
-          elif [ "$CHANNEL" = "stable" ] && [ -s "$PREV_APPCAST" ] && grep -q '<sparkle:channel>beta</sparkle:channel>' "$PREV_APPCAST"; then
-            REQUIRE_BOTH_CHANNELS=1
-          fi
-
           EXPECTED_PUB_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" Packaging/RecognizeMe-Info.plist)"
-          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${PKG_NAME}"
           RELEASE_NOTES_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
-          APPCAST_META_JSON="$SIGNING_TMP/appcast-metadata.json"
-          APPCAST_ARGS=(
-            --pkg "$OUT_DIR/$PKG_NAME"
-            --download-url "$DOWNLOAD_URL"
-            --version "$BUILD_NUMBER"
-            --short-version "$MARKETING_VERSION"
-            --channel "$CHANNEL"
-            --min-os "15.0"
-            --release-notes-url "$RELEASE_NOTES_URL"
-            --release-notes-markdown "$FINAL_NOTES_MD"
-            --ed-key-file "$ED_KEY_FILE"
-            --expected-public-key "$EXPECTED_PUB_KEY"
-            --output "$OUT_DIR/appcast.xml"
-            --metadata-json "$APPCAST_META_JSON"
-          )
-          if [ -s "$PREV_APPCAST" ]; then
-            APPCAST_ARGS+=(--previous-appcast "$PREV_APPCAST")
-          fi
+          # 2. Factor previous-feed fetch, EdDSA generation, and strict pre-publish verification
+          #    across both per-architecture feeds (`appcast.xml` -> arm64, `appcast-x86_64.xml` -> Intel).
+          build_and_verify_feed() {
+            local feed_name="$1"
+            local pkg_arch="$2"
+            local hw_req="$3"
+            local expected_hw_req="$4"
+            local out_prefix="$5"
 
-          bash Packaging/generate_sparkle_appcast.sh "${APPCAST_ARGS[@]}"
+            local prev_appcast="$SIGNING_TMP/previous-${feed_name}"
+            rm -f "$prev_appcast"
+            local prev_url=""
+            if [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
+              prev_url="$(
+                FEED_ASSET_NAME="$feed_name" gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${LATEST_STABLE_TAG}" \
+                  --jq '[.assets[]? | select(.name == env.FEED_ASSET_NAME) | .browser_download_url][0] // ""' \
+                  2>/dev/null || true
+              )"
+            fi
+            if [ -z "$prev_url" ]; then
+              prev_url="$(
+                FEED_ASSET_NAME="$feed_name" gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" \
+                  --jq '[.[] | select(.tag_name != env.TAG) | .assets[]? | select(.name == env.FEED_ASSET_NAME) | .browser_download_url][0] // ""'
+              )"
+            fi
+            if [ -n "$prev_url" ]; then
+              if [[ "$prev_url" != https://github.com/* ]]; then
+                echo "::error::Refusing non-GitHub previous appcast URL for ${feed_name}: $prev_url"
+                exit 1
+              fi
+              curl --proto '=https' --tlsv1.2 --max-time 20 -fsSL "$prev_url" -o "$prev_appcast"
+            fi
 
-          # Read structured, validated metadata directly from JSON (never scrape human stdout with `awk -F=`,
-          # which strips trailing '==' padding from 64-byte base64 Ed25519 signatures).
-          ED_SIG="$(PYTHONPATH=Packaging python3 -B Packaging/sparkle_history.py read-metadata "$APPCAST_META_JSON" ed_signature)"
-          PKG_LEN="$(PYTHONPATH=Packaging python3 -B Packaging/sparkle_history.py read-metadata "$APPCAST_META_JSON" pkg_length)"
+            local require_both=0
+            if [ "$feed_name" = "appcast.xml" ]; then
+              if [ "$CHANNEL" = "beta" ] && [ -n "$LATEST_STABLE_TAG" ]; then
+                require_both=1
+              elif [ "$CHANNEL" = "stable" ] && [ -s "$prev_appcast" ] && grep -q '<sparkle:channel>beta</sparkle:channel>' "$prev_appcast"; then
+                require_both=1
+              fi
+            else
+              if [ "$CHANNEL" = "beta" ] && [ -s "$prev_appcast" ]; then
+                if PYTHONPATH=Packaging python3 -B -c 'import sys; from sparkle_history import SPARKLE_NS, previous_items; items = previous_items(sys.argv[1]); sys.exit(0 if any((it.findtext(f"{{{SPARKLE_NS}}}channel") or "").strip() == "" for it in items) else 1)' "$prev_appcast"; then
+                  require_both=1
+                fi
+              elif [ "$CHANNEL" = "stable" ] && [ -s "$prev_appcast" ] && grep -q '<sparkle:channel>beta</sparkle:channel>' "$prev_appcast"; then
+                require_both=1
+              fi
+            fi
 
-          # 3. Strict pre-publish appcast verification gate (stops release BEFORE touching GitHub!).
-          VERIFY_ARGS=(
-            --appcast "$OUT_DIR/appcast.xml"
-            --expected-version "$BUILD_NUMBER"
-            --expected-short-version "$MARKETING_VERSION"
-            --expected-channel "$CHANNEL"
-            --expected-download-url "$DOWNLOAD_URL"
-            --expected-length "$PKG_LEN"
-            --expected-signature "$ED_SIG"
-          )
-          if [ -s "$PREV_APPCAST" ]; then
-            VERIFY_ARGS+=(--previous-appcast "$PREV_APPCAST")
-          fi
-          if [ "$REQUIRE_BOTH_CHANNELS" -eq 1 ]; then
-            VERIFY_ARGS+=(--require-both-channels)
-          fi
-          python3 Packaging/verify_sparkle_appcast.py "${VERIFY_ARGS[@]}"
+            local pkg_file="${PKG_BASENAME}-${pkg_arch}.pkg"
+            local download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${pkg_file}"
+            local meta_json="$SIGNING_TMP/appcast-metadata-${out_prefix}.json"
+            local appcast_args=(
+              --pkg "$OUT_DIR/$pkg_file"
+              --download-url "$download_url"
+              --version "$BUILD_NUMBER"
+              --short-version "$MARKETING_VERSION"
+              --channel "$CHANNEL"
+              --min-os "15.0"
+              --release-notes-url "$RELEASE_NOTES_URL"
+              --release-notes-markdown "$FINAL_NOTES_MD"
+              --ed-key-file "$ED_KEY_FILE"
+              --expected-public-key "$EXPECTED_PUB_KEY"
+              --output "$OUT_DIR/$feed_name"
+              --metadata-json "$meta_json"
+            )
+            if [ -n "$hw_req" ]; then
+              appcast_args+=(--hardware-requirements "$hw_req")
+            fi
+            if [ -s "$prev_appcast" ]; then
+              appcast_args+=(--previous-appcast "$prev_appcast")
+            fi
+
+            bash Packaging/generate_sparkle_appcast.sh "${appcast_args[@]}"
+
+            local ed_sig pkg_len
+            ed_sig="$(PYTHONPATH=Packaging python3 -B Packaging/sparkle_history.py read-metadata "$meta_json" ed_signature)"
+            pkg_len="$(PYTHONPATH=Packaging python3 -B Packaging/sparkle_history.py read-metadata "$meta_json" pkg_length)"
+
+            local verify_args=(
+              --appcast "$OUT_DIR/$feed_name"
+              --expected-version "$BUILD_NUMBER"
+              --expected-short-version "$MARKETING_VERSION"
+              --expected-channel "$CHANNEL"
+              --expected-download-url "$download_url"
+              --expected-length "$pkg_len"
+              --expected-signature "$ed_sig"
+              --expected-hardware-requirements "$expected_hw_req"
+            )
+            if [ -s "$prev_appcast" ]; then
+              verify_args+=(--previous-appcast "$prev_appcast")
+            fi
+            if [ "$require_both" -eq 1 ]; then
+              verify_args+=(--require-both-channels)
+            fi
+            python3 Packaging/verify_sparkle_appcast.py "${verify_args[@]}"
+
+            {
+              echo "ed_signature_${out_prefix}=${ed_sig}"
+              echo "dual_channel_enforced_${out_prefix}=${require_both}"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          build_and_verify_feed "appcast.xml" "arm64" "arm64" "arm64" "arm64"
+          build_and_verify_feed "appcast-x86_64.xml" "x86_64" "" "none" "x86_64"
 
           rm -f "$ED_KEY_FILE"
 
           {
-            echo "ed_signature=$ED_SIG"
             echo "appcast_url=https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml"
-            echo "dual_channel_enforced=$REQUIRE_BOTH_CHANNELS"
+            echo "appcast_x86_64_url=https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast-x86_64.xml"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release and update live Sparkle appcast.xml
+      - name: Publish GitHub Release and update live Sparkle appcasts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.notarize.outputs.tag }}
@@ -1226,19 +1285,27 @@ jobs:
           RELEASE_EXISTS: ${{ needs.notarize.outputs.release_exists }}
           LATEST_STABLE_TAG: ${{ needs.notarize.outputs.latest_stable_tag }}
           OUT_DIR: ${{ runner.temp }}/release-artifacts
-          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
+          PKG_BASENAME: ${{ needs.notarize.outputs.pkg_basename }}
         run: |
           set -euo pipefail
 
           FINAL_NOTES_MD="$OUT_DIR/release-notes.md"
+          RELEASE_ASSETS=(
+            "$OUT_DIR/${PKG_BASENAME}-universal.pkg"
+            "$OUT_DIR/${PKG_BASENAME}-universal.pkg.sha256"
+            "$OUT_DIR/${PKG_BASENAME}-arm64.pkg"
+            "$OUT_DIR/${PKG_BASENAME}-arm64.pkg.sha256"
+            "$OUT_DIR/${PKG_BASENAME}-x86_64.pkg"
+            "$OUT_DIR/${PKG_BASENAME}-x86_64.pkg.sha256"
+            "$OUT_DIR/appcast.xml"
+            "$OUT_DIR/appcast-x86_64.xml"
+          )
 
           if [ "$RELEASE_EXISTS" = "false" ]; then
             # Create as draft with all assets attached first so no user ever sees a 404 PKG window.
             CREATE_ARGS=(
               "$TAG"
-              "$OUT_DIR/$PKG_NAME"
-              "$OUT_DIR/${PKG_NAME}.sha256"
-              "$OUT_DIR/appcast.xml"
+              "${RELEASE_ASSETS[@]}"
               --repo "$GITHUB_REPOSITORY"
               --target "$COMMIT_SHA"
               --title "$TAG"
@@ -1257,9 +1324,7 @@ jobs:
             fi
           else
             gh release upload "$TAG" \
-              "$OUT_DIR/$PKG_NAME" \
-              "$OUT_DIR/${PKG_NAME}.sha256" \
-              "$OUT_DIR/appcast.xml" \
+              "${RELEASE_ASSETS[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
 
@@ -1270,39 +1335,42 @@ jobs:
             fi
           fi
 
-          # CRITICAL: `/releases/latest/download/appcast.xml` always redirects to the Latest stable
-          # GitHub Release. Once a beta PKG is live, atomically update `appcast.xml` on the current
-          # Latest stable release so Sparkle beta subscribers immediately see the new prerelease.
+          # CRITICAL: `/releases/latest/download/appcast*.xml` always redirects to the Latest stable
+          # GitHub Release. Once beta PKGs are live, atomically update both feeds on the current
+          # Latest stable release so Sparkle beta subscribers on both Apple Silicon and Intel see it.
           if [ "$CHANNEL" = "beta" ] && [ -n "$LATEST_STABLE_TAG" ] && [ "$LATEST_STABLE_TAG" != "$TAG" ]; then
-            echo "==> Updating live appcast.xml on Latest stable release ($LATEST_STABLE_TAG)..."
+            echo "==> Updating live appcast.xml & appcast-x86_64.xml on Latest stable release ($LATEST_STABLE_TAG)..."
             gh release upload "$LATEST_STABLE_TAG" \
               "$OUT_DIR/appcast.xml" \
+              "$OUT_DIR/appcast-x86_64.xml" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
           fi
 
-          # Post-publish verification: confirm the live SUFeedURL serves our exact signed appcast.xml.
+          # Post-publish verification: confirm both live feeds serve our exact signed appcast XMLs.
           if [ "$CHANNEL" = "stable" ] || [ -n "$LATEST_STABLE_TAG" ]; then
-            EXPECTED_APPCAST_SHA="$(shasum -a 256 "$OUT_DIR/appcast.xml" | awk '{print tolower($1)}')"
-            LIVE_FEED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml"
-            LIVE_CHECK="$RUNNER_TEMP/live-verify-appcast.xml"
-            MATCHED=0
-            for attempt in 1 2 3 4 5; do
-              if curl --proto '=https' --tlsv1.2 --max-time 20 -H "Cache-Control: no-cache" -fsSL "$LIVE_FEED_URL" -o "$LIVE_CHECK" 2>/dev/null; then
-                LIVE_SHA="$(shasum -a 256 "$LIVE_CHECK" | awk '{print tolower($1)}')"
-                if [ "$LIVE_SHA" = "$EXPECTED_APPCAST_SHA" ]; then
-                  MATCHED=1
-                  break
+            for feed_name in appcast.xml appcast-x86_64.xml; do
+              EXPECTED_APPCAST_SHA="$(shasum -a 256 "$OUT_DIR/$feed_name" | awk '{print tolower($1)}')"
+              LIVE_FEED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${feed_name}"
+              LIVE_CHECK="$RUNNER_TEMP/live-verify-${feed_name}"
+              MATCHED=0
+              for attempt in 1 2 3 4 5; do
+                if curl --proto '=https' --tlsv1.2 --max-time 20 -H "Cache-Control: no-cache" -fsSL "$LIVE_FEED_URL" -o "$LIVE_CHECK" 2>/dev/null; then
+                  LIVE_SHA="$(shasum -a 256 "$LIVE_CHECK" | awk '{print tolower($1)}')"
+                  if [ "$LIVE_SHA" = "$EXPECTED_APPCAST_SHA" ]; then
+                    MATCHED=1
+                    break
+                  fi
                 fi
+                sleep 3
+              done
+              rm -f "$LIVE_CHECK"
+              if [ "$MATCHED" -ne 1 ]; then
+                echo "::error::Live feed $LIVE_FEED_URL did not match published $feed_name SHA-256 ($EXPECTED_APPCAST_SHA) after retries."
+                exit 1
               fi
-              sleep 3
+              echo "Verified live feed ($LIVE_FEED_URL) matches published $feed_name ($EXPECTED_APPCAST_SHA)."
             done
-            rm -f "$LIVE_CHECK"
-            if [ "$MATCHED" -ne 1 ]; then
-              echo "::error::Live feed $LIVE_FEED_URL did not match published appcast.xml SHA-256 ($EXPECTED_APPCAST_SHA) after retries."
-              exit 1
-            fi
-            echo "Verified live SUFeedURL ($LIVE_FEED_URL) matches published dual-channel appcast.xml ($EXPECTED_APPCAST_SHA)."
           fi
 
       - name: Write workflow summary
@@ -1312,15 +1380,22 @@ jobs:
           CHANNEL: ${{ needs.notarize.outputs.channel }}
           MARKETING_VERSION: ${{ needs.notarize.outputs.marketing_version }}
           BUILD_NUMBER: ${{ needs.notarize.outputs.build_number }}
-          PKG_NAME: ${{ needs.notarize.outputs.pkg_name }}
-          PKG_SIZE: ${{ needs.notarize.outputs.pkg_size }}
-          SHA256: ${{ needs.notarize.outputs.sha256 }}
+          PKG_BASENAME: ${{ needs.notarize.outputs.pkg_basename }}
+          SIZE_UNIVERSAL: ${{ needs.notarize.outputs.size_universal }}
+          SIZE_ARM64: ${{ needs.notarize.outputs.size_arm64 }}
+          SIZE_X86_64: ${{ needs.notarize.outputs.size_x86_64 }}
+          SHA256_UNIVERSAL: ${{ needs.notarize.outputs.sha256_universal }}
+          SHA256_ARM64: ${{ needs.notarize.outputs.sha256_arm64 }}
+          SHA256_X86_64: ${{ needs.notarize.outputs.sha256_x86_64 }}
           SIGNING_MODE: ${{ needs.notarize.outputs.signing_mode }}
           APP_IDENTITY: ${{ needs.notarize.outputs.app_identity }}
           INSTALLER_IDENTITY: ${{ needs.notarize.outputs.installer_identity }}
-          ED_SIGNATURE: ${{ steps.appcast.outputs.ed_signature }}
+          ED_SIGNATURE_ARM64: ${{ steps.appcast.outputs.ed_signature_arm64 }}
+          ED_SIGNATURE_X86_64: ${{ steps.appcast.outputs.ed_signature_x86_64 }}
           APPCAST_URL: ${{ steps.appcast.outputs.appcast_url }}
-          DUAL_CHANNEL_ENFORCED: ${{ steps.appcast.outputs.dual_channel_enforced }}
+          APPCAST_X86_64_URL: ${{ steps.appcast.outputs.appcast_x86_64_url }}
+          DUAL_CHANNEL_ENFORCED_ARM64: ${{ steps.appcast.outputs.dual_channel_enforced_arm64 }}
+          DUAL_CHANNEL_ENFORCED_X86_64: ${{ steps.appcast.outputs.dual_channel_enforced_x86_64 }}
         run: |
           if [ "$CHANNEL" = "beta" ]; then
             CHANNEL_DISPLAY="\`beta\` (GitHub Prerelease, \`<sparkle:channel>beta</sparkle:channel>\`, \`RecognizeMeBeta.icon\`)"
@@ -1329,14 +1404,14 @@ jobs:
           fi
 
           if [ "$SIGNING_MODE" = "developer-id" ]; then
-            SUMMARY_TITLE="## RecognizeMe Signed ${CHANNEL} Release PKG & Sparkle Appcast Published"
+            SUMMARY_TITLE="## RecognizeMe Signed ${CHANNEL} Release PKGs & Per-Arch Sparkle Appcasts Published"
             APP_SIGN_DISPLAY="\`$APP_IDENTITY\`"
             INSTALLER_SIGN_DISPLAY="\`$INSTALLER_IDENTITY\`"
-            NOTARY_DISPLAY="Accepted, stapled & Gatekeeper (\`spctl\`) verified"
+            NOTARY_DISPLAY="Accepted, stapled & Gatekeeper (\`spctl\`) verified (all 3 variants)"
           else
-            SUMMARY_TITLE="## RecognizeMe ${CHANNEL} Release PKG (Ad-hoc) & Sparkle Appcast Published"
+            SUMMARY_TITLE="## RecognizeMe ${CHANNEL} Release PKGs (Ad-hoc) & Per-Arch Sparkle Appcasts Published"
             APP_SIGN_DISPLAY="ad-hoc (\`--allow-adhoc\`, temporary until Developer ID signing is enabled)"
-            INSTALLER_SIGN_DISPLAY="Unsigned PKG (no Developer ID Installer configured)"
+            INSTALLER_SIGN_DISPLAY="Unsigned PKGs (no Developer ID Installer configured)"
             NOTARY_DISPLAY="Skipped (configure Developer ID & Notary secrets for signed release)"
           fi
 
@@ -1349,13 +1424,14 @@ jobs:
           | **Release Tag** | \`$TAG\` (\`${COMMIT_SHA:0:10}\`) |
           | **Version** | \`$MARKETING_VERSION\` (build \`$BUILD_NUMBER\`) |
           | **Signing Mode** | \`$SIGNING_MODE\` |
-          | **PKG Asset** | \`$PKG_NAME\` ($PKG_SIZE) |
-          | **SHA-256** | \`$SHA256\` |
+          | **Universal PKG** | \`${PKG_BASENAME}-universal.pkg\` ($SIZE_UNIVERSAL) — SHA-256: \`$SHA256_UNIVERSAL\` |
+          | **Apple Silicon PKG** | \`${PKG_BASENAME}-arm64.pkg\` ($SIZE_ARM64) — SHA-256: \`$SHA256_ARM64\` |
+          | **Intel PKG** | \`${PKG_BASENAME}-x86_64.pkg\` ($SIZE_X86_64) — SHA-256: \`$SHA256_X86_64\` |
           | **App Signing** | $APP_SIGN_DISPLAY |
           | **Installer Signing** | $INSTALLER_SIGN_DISPLAY |
           | **Notarization** | $NOTARY_DISPLAY |
-          | **Sparkle EdDSA Signature** | \`$ED_SIGNATURE\` |
-          | **Sparkle Appcast** | \`$APPCAST_URL\` (EdDSA-signed feed, dual-channel check=\`$DUAL_CHANNEL_ENFORCED\`) |
+          | **Sparkle Feed (Apple Silicon)** | \`$APPCAST_URL\` (\`hardwareRequirements=arm64\`, dual-channel=\`$DUAL_CHANNEL_ENFORCED_ARM64\`, EdDSA=\`$ED_SIGNATURE_ARM64\`) |
+          | **Sparkle Feed (Intel)** | \`$APPCAST_X86_64_URL\` (dual-channel=\`$DUAL_CHANNEL_ENFORCED_X86_64\`, EdDSA=\`$ED_SIGNATURE_X86_64\`) |
           EOF
 
       - name: Cleanup temporary signing files and artifacts

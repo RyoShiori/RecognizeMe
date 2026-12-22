@@ -70,8 +70,13 @@ nonisolated struct LockScreenUnlockAgentConfiguration: Equatable, Sendable {
     /// Fixed internal no-face verification window (seconds) for every lock-screen camera session
     /// (interaction or ALS wake) before parking back to standby; never exposed as a user setting.
     var interactionVerificationWindowSeconds: TimeInterval = 5.0
+    /// Bounded extra grace period (seconds) preventing camera park while an in-flight frame
+    /// verdict is still computing (e.g., first-ever Core ML GPU shader compilation on Intel).
+    var inFlightVerdictGraceSeconds: TimeInterval = 4.0
     /// Physics thresholds & dwell durations for the deterministic ALS presence state machine.
     var alsPresenceConfiguration: ALSPresenceConfiguration = ALSPresenceConfiguration()
+    /// Enables one-shot unlocked background warmup of OS Core ML / Metal compiled-kernel caches.
+    var enableComputeCacheWarmup: Bool = true
     /// Path for safe non-secret JSONL telemetry logs.
     var eventLogURL: URL = LockScreenUnlockAgentConfiguration.defaultEventLogURL()
 
@@ -304,6 +309,8 @@ final class LockScreenUnlockAgent {
     @ObservationIgnored private var perceptionSyncTask: Task<Void, Never>?
     @ObservationIgnored private var dailyDynamicCleanupTask: Task<Void, Never>?
     @ObservationIgnored private var modelPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var computeCacheWarmupTask: Task<Void, Never>?
+    @ObservationIgnored private var didCompleteComputeCacheWarmup: Bool = false
     @ObservationIgnored private var modelEvictionTask: Task<Void, Never>?
     @ObservationIgnored private var displayPausedForSleep: Bool = false
     @ObservationIgnored private var pausedForScreenSaver: Bool = false
@@ -600,6 +607,8 @@ final class LockScreenUnlockAgent {
         dailyDynamicCleanupTask = nil
         modelPrewarmTask?.cancel()
         modelPrewarmTask = nil
+        computeCacheWarmupTask?.cancel()
+        computeCacheWarmupTask = nil
         modelEvictionTask?.cancel()
         modelEvictionTask = nil
         consoleSpaceSettleTask?.cancel()
@@ -848,6 +857,7 @@ final class LockScreenUnlockAgent {
                 if self.enrolledUserCount != summary.enrolledUserCount {
                     self.enrolledUserCount = summary.enrolledUserCount
                 }
+                self.scheduleComputeCacheWarmupIfNeeded()
                 if self.hasEscrowedSecret != summary.hasEscrowedSecret {
                     self.hasEscrowedSecret = summary.hasEscrowedSecret
                 }
@@ -1429,15 +1439,23 @@ final class LockScreenUnlockAgent {
             includeLockElapsed: true
         )
 
-        // Cancel any pending unlocked CoreML eviction and prewarm ANE models
-        // in parallel with lock settle + camera ISP warm-up (~750 ms).
+        // Cancel any pending unlocked CoreML eviction and prewarm models
+        // in parallel with lock settle + camera ISP warm-up.
         modelEvictionTask?.cancel()
         modelEvictionTask = nil
         if enrolledUserCount > 0 && permissions.controlAccess.permitsLockScreenControl {
             modelPrewarmTask?.cancel()
             let runtime = pipelineRuntime
-            modelPrewarmTask = Task.detached(priority: .userInitiated) {
-                await runtime.preloadModels()
+            modelPrewarmTask = Task.detached(priority: .userInitiated) { [weak self] in
+                let report = await runtime.preloadModels()
+                await MainActor.run { [weak self] in
+                    guard let self, self.isCycleActive(cycleID) else { return }
+                    self.recordEvent(
+                        event: "model_prewarm_complete",
+                        detail: "\(HostPlatform.current.telemetrySummary) \(report.telemetryDetail)",
+                        includeLockElapsed: true
+                    )
+                }
             }
         }
 
@@ -2136,7 +2154,9 @@ final class LockScreenUnlockAgent {
         guard cameraSessionKind != nil else { return }
 
         let window = max(0.25, configuration.interactionVerificationWindowSeconds)
+        let inFlightGrace = max(0.0, configuration.inFlightVerdictGraceSeconds)
         interactionWindowTask = Task { @MainActor [weak self] in
+            var usedInFlightGrace = false
             while !Task.isCancelled {
                 guard let self,
                       self.isCycleActive(cycleID),
@@ -2169,15 +2189,25 @@ final class LockScreenUnlockAgent {
                     continue
                 }
 
+                // Never park mid-inference while a frame is still in flight (bounded by inFlightVerdictGraceSeconds).
+                if self.isFrameInFlight && now < anchor + window + inFlightGrace {
+                    usedInFlightGrace = true
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+
                 if self.presenceMode == .als {
                     self.alsPresenceStateMachine.reanchorAbsentAfterInteractionSession(
                         reading: self.pollHardwareALSReading(),
                         timestamp: CACurrentMediaTime()
                     )
                 }
+                let reason = usedInFlightGrace
+                    ? String(format: "interaction_window_elapsed(%.2fs,inflightGrace=1)", window)
+                    : String(format: "interaction_window_elapsed(%.2fs)", window)
                 self.parkCameraToStandby(
                     cycleID: cycleID,
-                    reason: String(format: "interaction_window_elapsed(%.2fs)", window)
+                    reason: reason
                 )
                 return
             }
@@ -3034,6 +3064,40 @@ final class LockScreenUnlockAgent {
             try? await Task.sleep(for: .seconds(syncDelaySec))
             guard !Task.isCancelled, let self, self.isRunning else { return }
             await self.refreshReadinessState()
+        }
+    }
+
+    private func scheduleComputeCacheWarmupIfNeeded() {
+        guard isRunning,
+              configuration.enableComputeCacheWarmup,
+              currentSettings.agentEnabled,
+              enrolledUserCount > 0,
+              !didCompleteComputeCacheWarmup,
+              computeCacheWarmupTask == nil else {
+            return
+        }
+        let runtime = pipelineRuntime
+        computeCacheWarmupTask = Task { @MainActor [weak self] in
+            defer { self?.computeCacheWarmupTask = nil }
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isRunning,
+                  self.configuration.enableComputeCacheWarmup,
+                  self.currentSettings.agentEnabled,
+                  self.enrolledUserCount > 0,
+                  !self.isScreenLocked else {
+                return
+            }
+            let report = await Task.detached(priority: .utility) {
+                await runtime.warmComputeCaches()
+            }.value
+            guard !Task.isCancelled, self.isRunning else { return }
+            self.didCompleteComputeCacheWarmup = true
+            self.recordEvent(
+                event: "compute_cache_warmup_complete",
+                detail: "\(HostPlatform.current.telemetrySummary) \(report.telemetryDetail)"
+            )
         }
     }
 

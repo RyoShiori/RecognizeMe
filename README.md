@@ -18,11 +18,17 @@
   </p>
 </div>
 
-RecognizeMe is a local lock-screen face recognition app for Apple Silicon Macs.
+RecognizeMe is a local lock-screen face recognition app for Mac (Apple Silicon and Intel).
 
 ## Installation
 
-You can download the latest `.pkg` installer from the [Releases page](https://github.com/RyouDYFZ/RecognizeMe/releases).
+You can download the latest `.pkg` installer from the [Releases page](https://github.com/RyouDYFZ/RecognizeMe/releases). Each release provides three installer variants (each paired with a `.sha256` checksum):
+
+- `RecognizeMe-<version>-universal.pkg` — Universal installer for both Apple Silicon and Intel Macs
+- `RecognizeMe-<version>-arm64.pkg` — Apple Silicon Macs (`arm64` + `arm64e` settings hosts)
+- `RecognizeMe-<version>-x86_64.pkg` — Intel Macs (`x86_64`)
+
+Sparkle automatic updates deliver the matching architecture package automatically (`-arm64.pkg` on Apple Silicon via `appcast.xml`, `-x86_64.pkg` on Intel via `appcast-x86_64.xml`).
 
 The installer places two bundles on your Mac:
 
@@ -39,9 +45,19 @@ spctl -a -vv /Applications/RecognizeMe.app
 
 ## System Requirements
 
-RecognizeMe requires an Apple Silicon Mac running **macOS 15 or later**. A built-in camera (or Apple external display camera) is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
+RecognizeMe runs natively as a Universal binary on **Apple Silicon Macs (macOS 15 or later)** and **Intel Macs (macOS 15–26; macOS 27 is Apple Silicon only)**. A built-in camera (or Apple external display camera) is preferred; Macs without one can use a supported physical external camera after an in-app confirmation.
 
 macOS 26+ uses Liquid Glass styling for the enrollment ring and setup buttons; macOS 15 uses a matching translucent fallback.
+
+### Running on Intel Macs
+
+RecognizeMe ships full face recognition, neural presentation-attack detection, and dual-host settings support on Intel Macs, with the following hardware differences compared to Apple Silicon (see [Intel Mac compatibility & performance guide](docs/intel-mac-support.md) for architecture details and real-device verification steps):
+
+- **Core ML on CPU/GPU (no Neural Engine)**: Both models use `.all` compute units (CPU + GPU on Intel) with lock-onset prewarm, a one-shot unlocked background compute-cache warmup to avoid first-use GPU shader compilation stalls, integrated-GPU preference on dual-GPU MacBook Pros, and bounded quorum latency compensation / in-flight verdict grace.
+- **No Apple Silicon SPU Ambient Light Sensor (ALS)**: Lock-screen presence automatically runs in interaction-only mode—the camera stays off until you press a key or move/click the mouse or trackpad. With **Delay unlock after locking screen** enabled, waking verification relies on user interaction rather than ALS "leave → return" detection.
+- **Low-light & Edge Light**: Lighting feedback and Edge Light low-light detection automatically use camera exposure metadata and frame luminance fallback (active while the camera is streaming). On hosts or macOS releases where private `DisplayServices` brightness symbols are unavailable, Edge Light still illuminates the border without display brightness boost.
+- **Display HUD geometry**: Intel Macs have no physical display notch and automatically use the floating top-pill HUD layout.
+- **Built-in & external cameras**: Built-in FaceTime HD cameras match via `AppleCamera` DAL or a narrow Intel-only built-in-transport (`'bltn'`) UVC/VDC rule; confirm built-in detection via **Export Logs…** (`diagnostics-summary.json`). Approved physical external cameras remain supported.
 
 ## Screenshots
 
@@ -215,7 +231,7 @@ git lfs pull
 git submodule update --init --recursive
 ```
 
-`RecognizeMe.xcodeproj/project.xcproj` uses the Xcode 27 JSON project format and macOS 26/27 SDK APIs, so building locally requires Xcode 27+.
+`RecognizeMe.xcodeproj/project.xcproj` uses the Xcode 27 JSON project format and macOS 26/27 SDK APIs, so building from source requires an **Apple Silicon Mac** running **Xcode 27+** (Xcode 27 only installs and runs on Apple Silicon). Release builds produce **Universal** binaries (`RecognizeMe.app`: `arm64 + x86_64`; `RecognizeMe.prefPane` and `RecognizeMe Settings.app`: `arm64 + arm64e + x86_64`). See [Intel Mac support & validation](docs/intel-mac-support.md) for cross-compiling standalone verification/benchmark binaries for Intel Macs.
 
 ```bash
 xcodebuild -project RecognizeMe.xcodeproj -scheme RecognizeMe -configuration Release build

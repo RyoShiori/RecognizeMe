@@ -48,6 +48,11 @@ def main() -> None:
     parser.add_argument("--expected-length", default="", help="Expected enclosure byte length for target item")
     parser.add_argument("--expected-signature", default="", help="Expected enclosure sparkle:edSignature")
     parser.add_argument(
+        "--expected-hardware-requirements",
+        default="",
+        help="Expected sparkle:hardwareRequirements comma-separated set on target item, or 'none' to forbid it",
+    )
+    parser.add_argument(
         "--require-both-channels",
         action="store_true",
         help="Fail unless appcast contains BOTH a stable (no channel) item and a beta channel item",
@@ -114,6 +119,8 @@ def main() -> None:
         short_str = item_value(item, "shortVersionString")
         min_os_str = item_value(item, "minimumSystemVersion")
         chan_str = chan_el.text.strip() if chan_el is not None and chan_el.text else None
+        hw_raw = item.findtext(f"{{{SPARKLE_NS}}}hardwareRequirements")
+        hw_str = hw_raw.strip() if hw_raw is not None and hw_raw.strip() else None
 
         if not ver_str or not ver_str.isdigit():
             fail(f"Item #{idx} has missing or non-numeric sparkle:version: '{ver_str}'")
@@ -165,6 +172,7 @@ def main() -> None:
             "url": enc_url,
             "length": enc_len,
             "signature": enc_sig,
+            "hardware_requirements": hw_str,
         }
         if chan_str == "beta":
             beta_items.append(entry)
@@ -200,6 +208,28 @@ def main() -> None:
         )
     if args.expected_signature and matched_target["signature"] != args.expected_signature:
         fail(f"Target item {args.expected_version} enclosure EdDSA signature mismatch")
+    if args.expected_hardware_requirements:
+        actual_hw_raw = matched_target["hardware_requirements"]
+        if args.expected_hardware_requirements == "none":
+            if actual_hw_raw is not None:
+                fail(
+                    f"Target item {args.expected_version} must NOT declare sparkle:hardwareRequirements "
+                    f"(got {actual_hw_raw!r})"
+                )
+        else:
+            expected_hw_set = {
+                tok.strip() for tok in args.expected_hardware_requirements.split(",") if tok.strip()
+            }
+            actual_hw_set = (
+                {tok.strip() for tok in str(actual_hw_raw).split(",") if tok.strip()}
+                if actual_hw_raw is not None
+                else set()
+            )
+            if actual_hw_set != expected_hw_set:
+                fail(
+                    f"Target item {args.expected_version} sparkle:hardwareRequirements mismatch: "
+                    f"{sorted(actual_hw_set)!r} != {sorted(expected_hw_set)!r}"
+                )
 
     if len(beta_items) > 1:
         fail(f"appcast.xml must keep only the latest beta item (found {len(beta_items)} beta items).")
